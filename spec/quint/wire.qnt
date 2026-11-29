@@ -78,7 +78,7 @@ module wire {
           | IFound(found) =>
             match found.body {
               | Some(payload) =>
-                if (payload.txid == Some(query))
+                if (payload.class != Unparseable and payload.txid == Some(query))
                   Tx({ payload: payload, height: found.height })
                 else NotFound
               // An indexer that reports a transaction and returns none has
@@ -93,8 +93,8 @@ module wire {
   /// How the shim reads a lookup reply for `query`. The arms, in order:
   ///
   /// 1. found, height 0, no body: relayed as pending;
-  /// 2. found otherwise: served only if the returned bytes parse and their
-  ///    txid is the one asked for, else not found. Nothing else is compared:
+  /// 2. found otherwise: served only if the whole body parses and its txid
+  ///    is the one asked for, else not found. Nothing else is compared:
   ///    not the bytes, so a twin passes, and not the height;
   /// 3. not found;
   /// 4. error: the lookup fails closed, and is never reported as not found.
@@ -104,7 +104,7 @@ module wire {
         match found.body {
           | None => if (found.height == AtZero) Pending else NotFound
           | Some(payload) =>
-            if (payload.txid == Some(query))
+            if (payload.class != Unparseable and payload.txid == Some(query))
               Tx({ payload: payload, height: found.height })
             else NotFound
         }

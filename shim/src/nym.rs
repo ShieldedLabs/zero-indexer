@@ -1388,12 +1388,9 @@ mod tests {
 /// the same bytes, so the wallet reads the identical txid either way. For a
 /// fail-safe divert whose bytes do not parse there is no txid and the wallet
 /// gets an accepted response with an empty message, matching the HTTP path's
-/// behaviour for the same case.
+/// behaviour for the same case. A trailing byte gives an empty txid too.
 pub fn local_txid(tx_bytes: &[u8]) -> String {
-    use zebra_chain::serialization::ZcashDeserialize;
-    match zebra_chain::transaction::Transaction::zcash_deserialize(&mut std::io::Cursor::new(
-        tx_bytes,
-    )) {
+    match crate::classify::parse_exact(tx_bytes) {
         Ok(tx) => tx.hash().to_string(),
         Err(_) => String::new(),
     }

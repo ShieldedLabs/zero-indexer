@@ -152,6 +152,9 @@ module shimTest {
       == LookupDoneOutput({ query: "orchard", result: Tx({ payload: pOrchard, height: AtMined }) })),
     assert(outputOf(busy, reply(1, WFound({ body: Some(pPlain), height: AtMined })))
       == LookupDoneOutput({ query: "orchard", result: NotFound })),
+    // Trailing bytes under the txid asked for.
+    assert(outputOf(initialShim.after(GetTxSInput("trailing")), reply(0, WFound({ body: Some(pTrailing), height: AtMined })))
+      == LookupDoneOutput({ query: "trailing", result: NotFound })),
     assert(outputOf(busy, reply(1, WNotFound)) == LookupDoneOutput({ query: "orchard", result: NotFound })),
     assert(outputOf(busy, reply(1, WError)) == LookupDoneOutput({ query: "orchard", result: Unavailable })),
     // Any reply is final: the waiter is gone.
