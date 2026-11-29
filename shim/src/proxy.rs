@@ -16,7 +16,9 @@
 //!    (streaming survives) and the trailers frame survives with them.
 //! 2. No `collect()` and no `Full::new()` anywhere outside
 //!    [`crate::intercept`]. Either one silently converts a stream into a buffer
-//!    AND discards the trailers.
+//!    AND discards the trailers. The attestation relay also buffers its request
+//!    body, through `intercept::read_body`, under its own cap and the shared
+//!    budget. See `forward_to_bootproofd`.
 //!
 //! The single intercepted path is `SendTransaction`, handled by
 //! [`crate::intercept`]. Both paths egress through the same [`forward`], so the
@@ -181,6 +183,7 @@ pub const GRPC_RESOURCE_EXHAUSTED: u16 = 8;
 /// How long the shim waits for an upstream RESPONSE HEAD before giving up.
 ///
 /// Bounds time-to-first-headers only, never the response body: see `forward`.
+/// The attestation relay applies it to bootproofd: see `forward_to_bootproofd`.
 /// Generous against a cold or loaded indexer -- a warm small request through a
 /// deployed enclave measured 0.76 s end to end (2026-08-18), so this is roughly
 /// forty times the honest cost -- and still far below the deadline a wallet
@@ -255,7 +258,19 @@ const DIAL_BACKOFF: Duration = Duration::from_millis(100);
 /// [`UpstreamPool::get`] holds its lock across the dial, so an indexer that
 /// blackholes SYNs would otherwise stall every request on that client
 /// connection with no error and no timeout of its own.
+/// The attestation relay applies it to its dial of bootproofd.
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How many `/attestation` relays to bootproofd may be in flight at once, across
+/// the whole listener. A request over the limit gets 503.
+const MAX_ATTESTATION_RELAYS: usize = 16;
+
+/// Cap on a buffered `/attestation` request body. A larger body gets 413.
+const MAX_ATTESTATION_BODY_BYTES: usize = 64 * 1024;
+
+/// How long one bootproofd connection may live, response body included. It must
+/// exceed [`UPSTREAM_HEAD_TIMEOUT`], so that the head deadline fires first.
+const ATTESTATION_CONN_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many wallet connections may be in flight at once.
 ///
@@ -580,6 +595,8 @@ where
     let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CONNECTIONS));
     // Shared the same way, across every connection and stream.
     let budget = intercept::BodyBudget::new();
+    // Shared the same way: bounds the relays to bootproofd.
+    let relays = Arc::new(tokio::sync::Semaphore::new(MAX_ATTESTATION_RELAYS));
     tokio::pin!(shutdown);
 
     loop {
@@ -636,6 +653,7 @@ where
                 let caution = caution.clone();
                 let status = status.clone();
                 let budget = budget.clone();
+                let relays = relays.clone();
                 tokio::spawn(async move {
                     let _live = live;
                     let _permit = permit;
@@ -650,6 +668,7 @@ where
                                 broadcast_only,
                                 status,
                                 budget,
+                                relays,
                             )
                             .await
                         }
@@ -667,6 +686,7 @@ where
                                     broadcast_only,
                                     status,
                                     budget,
+                                    relays,
                                 )
                                 .await
                             }
@@ -723,6 +743,7 @@ async fn serve_connection<IO>(
     broadcast_only: bool,
     status: crate::nym::MixnetStatus,
     budget: intercept::BodyBudget,
+    relays: Arc<tokio::sync::Semaphore>,
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -741,6 +762,7 @@ async fn serve_connection<IO>(
         let caution = caution.clone();
         let status = status.clone();
         let budget = budget.clone();
+        let relays = relays.clone();
         // The request side of the same tonic-web length bug as below: a
         // grpc-web-text body keeps its base64 length after decoding, which hyper
         // would send upstream as content-length.
@@ -754,6 +776,7 @@ async fn serve_connection<IO>(
                 broadcast_only,
                 status,
                 budget,
+                relays,
             )
             .await
         }
@@ -821,6 +844,7 @@ async fn handle(
     broadcast_only: bool,
     status: crate::nym::MixnetStatus,
     budget: intercept::BodyBudget,
+    relays: Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -854,7 +878,7 @@ async fn handle(
         // pure proxy and these fall through to `pass_through` below.
         Route::CautionHealth if caution.enabled => Ok(caution_health_ok()),
         Route::CautionAttestation if caution.enabled => {
-            forward_to_bootproofd(req, &caution.bootproofd_addr).await
+            forward_to_bootproofd(req, &caution.bootproofd_addr, relays, &budget).await
         }
         // The shim's own operator endpoints. Answered locally and never proxied:
         // an attested shim has no other way to say whether it is working.
@@ -1288,17 +1312,63 @@ fn caution_health_ok() -> Response<ProxyBody> {
 /// HTTP/1.1. Reached only when [`CautionRelay::enabled`] is set; `addr` is that
 /// relay's `bootproofd_addr`.
 ///
+/// The request body is buffered before the dial, and each step is bounded:
+///
+/// * The body is at most [`MAX_ATTESTATION_BODY_BYTES`] (413), arrives inside
+///   `intercept::BODY_READ_TIMEOUT` (408) and draws on `budget` (503).
+/// * At most [`MAX_ATTESTATION_RELAYS`] relays hold a permit from `relays` (503).
+/// * The dial is bounded by [`DIAL_TIMEOUT`], the response head by
+///   [`UPSTREAM_HEAD_TIMEOUT`], and the connection by
+///   [`ATTESTATION_CONN_TIMEOUT`]. The response body streams.
+///
 /// WORKAROUND: this exists because the platform routes `/attestation` to the app
 /// under h2c. If Caution serves it itself, disable the relay and remove this.
 async fn forward_to_bootproofd(
     req: Request<InboundBody>,
     addr: &str,
+    relays: Arc<tokio::sync::Semaphore>,
+    budget: &intercept::BodyBudget,
 ) -> Result<Response<ProxyBody>, BoxError> {
-    let stream = TcpStream::connect(addr).await?;
-    let (mut sender, conn) = client_h1::handshake(TokioIo::new(stream)).await?;
-    spawn_connection_driver(conn);
-
     let (mut parts, body) = req.into_parts();
+    let read = intercept::read_body(body, MAX_ATTESTATION_BODY_BYTES, budget);
+    let intercept::Buffered { bytes, charge, .. } =
+        match tokio::time::timeout(intercept::BODY_READ_TIMEOUT, read).await {
+            Ok(Ok(buffered)) => buffered,
+            Ok(Err(intercept::ReadFailure::TooLarge)) => {
+                return Ok(text_response(413, "attestation request body too large"))
+            }
+            Ok(Err(intercept::ReadFailure::BudgetSpent)) => {
+                intercept::warn_budget_spent();
+                return Ok(text_response(503, "too many request bodies in flight"));
+            }
+            Ok(Err(intercept::ReadFailure::Client(err))) => return Err(err),
+            Err(_) => {
+                return Ok(text_response(
+                    408,
+                    "attestation request body read timed out",
+                ))
+            }
+        };
+
+    // Taken after the body, so a slow body holds no permit.
+    let Ok(permit) = relays.try_acquire_owned() else {
+        return Ok(text_response(503, "too many attestation relays in flight"));
+    };
+
+    let dial = async {
+        let stream = TcpStream::connect(addr).await?;
+        Ok::<_, BoxError>(client_h1::handshake(TokioIo::new(stream)).await?)
+    };
+    let (mut sender, conn) = tokio::time::timeout(DIAL_TIMEOUT, dial)
+        .await
+        .map_err(|_| -> BoxError { "bootproofd dial timed out".into() })??;
+    // The permit lives exactly as long as the connection.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let end = tokio::time::timeout(ATTESTATION_CONN_TIMEOUT, conn).await;
+        tracing::debug!(?end, "bootproofd connection closed");
+    });
+
     // HTTP/1.1 origin-form: the request target is the path only, plus a Host
     // header. The inbound h2 request carries scheme+authority pseudo-headers that
     // would make it absolute-form, so reduce the URI to its path-and-query.
@@ -1316,10 +1386,19 @@ async fn forward_to_bootproofd(
         .headers
         .insert(http::header::HOST, HeaderValue::from_str(addr)?);
 
-    let body = body.map_err(BoxError::from).boxed_unsync();
-    let resp = sender
-        .send_request(Request::from_parts(parts, body))
-        .await?;
+    // hyper gives a body of unknown length no framing on a request that arrived
+    // over HTTP/2, so the length is stated here.
+    if !bytes.is_empty() {
+        parts
+            .headers
+            .insert(http::header::CONTENT_LENGTH, bytes.len().into());
+    }
+
+    let body = intercept::ReplayBody::new(bytes, None, charge);
+    let send = sender.send_request(Request::from_parts(parts, body));
+    let resp = tokio::time::timeout(UPSTREAM_HEAD_TIMEOUT, send)
+        .await
+        .map_err(|_| -> BoxError { "bootproofd response head timed out".into() })??;
     Ok(resp.map(|body| body.map_err(BoxError::from).boxed_unsync()))
 }
 

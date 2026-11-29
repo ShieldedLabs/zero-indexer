@@ -107,8 +107,8 @@ pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// Every buffered body draws on this one budget as its bytes arrive and returns
 /// them when its handler returns. A forwarded body returns them when the
 /// upstream has taken its bytes or ended the stream. A request over the budget
-/// is answered UNAVAILABLE, which a wallet retries, and is never forwarded. The
-/// budget counts bytes, so a stream holds budget only for bytes it has
+/// is answered UNAVAILABLE (503 on `/attestation`), which a wallet retries, and
+/// is never forwarded. The budget counts bytes, so a stream holds budget only for bytes it has
 /// delivered: a slow, nearly empty stream takes nothing from an honest wallet,
 /// whose transaction is tens of kilobytes.
 ///
