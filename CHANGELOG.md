@@ -32,6 +32,16 @@ changelog under `zero-indexer`.
   that step. A hub shim's PCR0 and PCR1 change on re-assembly. To pass step 4,
   re-assemble and redeploy. Then push and tag the new commit at the
   `--app-source` URL.
+- The shim bounds its `/attestation` relay to bootproofd. The listener runs at
+  most 16 relays at once, and a request over that limit gets 503. A request
+  body is at most 64 KiB (413 above it) and arrives inside 30 s (408 after it).
+  It draws on the shared 256 MiB budget for request bodies, and a full budget
+  gives 503. The dial has 5 s and the response head has 30 s. A failure there
+  keeps its reply: HTTP 200 with `grpc-status: 14`. A bootproofd connection
+  lives at most 60 s, response body included. The relay now buffers each
+  request body before it dials. It sends the exact `Content-Length` of each
+  non-empty body, so a body that arrives with no length reaches bootproofd
+  complete.
 
 ## v0.1.0 - 2026-11-20
 
