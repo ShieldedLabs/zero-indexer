@@ -32,6 +32,7 @@ changelog under `zero-indexer`.
   that step. A hub shim's PCR0 and PCR1 change on re-assembly. To pass step 4,
   re-assemble and redeploy. Then push and tag the new commit at the
   `--app-source` URL.
+- The hub judges its nullifier views at the observed chain tip.
 
 ## v0.1.0 - 2026-11-20
 
