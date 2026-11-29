@@ -7,21 +7,35 @@
 //! for the divert tests: an enabled relay MUST keep these paths off the operator,
 //! a disabled one MUST forward them. Regression guard for the `a6063ef` h2c
 //! workaround being made configurable rather than unconditional.
+//!
+//! The second half holds the limits on the `/attestation` relay, against a
+//! counting HTTP/1.1 stub of bootproofd. The deadline tests start on the real
+//! clock, wait for the stub's signal, and pause the clock only then.
 
 mod common;
 
 use std::convert::Infallible;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
-use http::{Request, StatusCode};
+use futures_util::StreamExt;
+use http::{Request, Response, StatusCode};
+use http_body::Frame;
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Incoming;
 use hyper::client::conn::http2 as client_h2;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
 
-use zero_indexer_shim::proxy::{CAUTION_ATTESTATION, CAUTION_HEALTH};
+use zero_indexer_shim::proxy::{CAUTION_ATTESTATION, CAUTION_HEALTH, UPSTREAM_HEAD_TIMEOUT};
 use zero_indexer_shim::CautionRelay;
 
 use common::{bounded, connect_h2, dead_addr, spawn_counting_backend};
@@ -282,4 +296,447 @@ async fn enabled_relay_keeps_caution_paths_off_the_operator() {
         0,
         "an enabled relay must keep Caution's control-plane paths off the operator"
     );
+}
+
+/// Mirrors `proxy::MAX_ATTESTATION_RELAYS`.
+const RELAYS: usize = 16;
+
+/// Mirrors `proxy::MAX_ATTESTATION_BODY_BYTES`.
+const BODY_CAP: usize = 64 * 1024;
+
+/// Mirrors `proxy::ATTESTATION_CONN_TIMEOUT`.
+const ATTESTATION_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Mirrors `intercept::BODY_READ_TIMEOUT`.
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Mirrors `proxy::DIAL_TIMEOUT`.
+#[cfg(target_os = "linux")]
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What the bootproofd stub does once it holds a whole request.
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    /// Answer 200.
+    Reply,
+    /// Wait for `Reply`.
+    Hold,
+    /// Send the response head and part of the body, then nothing.
+    Stall,
+}
+
+/// One request as bootproofd received it.
+struct Seen {
+    head: String,
+    body: Vec<u8>,
+}
+
+impl Seen {
+    fn content_lengths(&self) -> Vec<&str> {
+        self.head
+            .lines()
+            .filter_map(|line| line.split_once(": "))
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+            .map(|(_, value)| value)
+            .collect()
+    }
+}
+
+/// A counting HTTP/1.1 stub of bootproofd.
+struct Bootproofd {
+    addr: SocketAddr,
+    connections: Arc<AtomicUsize>,
+    mode: watch::Sender<Mode>,
+    seen: mpsc::UnboundedReceiver<Seen>,
+    eof: mpsc::UnboundedReceiver<()>,
+}
+
+async fn spawn_bootproofd(mode: Mode) -> Bootproofd {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (mode, mode_rx) = watch::channel(mode);
+    let (seen_tx, seen) = mpsc::unbounded_channel();
+    let (eof_tx, eof) = mpsc::unbounded_channel();
+    let counter = connections.clone();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(serve_bootproofd(
+                stream,
+                mode_rx.clone(),
+                seen_tx.clone(),
+                eof_tx.clone(),
+            ));
+        }
+    });
+    Bootproofd {
+        addr,
+        connections,
+        mode,
+        seen,
+        eof,
+    }
+}
+
+async fn serve_bootproofd(
+    mut stream: TcpStream,
+    mut mode: watch::Receiver<Mode>,
+    seen_tx: mpsc::UnboundedSender<Seen>,
+    eof_tx: mpsc::UnboundedSender<()>,
+) {
+    let mut raw = Vec::new();
+    let head_len = loop {
+        if let Some(at) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
+        }
+        if stream.read_buf(&mut raw).await.unwrap_or(0) == 0 {
+            return;
+        }
+    };
+    let mut seen = Seen {
+        head: String::from_utf8(raw[..head_len].to_vec()).unwrap(),
+        body: raw.split_off(head_len),
+    };
+    let len = seen
+        .content_lengths()
+        .first()
+        .map_or(0, |len| len.parse().unwrap());
+    while seen.body.len() < len {
+        if stream.read_buf(&mut seen.body).await.unwrap_or(0) == 0 {
+            return;
+        }
+    }
+    let _ = seen_tx.send(seen);
+
+    let first = *mode.borrow();
+    let mut sink = [0u8; 64];
+    match first {
+        Mode::Stall => {
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\nproof")
+                .await;
+        }
+        Mode::Reply | Mode::Hold => tokio::select! {
+            // The guard that `wait_for` returns is not `Send`, so it ends here.
+            () = async { drop(mode.wait_for(|mode| *mode == Mode::Reply).await) } => {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\n\r\nproof")
+                    .await;
+            }
+            _ = stream.read(&mut sink) => {}
+        },
+    }
+    while !matches!(stream.read(&mut sink).await, Ok(0) | Err(_)) {}
+    let _ = eof_tx.send(());
+}
+
+/// A shim whose relay dials `bootproofd`.
+async fn spawn_relay(bootproofd: SocketAddr) -> SocketAddr {
+    spawn_shim(
+        dead_addr().await,
+        CautionRelay {
+            enabled: true,
+            bootproofd_addr: Arc::from(bootproofd.to_string()),
+        },
+    )
+    .await
+}
+
+type Sender = client_h2::SendRequest<BoxBody<Bytes, Infallible>>;
+
+/// Send one request to `path` and return its response, body unread.
+fn attest(
+    sender: &Sender,
+    shim: SocketAddr,
+    method: &str,
+    path: &str,
+    body: BoxBody<Bytes, Infallible>,
+) -> impl Future<Output = Response<Incoming>> + Send + 'static {
+    let mut sender = sender.clone();
+    let request = Request::builder()
+        .method(method)
+        .uri(format!("http://{shim}{path}"))
+        .body(body)
+        .unwrap();
+    async move {
+        sender.ready().await.unwrap();
+        sender.send_request(request).await.unwrap()
+    }
+}
+
+/// POST `/attestation` with a small sized body.
+fn post(
+    sender: &Sender,
+    shim: SocketAddr,
+) -> impl Future<Output = Response<Incoming>> + Send + 'static {
+    let body = Full::new(Bytes::from_static(b"nonce")).boxed();
+    attest(sender, shim, "POST", CAUTION_ATTESTATION, body)
+}
+
+/// Open `RELAYS` POSTs of `/attestation`, each with the body that `body` makes.
+fn post_all(
+    sender: &Sender,
+    shim: SocketAddr,
+    body: impl Fn() -> BoxBody<Bytes, Infallible>,
+) -> Vec<JoinHandle<Response<Incoming>>> {
+    (0..RELAYS)
+        .map(|_| tokio::spawn(attest(sender, shim, "POST", CAUTION_ATTESTATION, body())))
+        .collect()
+}
+
+/// Await `fut` on a paused clock, for at most three times `deadline`. The 100 ms
+/// steps leave time for loopback I/O, as in `upstream_stall.rs`.
+async fn paced<F: Future>(deadline: Duration, fut: F) -> F::Output {
+    let start = Instant::now();
+    let mut fut = std::pin::pin!(fut);
+    loop {
+        tokio::select! {
+            biased;
+            out = &mut fut => return out,
+            _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                assert!(start.elapsed() < deadline * 3, "nothing within 3 x {deadline:?}");
+            }
+        }
+    }
+}
+
+fn grpc_message(response: &Response<Incoming>) -> &str {
+    response
+        .headers()
+        .get("grpc-message")
+        .map_or("", |value| value.to_str().unwrap())
+}
+
+#[tokio::test]
+async fn attestation_round_trips_through_the_relay() {
+    let mut bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let sent: Vec<u8> = (0..=255).collect();
+    let body = Full::new(Bytes::from(sent.clone())).boxed();
+    let path = "/attestation?nonce=1";
+    let response = bounded(attest(&client, shim, "POST", path, body)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply = bounded(response.into_body().collect()).await.unwrap();
+    assert_eq!(reply.to_bytes().as_ref(), b"proof");
+
+    let seen = bounded(bootproofd.seen.recv()).await.unwrap();
+    assert!(
+        seen.head.starts_with("POST /attestation?nonce=1 HTTP/1.1"),
+        "{}",
+        seen.head
+    );
+    assert_eq!(seen.content_lengths(), ["256"]);
+    assert_eq!(seen.body, sent);
+}
+
+#[tokio::test]
+async fn a_streamed_body_reaches_bootproofd_with_its_exact_length() {
+    let mut bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let frames = [Bytes::from_static(b"first "), Bytes::from_static(b"second")];
+    let body = StreamBody::new(futures_util::stream::iter(
+        frames.map(|data| Ok(Frame::data(data))),
+    ));
+    let response = bounded(attest(
+        &client,
+        shim,
+        "POST",
+        CAUTION_ATTESTATION,
+        BodyExt::boxed(body),
+    ))
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let seen = bounded(bootproofd.seen.recv()).await.unwrap();
+    assert_eq!(seen.body, b"first second");
+    assert_eq!(seen.content_lengths(), ["12"]);
+}
+
+#[tokio::test]
+async fn an_empty_get_reaches_bootproofd_with_no_content_length() {
+    let mut bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let mut client = connect_h2(shim).await;
+
+    assert_eq!(
+        request_path(&mut client, shim, "GET", CAUTION_ATTESTATION).await,
+        StatusCode::OK
+    );
+    let seen = bounded(bootproofd.seen.recv()).await.unwrap();
+    assert!(seen.head.starts_with("GET /attestation HTTP/1.1"));
+    assert!(seen.content_lengths().is_empty(), "{}", seen.head);
+}
+
+#[tokio::test]
+async fn a_bootproofd_that_sends_no_response_head_is_cut_at_the_head_deadline() {
+    let mut bootproofd = spawn_bootproofd(Mode::Hold).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let call = tokio::spawn(post(&client, shim));
+    bounded(bootproofd.seen.recv()).await.unwrap();
+    tokio::time::pause();
+    let start = Instant::now();
+
+    let response = paced(UPSTREAM_HEAD_TIMEOUT, call).await.unwrap();
+    assert_eq!(response.headers()["grpc-status"], "14");
+    assert!(
+        grpc_message(&response).contains("bootproofd response head timed out"),
+        "got {:?}",
+        grpc_message(&response)
+    );
+    paced(UPSTREAM_HEAD_TIMEOUT, bootproofd.eof.recv())
+        .await
+        .unwrap();
+    assert!(
+        start.elapsed() < ATTESTATION_CONN_TIMEOUT,
+        "the head deadline closes the socket, before the connection deadline"
+    );
+}
+
+/// Linux only: a full accept queue there drops the SYN, so the connect stalls.
+#[cfg(target_os = "linux")]
+#[tokio::test(start_paused = true)]
+async fn a_bootproofd_whose_connect_stalls_is_cut_at_the_dial_deadline() {
+    let full = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = full.local_addr().unwrap();
+    let mut queued = Vec::new();
+    while let Ok(stream) = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(200)) {
+        queued.push(stream);
+        assert!(queued.len() < 1024, "the accept queue did not fill");
+    }
+
+    let shim = spawn_relay(addr).await;
+    let client = connect_h2(shim).await;
+    let start = Instant::now();
+    let response = paced(DIAL_TIMEOUT, post(&client, shim)).await;
+    assert_eq!(response.headers()["grpc-status"], "14");
+    assert!(
+        grpc_message(&response).contains("bootproofd dial timed out"),
+        "got {:?}",
+        grpc_message(&response)
+    );
+    assert!(start.elapsed() < UPSTREAM_HEAD_TIMEOUT);
+}
+
+#[tokio::test]
+async fn a_stalled_response_body_is_cut_and_its_permit_returns() {
+    let mut bootproofd = spawn_bootproofd(Mode::Stall).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let mut bodies = Vec::new();
+    for call in post_all(&client, shim, || {
+        Full::new(Bytes::from_static(b"n")).boxed()
+    }) {
+        let response = bounded(call).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let first = bounded(body.frame()).await.unwrap().unwrap();
+        assert_eq!(first.into_data().unwrap().as_ref(), b"proof");
+        bodies.push(body);
+    }
+    tokio::time::pause();
+    for _ in 0..RELAYS {
+        paced(ATTESTATION_CONN_TIMEOUT, bootproofd.eof.recv())
+            .await
+            .unwrap();
+    }
+    tokio::time::resume();
+    for mut body in bodies {
+        let next = bounded(body.frame()).await;
+        assert!(
+            matches!(next, Some(Err(_))),
+            "a cut reply ends with an error: got {next:?}"
+        );
+    }
+
+    bootproofd.mode.send_replace(Mode::Reply);
+    assert_eq!(bounded(post(&client, shim)).await.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_body_over_the_cap_is_refused_before_the_dial() {
+    let mut bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+    let send = |len: usize| {
+        let body = Full::new(Bytes::from(vec![7u8; len])).boxed();
+        bounded(attest(&client, shim, "POST", CAUTION_ATTESTATION, body))
+    };
+
+    let refused = send(BODY_CAP + 1).await;
+    assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(bootproofd.connections.load(Ordering::SeqCst), 0);
+
+    assert_eq!(send(BODY_CAP).await.status(), StatusCode::OK);
+    let seen = bounded(bootproofd.seen.recv()).await.unwrap();
+    assert_eq!(seen.body.len(), BODY_CAP);
+}
+
+#[tokio::test]
+async fn stalled_bodies_hold_no_permit_and_time_out() {
+    let bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let stalled = post_all(&client, shim, || {
+        let first = futures_util::stream::iter([Ok(Frame::data(Bytes::from_static(b"n")))]);
+        BodyExt::boxed(StreamBody::new(
+            first.chain(futures_util::stream::pending()),
+        ))
+    });
+    // Time for every body to reach the shim, as in `stream_budget.rs`.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(bounded(post(&client, shim)).await.status(), StatusCode::OK);
+    assert!(
+        stalled.iter().all(|call| !call.is_finished()),
+        "request {} must be answered while the stalled bodies are open",
+        RELAYS + 1
+    );
+
+    tokio::time::pause();
+    for call in stalled {
+        let response = paced(BODY_READ_TIMEOUT, call).await.unwrap();
+        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(
+        bootproofd.connections.load(Ordering::SeqCst),
+        1,
+        "a refused body leaves bootproofd with zero connections"
+    );
+}
+
+#[tokio::test]
+async fn a_request_over_the_relay_limit_is_refused_and_permits_return() {
+    let mut bootproofd = spawn_bootproofd(Mode::Hold).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let client = connect_h2(shim).await;
+
+    let held = post_all(&client, shim, || {
+        Full::new(Bytes::from_static(b"n")).boxed()
+    });
+    for _ in 0..RELAYS {
+        bounded(bootproofd.seen.recv()).await.unwrap();
+    }
+    assert_eq!(
+        bounded(post(&client, shim)).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(bootproofd.connections.load(Ordering::SeqCst), RELAYS);
+
+    bootproofd.mode.send_replace(Mode::Reply);
+    for call in held {
+        assert_eq!(bounded(call).await.unwrap().status(), StatusCode::OK);
+    }
+    for _ in 0..RELAYS {
+        bounded(bootproofd.eof.recv()).await.unwrap();
+    }
+    assert_eq!(bounded(post(&client, shim)).await.status(), StatusCode::OK);
 }
