@@ -325,8 +325,9 @@ struct Inner {
     /// Blocks from `hold_from` until a flush may run. The schedule sets it;
     /// [`HOLDOFF_BLOCKS`] is the value a queue built on its own uses.
     hold_span: u32,
-    /// The highest flush boundary the cadence has spent. Admission judges
-    /// from here when it is above the tip copied before the proof check.
+    /// The highest flush boundary the cadence has spent. It is the floor of
+    /// the admission schedule: admission judges from here when it is above the
+    /// observed tip.
     /// Requeue does not: an acknowledged entry is not dropped on a boundary
     /// recorded ahead of the chain.
     spent_boundary: Option<u32>,
@@ -474,7 +475,11 @@ impl Inner {
     /// the boundary rule alone. While draining the final flush waits for the
     /// hold and nothing else. `admission` raises the tip to a boundary this
     /// queue has already spent, which is what a proof overlapping that flush
-    /// cannot see on the copy it was given.
+    /// cannot see on the copy it was given. The spent boundary is the floor of
+    /// the admission schedule. The observed tip can sit below it: a tip that
+    /// dipped inside the reorg allowance, or a free-running clock that ran
+    /// ahead while the tip was stale. The next flush worked out from that tip
+    /// would be one the cadence has already spent.
     fn flush_at(&self, tip: u32, flush_interval: u32, draining: bool, admission: bool) -> u32 {
         let tip = if admission {
             self.spent_boundary
@@ -806,10 +811,10 @@ impl Queue {
 
     /// Offer a transaction to the queue.
     ///
-    /// `tip` is the height admission judges at (the observed tip, or the
-    /// boundary of the flush epoch the cadence last recorded if that is higher)
-    /// and `flush_interval` the cadence, together deciding whether this entry
-    /// provably survives the flush that would publish it.
+    /// `tip` is the observed tip. The nullifier views and the schedule both
+    /// start from it. With `flush_interval`, the cadence, and the boundaries
+    /// this queue has spent, it decides whether this entry provably survives
+    /// the flush that would publish it.
     ///
     /// Blocking: a submission that touches Orchard has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
@@ -2630,6 +2635,19 @@ mod tests {
         });
         assert_eq!(admission, Admission::Refused(Refusal::ExpiryTooTight));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn admission_judges_expiry_from_the_spent_boundary() {
+        // Tip 100, boundary 120 spent: the next flush is 140, so the deadline
+        // is 144.
+        let q = Queue::new();
+        q.note_boundary(120);
+        assert_eq!(
+            q.admit(&expiring_at(143), 100, N, MARGIN),
+            Admission::Refused(Refusal::ExpiryTooTight)
+        );
+        assert!(admitted(q.admit(&expiring_at(144), 100, N, MARGIN)));
     }
 
     #[test]
