@@ -28,7 +28,8 @@
 # means the specification or the prediction changed: read README.md before
 # changing the row.
 #
-# QUINT defaults to `npx @informalsystems/quint@0.33.0`. QUINT_BACKEND=typescript
+# QUINT defaults to `npx @informalsystems/quint@0.33.0`; any other QUINT must
+# report version 0.33.0 too. QUINT_BACKEND=typescript
 # skips the Rust evaluator, which is downloaded from GitHub on first use; the
 # sample counts and seeds below were settled on the Rust evaluator.
 # QUINT_JOBS is how many rows run at once. CHECK_TIERS picks what runs after
@@ -38,7 +39,8 @@
 set -u
 
 cd "$(dirname "$0")"
-QUINT=${QUINT:-"npx --yes @informalsystems/quint@0.33.0"}
+QUINT_VERSION=0.33.0
+QUINT=${QUINT:-"npx --yes @informalsystems/quint@$QUINT_VERSION"}
 BACKEND=${QUINT_BACKEND:-rust}
 SAMPLES=${QUINT_SAMPLES:-2000}
 JOBS=${QUINT_JOBS:-4}
@@ -304,11 +306,16 @@ typecheck() {
 # caches that rows run in parallel would fill at the same time. One run here
 # fetches both before any row starts.
 echo "---- 0 toolchain"
+version=$($QUINT --version 2>/dev/null)
+if [ "$version" != "$QUINT_VERSION" ]; then
+  fail "toolchain: quint is '$version', not $QUINT_VERSION"
+  exit 1
+fi
 mkdir "$results/warm"
 printf 'module warm {\n  var x: int\n  action init = x'"'"' = 0\n  action step = x'"'"' = x\n}\n' \
   >"$results/warm/warm.qnt"
 if out=$($QUINT run "$results/warm/warm.qnt" --max-samples=1 --max-steps=1 --backend="$BACKEND" 2>&1); then
-  echo "ok    quint $($QUINT --version 2>/dev/null), $BACKEND evaluator"
+  echo "ok    quint $version, $BACKEND evaluator"
 else
   echo "$out" | tail -25
   fail "toolchain: quint run failed"

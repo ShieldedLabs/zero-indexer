@@ -28,8 +28,10 @@ concurrency:
   group: zeronym-guards-${{ github.ref }}
   cancel-in-progress: true
 
-# The evaluator that Quint 0.33.0 runs; see the `Quint evaluator` steps.
+# The Quint that spec/quint/check.sh pins, and the evaluator it runs; see the
+# `Quint toolchain` steps. check.sh fails if the installed Quint differs.
 env:
+  QUINT_VERSION: 0.33.0
   QUINT_EVALUATOR_VERSION: v0.7.0
   QUINT_EVALUATOR_SHA256: 869adb8762a518483eb39f67fde622253a58527494e15afe77d610a0b6dab7d2
 
@@ -59,11 +61,22 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Quint fetches its evaluator through the GitHub REST API, which
-      # rate-limits shared runners. With the release asset already in
-      # ~/.quint, Quint makes no API call.
-      - name: Quint evaluator
+      # Quint and its evaluator, kept between runs. Quint is installed once, so
+      # no call goes through npx. Quint fetches its evaluator through the
+      # GitHub REST API, which rate-limits shared runners. With the release
+      # asset already in ~/.quint, Quint makes no API call.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: quint
+        with:
+          path: |
+            ~/.quint
+            ~/.quint-cli
+          key: quint-${{ runner.os }}-${{ runner.arch }}-${{ env.QUINT_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}
+      - name: Quint toolchain
+        if: steps.quint.outputs.cache-hit != 'true'
         run: |
+          npm install --prefix "$HOME/.quint-cli" --no-save --ignore-scripts --no-audit --no-fund \
+            "@informalsystems/quint@$QUINT_VERSION"
           dir=$HOME/.quint/rust-evaluator-$QUINT_EVALUATOR_VERSION
           mkdir -p "$dir"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/evaluator.tar.gz" \
@@ -71,7 +84,7 @@ jobs:
           echo "$QUINT_EVALUATOR_SHA256  $RUNNER_TEMP/evaluator.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/evaluator.tar.gz" -C "$dir"
       - name: Protocol specification, tiers 1 to 3b
-        run: sh spec/quint/check.sh
+        run: QUINT="$HOME/.quint-cli/node_modules/.bin/quint" sh spec/quint/check.sh
         env:
           CHECK_TIERS: simulation
           QUINT_JOBS: '8'
@@ -100,8 +113,20 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Quint evaluator
+      # As in `spec-protocol`. This key also keeps Apalache (183 MiB), which
+      # check.sh fetches into ~/.quint on a miss.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: quint
+        with:
+          path: |
+            ~/.quint
+            ~/.quint-cli
+          key: quint-tlc-${{ runner.os }}-${{ runner.arch }}-${{ env.QUINT_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}
+      - name: Quint toolchain
+        if: steps.quint.outputs.cache-hit != 'true'
         run: |
+          npm install --prefix "$HOME/.quint-cli" --no-save --ignore-scripts --no-audit --no-fund \
+            "@informalsystems/quint@$QUINT_VERSION"
           dir=$HOME/.quint/rust-evaluator-$QUINT_EVALUATOR_VERSION
           mkdir -p "$dir"
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/evaluator.tar.gz" \
@@ -109,7 +134,7 @@ jobs:
           echo "$QUINT_EVALUATOR_SHA256  $RUNNER_TEMP/evaluator.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/evaluator.tar.gz" -C "$dir"
       - name: Hub specification, tier 4 (shard ${{ matrix.shard }})
-        run: sh spec/quint/check.sh
+        run: QUINT="$HOME/.quint-cli/node_modules/.bin/quint" sh spec/quint/check.sh
         env:
           CHECK_TIERS: tlc
           CHECK_SHARD: ${{ matrix.shard }}
