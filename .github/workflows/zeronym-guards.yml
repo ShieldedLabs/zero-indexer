@@ -47,8 +47,9 @@ jobs:
 
   # The Quint specification of the protocol: typecheck, tests
   # and bounded random simulation. About 2 minutes on a 16-core machine.
+  # CPU-bound and on the critical path, so it runs on the 8-core runner.
   spec-protocol:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 15
     # It runs code fetched at run time (npx, Quint's evaluator), so it gets a
     # read-only token and a pinned checkout.
@@ -73,20 +74,21 @@ jobs:
         run: sh spec/quint/check.sh
         env:
           CHECK_TIERS: simulation
+          QUINT_JOBS: '8'
 
   # The hub specification checked exhaustively with TLC, which needs Java. The
   # Apalache distribution that carries TLC is fetched by Quint on first use.
   # About 8.5 minutes on a 16-core machine with four rows at a time. Rows that
   # expect a violation run TLC on one worker, so the trace lengths are
-  # shortest; two rows at a time with 6 GB each fit a 4-core, 16 GB runner.
+  # shortest. Four rows at a time with 4 GB each fit the 8-core, 32 GB runner.
   spec-protocol-tlc:
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 45
-    # Tier 4 split across runners: each runs every third row.
+    # Tier 4 split across runners: each runs every fourth row.
     strategy:
       fail-fast: false
       matrix:
-        shard: ['1/3', '2/3', '3/3']
+        shard: ['1/4', '2/4', '3/4', '4/4']
     # Same reasoning as `spec-protocol`: it runs code fetched at run time.
     permissions:
       contents: read
@@ -112,7 +114,8 @@ jobs:
           CHECK_TIERS: tlc
           CHECK_SHARD: ${{ matrix.shard }}
           QUINT_JOBS: '4'
-          TLC_HEAP: 3g
+          TLC_WORKERS: '4'
+          TLC_HEAP: 4g
           TLC_TIMEOUT: '900'
 
   # Formatting drift, on the cheap runner and without waiting for a compile.
