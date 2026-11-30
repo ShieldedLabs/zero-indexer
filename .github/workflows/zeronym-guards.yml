@@ -53,7 +53,7 @@ jobs:
   spec-protocol:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 15
-    # It runs code fetched at run time (npx, Quint's evaluator), so it gets a
+    # It runs code fetched at run time (npm, Quint's evaluator), so it gets a
     # read-only token and a pinned checkout.
     permissions:
       contents: read
@@ -61,19 +61,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Quint and its evaluator, kept between runs. Quint is installed once, so
-      # no call goes through npx. Quint fetches its evaluator through the
-      # GitHub REST API, which rate-limits shared runners. With the release
-      # asset already in ~/.quint, Quint makes no API call.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: quint
-        with:
-          path: |
-            ~/.quint
-            ~/.quint-cli
-          key: quint-${{ runner.os }}-${{ runner.arch }}-${{ env.QUINT_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}
+      # Quint is installed once, so no call goes through npx. Quint fetches its
+      # evaluator through the GitHub REST API, which rate-limits shared
+      # runners. With the release asset already in ~/.quint, Quint makes no
+      # API call.
       - name: Quint toolchain
-        if: steps.quint.outputs.cache-hit != 'true'
         run: |
           npm install --prefix "$HOME/.quint-cli" --no-save --ignore-scripts --no-audit --no-fund \
             "@informalsystems/quint@$QUINT_VERSION"
@@ -113,17 +105,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      # As in `spec-protocol`. This key also keeps Apalache (183 MiB), which
-      # check.sh fetches into ~/.quint on a miss.
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: quint
-        with:
-          path: |
-            ~/.quint
-            ~/.quint-cli
-          key: quint-tlc-${{ runner.os }}-${{ runner.arch }}-${{ env.QUINT_VERSION }}-${{ env.QUINT_EVALUATOR_VERSION }}
+      # As in `spec-protocol`.
       - name: Quint toolchain
-        if: steps.quint.outputs.cache-hit != 'true'
         run: |
           npm install --prefix "$HOME/.quint-cli" --no-save --ignore-scripts --no-audit --no-fund \
             "@informalsystems/quint@$QUINT_VERSION"
