@@ -2738,6 +2738,34 @@ criteria = "safe-to-deploy"
 version = "8.3.1"
 criteria = "safe-to-deploy"
 
+[[exemptions.wagyu-zcash-parameters]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-1]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-2]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-3]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-4]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-5]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
+[[exemptions.wagyu-zcash-parameters-6]]
+version = "0.2.0"
+criteria = "safe-to-run"
+
 [[exemptions.walkdir]]
 version = "2.5.0"
 criteria = "safe-to-deploy"
