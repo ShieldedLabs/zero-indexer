@@ -162,6 +162,9 @@ struct View {
     backfilled_to: Option<u32>,
     /// Set when the backfill read its last block.
     sapling_backfilled: bool,
+    /// Set when the backfill dropped nullifiers at the cap. A retreat keeps
+    /// it, so a sparse backfill never counts as ready.
+    backfill_full: bool,
     /// Blocks in the backfill's next read, adapted as `chunk` is.
     backfill_chunk: u32,
 }
@@ -178,6 +181,7 @@ impl Default for View {
             backfill: HashSet::new(),
             backfilled_to: None,
             sapling_backfilled: false,
+            backfill_full: false,
             backfill_chunk: SYNC_CHUNK_BLOCKS,
         }
     }
@@ -196,7 +200,7 @@ impl View {
 
     /// Current at `tip`, with the Sapling backfill complete.
     fn is_sapling_ready(&self, tip: u32) -> bool {
-        self.sapling_backfilled && self.is_current(tip)
+        self.sapling_backfilled && !self.backfill_full && self.is_current(tip)
     }
 
     /// Whether the view holds `nullifier`, in the live range or the backfill.
@@ -258,6 +262,7 @@ impl View {
         for (_, nullifiers) in blocks {
             if self.full || self.over_cap(nullifiers.len()) {
                 self.full = true;
+                self.backfill_full = true;
                 continue;
             }
             self.backfill.extend(nullifiers.iter().map(held));
@@ -480,6 +485,7 @@ impl ChainNullifiers {
                     backfill: old.backfill,
                     backfilled_to: old.backfilled_to,
                     sapling_backfilled: old.sapling_backfilled,
+                    backfill_full: old.backfill_full,
                     backfill_chunk: old.backfill_chunk,
                     ..View::default()
                 };
@@ -1149,6 +1155,26 @@ mod tests {
         assert!(set.record(0, 50, 50, vec![(50, vec![nf(0xff)])]), "full");
         assert!(!set.sapling_check_on(50));
         assert!(!set.any_revealed(&[nf(0xff)], 50), "a full view abstains");
+    }
+
+    #[test]
+    fn a_backfill_cut_at_the_cap_stays_not_ready_after_a_retreat() {
+        let set = ChainNullifiers::new(1);
+        let flood: Vec<[u8; 32]> = (0..=MAX_NULLIFIERS_PER_INDEXER as u32)
+            .map(|i| {
+                let mut nullifier = [0; 32];
+                nullifier[..4].copy_from_slice(&i.to_le_bytes());
+                nullifier
+            })
+            .collect();
+        assert!(set.record_backfill(0, 49, 50, vec![(1, flood)]), "full");
+        set.record(0, 50, 1000, vec![]);
+        assert!(set.retreated(0, 50, 900));
+        set.record(0, 50, 900, vec![]);
+        assert!(
+            !set.sapling_check_on(900),
+            "a sparse backfill is never ready"
+        );
     }
 
     #[test]
