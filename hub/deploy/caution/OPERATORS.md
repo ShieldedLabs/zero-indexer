@@ -13,7 +13,7 @@
 > up. This block is the thing to update when Nym comes back.
 
 The hub is where diverted migrations land. Shims divert Orchard-touching and
-Sapling-touching `SendTransaction`s to it — over the **Nym mixnet** in Nym
+Sapling-touching `SendTransaction`s to it: over the **Nym mixnet** in Nym
 mode, or over HTTPS in clearnet mode; the hub holds them in a short-lived queue, then broadcasts them
 to the Zcash network through indexers you configure.
 
