@@ -7,19 +7,22 @@
 //! every submission into one of three **lanes**, each with its own share of the
 //! cap in [`crate::queue`]:
 //!
-//! * [`Lane::Proven`]: the transaction carries an Orchard bundle and no
-//!   transparent inputs, and every Orchard and Ironwood proof and signature in
-//!   it verifies under the post-NU6.3 key. The signatures bind the proofs to
-//!   this transaction: a proof alone vouches only for its own public inputs,
-//!   which a bundle copied into another transaction still satisfies. The
-//!   signatures add no cost to the bundle's owner; the proof is the cost. A
-//!   proof or signature that fails is a refusal.
+//! * [`Lane::Proven`]: the transaction carries an Orchard bundle or Sapling
+//!   data, and no transparent inputs. Every Orchard and Ironwood proof and
+//!   signature in it verifies under the post-NU6.3 key, and every Sapling proof
+//!   and signature verifies under the Sapling Groth16 keys. A transaction whose
+//!   only shielded bundle is Sapling needs one or more Sapling spends. The
+//!   signatures bind the proofs to this transaction: a proof alone vouches only
+//!   for its own public inputs, which a bundle copied into another transaction
+//!   still satisfies. The signatures add no cost to the bundle's owner; the
+//!   proof is the cost. A proof or signature that fails is a refusal.
 //! * [`Lane::Transparent`]: a transparent-only spend, the shape of a TEX
 //!   payment's second leg, which the shim diverts and which carries no proof.
 //!   The queue promotes one into the proven lane when its parent is held there.
 //! * [`Lane::Unverified`]: everything the hub cannot price. Bytes that do not
 //!   parse (REVIEW #5 still queues them), a transaction from a circuit era this
-//!   build has no key for, an Orchard transaction with transparent inputs
+//!   build has no key for, Sapling outputs with no spend and no Halo2 bundle,
+//!   an Orchard or Sapling transaction with transparent inputs
 //!   (ZIP 244 commits its shielded sighash to every prevout's amount and
 //!   script, which only the chain knows), and a class an honest shim never
 //!   sends.
@@ -28,25 +31,31 @@
 //! proof names is a root the chain ever had. That needs chain state and stays the
 //! node's job, so a proof against an attacker's own tree verifies here. It still
 //! costs a proof, about 2.6 core-seconds for the smallest bundle, which is the
-//! point.
+//! point. The same holds for a Groth16 proof of a Sapling spend.
 //!
 //! **One proof buys one entry.** Signatures are randomized and the attacker can
 //! re-sign their own bundle at will, so the payload hash, which keys the queue,
 //! would let one proof fill the cap. Each bundle therefore also has a
 //! [`bundle key`](Inspected::bundle_keys): a hash of the proof's public inputs
 //! (the anchor, the flags, and every action's nullifier, `rk`, `cmx` and
-//! `cv_net`). Changing any of them needs a new proof, and an honest rebuild
-//! re-randomizes them all. The queue holds at most one entry per bundle key,
+//! `cv_net`; for Sapling, every spend's anchor, `cv`, nullifier and `rk`, and
+//! every output's `cv`, `cmu` and ephemeral key). Changing any of them needs a
+//! new proof, and an honest rebuild re-randomizes them all. A Groth16 proof can
+//! be re-randomized without the witness, so a Sapling key excludes the proof
+//! bytes. The queue holds at most one entry per bundle key,
 //! and refuses a key it has already published to a verdict.
 
 // A panic in a diskless enclave destroys the queue (see `queue.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::io::Cursor;
+use std::io::{self, Cursor, Read};
 use std::sync::{Arc, LazyLock};
 
 use orchard::bundle::BatchValidator;
 use orchard::circuit::{OrchardCircuitVersion, VerifyingKey};
+use sapling_crypto::circuit::{
+    OutputParameters, OutputVerifyingKey, SpendParameters, SpendVerifyingKey,
+};
 use sha2::{Digest, Sha256};
 use zcash_protocol::value::ZatBalance;
 use zebra_chain::parameters::NetworkUpgrade;
@@ -64,6 +73,24 @@ use zebra_chain::transparent::OutPoint;
 pub static VERIFYING_KEY: LazyLock<VerifyingKey> =
     LazyLock::new(|| VerifyingKey::build(OrchardCircuitVersion::PostNu6_3));
 
+/// The verifying keys of the Sapling Spend and Output circuits, unchanged since
+/// Sapling activation.
+///
+/// Each key is the first part of the official parameters file, embedded as
+/// bytes; a test pins them to the official parameters. `groth16` reads a key and
+/// then five length-prefixed point vectors, so the key and 20 zero bytes read as
+/// parameters with empty vectors. The points are checked on read. `main` forces
+/// this before the listeners open, and exits on `Err`.
+pub static SAPLING_VERIFYING_KEYS: LazyLock<io::Result<(SpendVerifyingKey, OutputVerifyingKey)>> =
+    LazyLock::new(|| {
+        let empty = [0u8; 20];
+        let spend =
+            SpendParameters::read(include_bytes!("sapling-spend.vk").chain(&empty[..]), true)?;
+        let output =
+            OutputParameters::read(include_bytes!("sapling-output.vk").chain(&empty[..]), true)?;
+        Ok((spend.verifying_key(), output.verifying_key()))
+    });
+
 /// Which share of the queue's entry cap a submission draws on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
@@ -73,10 +100,13 @@ pub enum Lane {
 }
 
 type OrchardBundle = orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>;
+type SaplingBundle = sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>;
 
 /// The bundles of a [`Lane::Proven`] candidate, held until [`Inspected::verify`].
 struct Pending {
-    bundles: Vec<OrchardBundle>,
+    orchard: Option<OrchardBundle>,
+    ironwood: Option<OrchardBundle>,
+    sapling: Option<SaplingBundle>,
     sighash: [u8; 32],
 }
 
@@ -87,11 +117,16 @@ pub struct Inspected {
     /// `None` means no expiry (ZIP 203 `nExpiryHeight == 0`) or no parse.
     pub expiry: Option<u32>,
     pub lane: Lane,
-    /// One per Orchard-protocol bundle, for a [`Lane::Proven`] candidate only.
+    /// One per Orchard, Ironwood and Sapling bundle, in that order, for a
+    /// [`Lane::Proven`] candidate only.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard bundle's nullifiers, for a [`Lane::Proven`] candidate only:
-    /// what [`crate::spent`] checks against the chain.
+    /// what [`crate::spent`] checks against the chain. Empty when the
+    /// transaction has no Orchard bundle.
     pub orchard_nullifiers: Vec<[u8; 32]>,
+    /// The Sapling bundle's spend nullifiers, for a [`Lane::Proven`] candidate
+    /// only. Empty when the transaction has no Sapling spend.
+    pub sapling_nullifiers: Vec<[u8; 32]>,
     /// The outpoints a [`Lane::Transparent`] spend consumes.
     pub spends: Vec<OutPoint>,
     /// How many transparent outputs the transaction has: how many second legs
@@ -118,14 +153,28 @@ impl Inspected {
         };
         // Signatures first and proofs second, inside one validator: a bad
         // signature costs 0.4 ms, and both bundles share the proof batch's
-        // final multi-exponentiation.
+        // final multi-exponentiation. An empty batch is valid.
         let mut batch = BatchValidator::new(&VERIFYING_KEY);
-        for bundle in &pending.bundles {
+        for bundle in pending.orchard.iter().chain(&pending.ironwood) {
             if batch.add_bundle(bundle, pending.sighash).is_err() {
                 return false;
             }
         }
-        batch.validate(rand010::rng())
+        if !batch.validate(rand010::rng()) {
+            return false;
+        }
+        let Some(sapling) = &pending.sapling else {
+            return true;
+        };
+        // A key that failed to load verifies nothing.
+        let Ok((spend_vk, output_vk)) = &*SAPLING_VERIFYING_KEYS else {
+            return false;
+        };
+        // A present bundle has one or more descriptions, so this always queues
+        // its binding signature and the Groth16 batch has work.
+        let mut batch = sapling_crypto::BatchValidator::new();
+        batch.check_bundle(sapling.clone(), pending.sighash)
+            && batch.validate(spend_vk, output_vk, rand010::rng())
     }
 }
 
@@ -141,6 +190,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         lane: Lane::Unverified,
         bundle_keys: Vec::new(),
         orchard_nullifiers: Vec::new(),
+        sapling_nullifiers: Vec::new(),
         spends: Vec::new(),
         transparent_outputs: 0,
         shielded_cost: 0,
@@ -166,21 +216,27 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     inspected.transparent_outputs = tx.outputs().len();
     inspected.shielded_cost = shielded_cost(&tx);
 
-    if tx.has_orchard_shielded_data() {
+    if tx.has_orchard_shielded_data() || tx.has_sapling_shielded_data() {
         if let Some(pending) = prove_candidate(&tx) {
-            inspected.bundle_keys = pending.bundles.iter().map(bundle_key).collect();
-            // The Orchard bundle comes first, and is present: this arm needs it.
+            inspected.bundle_keys = pending
+                .orchard
+                .iter()
+                .chain(&pending.ironwood)
+                .map(bundle_key)
+                .chain(pending.sapling.iter().map(sapling_bundle_key))
+                .collect();
             inspected.orchard_nullifiers = pending
-                .bundles
-                .first()
-                .map(|bundle| {
-                    bundle
-                        .actions()
-                        .iter()
-                        .map(|action| action.nullifier().to_bytes())
-                        .collect()
-                })
-                .unwrap_or_default();
+                .orchard
+                .iter()
+                .flat_map(|bundle| bundle.actions().iter())
+                .map(|action| action.nullifier().to_bytes())
+                .collect();
+            inspected.sapling_nullifiers = pending
+                .sapling
+                .iter()
+                .flat_map(|bundle| bundle.shielded_spends())
+                .map(|spend| spend.nullifier().0)
+                .collect();
             inspected.lane = Lane::Proven;
             inspected.pending = Some(pending);
         }
@@ -191,8 +247,8 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     inspected
 }
 
-/// The bundles and sighash of an Orchard-touching transaction, or `None` when
-/// this build cannot verify it.
+/// The bundles and sighash of an Orchard- or Sapling-touching transaction, or
+/// `None` when this build cannot verify it or the lane rule refuses it.
 ///
 /// The circuit era comes from the transaction's own consensus branch id. An era
 /// this build has no key for goes to the unverified lane. Over the mixnet a
@@ -223,12 +279,20 @@ fn prove_candidate(tx: &Transaction) -> Option<Pending> {
     }
     let sighasher = tx.sighasher(nu, Arc::new(Vec::new())).ok()?;
     let sighash = sighasher.sighash(HashType::ALL, None).0;
-    let bundles: Vec<_> = sighasher
-        .orchard_bundle()
-        .into_iter()
-        .chain(sighasher.ironwood_bundle())
-        .collect();
-    (!bundles.is_empty()).then_some(Pending { bundles, sighash })
+    let pending = Pending {
+        orchard: sighasher.orchard_bundle(),
+        ironwood: sighasher.ironwood_bundle(),
+        sapling: sighasher.sapling_bundle(),
+        sighash,
+    };
+    // An output-only Sapling proof needs no note, so it is the cheapest proof
+    // to make: it buys a proven slot only next to a Halo2 bundle.
+    let halo2 = pending.orchard.is_some() || pending.ironwood.is_some();
+    let sapling_spends = pending
+        .sapling
+        .as_ref()
+        .is_some_and(|bundle| !bundle.shielded_spends().is_empty());
+    (halo2 || sapling_spends).then_some(pending)
 }
 
 /// The hash of one bundle's proof inputs. Equal keys mean the same proof; a
@@ -246,6 +310,26 @@ fn bundle_key(bundle: &OrchardBundle) -> [u8; 32] {
         hasher.update(<[u8; 32]>::from(action.rk()));
         hasher.update(action.cmx().to_bytes());
         hasher.update(action.cv_net().to_bytes());
+    }
+    hasher.finalize().into()
+}
+
+/// The hash of one Sapling bundle's proof inputs, the Sapling twin of
+/// [`bundle_key`]. Excludes the proofs and all signatures: a Groth16 proof
+/// re-randomizes without the witness.
+fn sapling_bundle_key(bundle: &SaplingBundle) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(b"zero-indexer-hub sapling bundle key v1");
+    for spend in bundle.shielded_spends() {
+        hasher.update(spend.anchor().to_bytes());
+        hasher.update(spend.cv().to_bytes());
+        hasher.update(spend.nullifier().0);
+        hasher.update(<[u8; 32]>::from(*spend.rk()));
+    }
+    for output in bundle.shielded_outputs() {
+        hasher.update(output.cv().to_bytes());
+        hasher.update(output.cmu().to_bytes());
+        hasher.update(output.ephemeral_key().0);
     }
     hasher.finalize().into()
 }
@@ -288,6 +372,31 @@ pub(crate) mod tests {
     const IRONWOOD_ONLY: &[u8] = include_bytes!("../../shim/tests/fixtures/v6_ironwood_only.bin");
     const TRANSPARENT_ONLY: &[u8] =
         include_bytes!("../../shim/tests/fixtures/v6_transparent_only.bin");
+    // The Sapling fixtures carry real Groth16 proofs (tests/sapling_fixtures.rs).
+    const SAPLING_TO_IRONWOOD: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_sapling_to_ironwood.bin");
+    const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] =
+        include_bytes!("../tests/fixtures/v6_sapling_to_ironwood_resigned.bin");
+    const SAPLING_TO_IRONWOOD_BAD_SIG: &[u8] =
+        include_bytes!("../tests/fixtures/v6_sapling_to_ironwood_bad_sig.bin");
+    const SAPLING_TO_IRONWOOD_BAD_PROOF: &[u8] =
+        include_bytes!("../tests/fixtures/v6_sapling_to_ironwood_bad_proof.bin");
+    const IRONWOOD_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_ironwood_to_sapling.bin");
+    const V5_SAPLING_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v5_sapling_to_sapling.bin");
+    pub(crate) const SAPLING_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_sapling_to_sapling.bin");
+    const V5_SAPLING_DESHIELD: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v5_sapling_deshield.bin");
+    const SAPLING_DESHIELD: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_sapling_deshield.bin");
+    const V5_SHIELD_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v5_shield_to_sapling.bin");
+    const SHIELD_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_shield_to_sapling.bin");
+    const SAPLING_OUTPUTS_ONLY: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_sapling_outputs_only.bin");
     // A real migration from mainnet block 3,555,662, after NU7.
     const MAINNET_NU7_MIGRATION: &[u8] =
         include_bytes!("../../shim/tests/fixtures/mainnet_nu7_migration.bin");
@@ -304,6 +413,145 @@ pub(crate) mod tests {
         assert_eq!(inspected.transparent_outputs, 1);
         assert!(inspected.txid.is_some());
         assert!(inspected.verify());
+    }
+
+    #[test]
+    fn the_sapling_verifying_keys_are_the_official_ones() {
+        let (spend, output) = wagyu_zcash_parameters::load_sapling_parameters();
+        let spend_vk: &[u8] = include_bytes!("sapling-spend.vk");
+        let output_vk: &[u8] = include_bytes!("sapling-output.vk");
+        assert_eq!(spend_vk, &spend[..spend_vk.len()]);
+        assert_eq!(output_vk, &output[..output_vk.len()]);
+        assert!(
+            SAPLING_VERIFYING_KEYS.is_ok(),
+            "the keys load with point checks on"
+        );
+    }
+
+    #[test]
+    fn a_proven_sapling_to_ironwood_verifies_in_the_proven_lane() {
+        let inspected = inspect(SAPLING_TO_IRONWOOD);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(
+            inspected.bundle_keys.len(),
+            2,
+            "an Ironwood and a Sapling bundle"
+        );
+        assert!(inspected.verify());
+    }
+
+    #[test]
+    fn a_proven_ironwood_to_sapling_verifies() {
+        let inspected = inspect(IRONWOOD_TO_SAPLING);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(inspected.bundle_keys.len(), 2);
+        assert!(inspected.verify());
+    }
+
+    #[test]
+    fn a_proven_sapling_to_sapling_verifies() {
+        for bytes in [V5_SAPLING_TO_SAPLING, SAPLING_TO_SAPLING] {
+            let inspected = inspect(bytes);
+            assert_eq!(inspected.lane, Lane::Proven);
+            assert_eq!(inspected.bundle_keys.len(), 1);
+            assert!(inspected.verify());
+        }
+    }
+
+    #[test]
+    fn a_sapling_deshield_verifies() {
+        for bytes in [V5_SAPLING_DESHIELD, SAPLING_DESHIELD] {
+            let inspected = inspect(bytes);
+            assert_eq!(inspected.lane, Lane::Proven);
+            assert_eq!(inspected.transparent_outputs, 1);
+            assert!(inspected.verify());
+        }
+    }
+
+    #[test]
+    fn sapling_to_ironwood_has_no_orchard_nullifiers() {
+        assert!(inspect(SAPLING_TO_IRONWOOD).orchard_nullifiers.is_empty());
+    }
+
+    #[test]
+    fn the_sapling_nullifiers_are_read_from_the_sapling_bundle() {
+        let tx = Transaction::zcash_deserialize(SAPLING_TO_IRONWOOD).unwrap();
+        let expected: Vec<[u8; 32]> = tx.sapling_nullifiers().map(|nf| nf.into()).collect();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers, expected);
+        assert!(inspect(PROVEN_A).sapling_nullifiers.is_empty());
+    }
+
+    #[test]
+    fn a_bad_sapling_proof_fails() {
+        // The signatures are the good fixture's own; only the spend proof is
+        // another bundle's.
+        let inspected = inspect(SAPLING_TO_IRONWOOD_BAD_PROOF);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(
+            inspected.bundle_keys,
+            inspect(SAPLING_TO_IRONWOOD).bundle_keys
+        );
+        assert!(!inspected.verify());
+    }
+
+    #[test]
+    fn a_sapling_signature_over_the_wrong_sighash_fails() {
+        let inspected = inspect(SAPLING_TO_IRONWOOD_BAD_SIG);
+        assert_eq!(
+            inspected.bundle_keys,
+            inspect(SAPLING_TO_IRONWOOD).bundle_keys
+        );
+        assert!(!inspected.verify());
+    }
+
+    #[test]
+    fn re_signing_a_sapling_bundle_keeps_its_key() {
+        assert_ne!(SAPLING_TO_IRONWOOD, SAPLING_TO_IRONWOOD_RESIGNED);
+        let resigned = inspect(SAPLING_TO_IRONWOOD_RESIGNED);
+        assert!(resigned.verify());
+        assert_eq!(
+            resigned.bundle_keys,
+            inspect(SAPLING_TO_IRONWOOD).bundle_keys
+        );
+    }
+
+    #[test]
+    fn a_transparent_input_keeps_a_valid_sapling_bundle_out_of_the_proven_lane() {
+        for bytes in [SAPLING_TO_IRONWOOD, V5_SAPLING_TO_SAPLING] {
+            let inspected = inspect(&with_transparent_input(bytes));
+            assert_eq!(inspected.lane, Lane::Unverified);
+            assert!(inspected.bundle_keys.is_empty());
+            assert!(inspected.sapling_nullifiers.is_empty());
+            assert!(!inspected.needs_proof());
+        }
+    }
+
+    #[test]
+    fn shielding_into_sapling_is_unverified() {
+        for bytes in [V5_SHIELD_TO_SAPLING, SHIELD_TO_SAPLING] {
+            let inspected = inspect(bytes);
+            assert_eq!(inspected.lane, Lane::Unverified);
+            assert!(inspected.bundle_keys.is_empty());
+        }
+    }
+
+    #[test]
+    fn sapling_outputs_alone_are_unverified() {
+        let inspected = inspect(SAPLING_OUTPUTS_ONLY);
+        assert_eq!(inspected.lane, Lane::Unverified);
+        assert!(!inspected.needs_proof());
+        assert!(inspected.bundle_keys.is_empty());
+    }
+
+    #[test]
+    fn sapling_outputs_with_ironwood_are_proven() {
+        assert_eq!(inspect(IRONWOOD_TO_SAPLING).lane, Lane::Proven);
+    }
+
+    #[test]
+    fn one_sapling_spend_is_enough() {
+        assert_eq!(inspect(SAPLING_TO_SAPLING).lane, Lane::Proven);
     }
 
     #[test]
@@ -371,15 +619,18 @@ pub(crate) mod tests {
     fn each_class_lands_in_its_lane() {
         assert_eq!(inspect(&[0x42; 64]).lane, Lane::Unverified);
         assert_eq!(inspect(IRONWOOD_ONLY).lane, Lane::Unverified);
+        assert_eq!(inspect(SAPLING_TO_SAPLING).lane, Lane::Proven);
+        assert_eq!(inspect(SHIELD_TO_SAPLING).lane, Lane::Unverified);
         let transparent = inspect(TRANSPARENT_ONLY);
         assert_eq!(transparent.lane, Lane::Transparent);
         assert_eq!(transparent.spends.len(), 1);
         assert!(!transparent.needs_proof() && transparent.verify());
     }
 
-    /// `tx` with one transparent input added, its Orchard data untouched.
+    /// `tx` with one transparent input added, its shielded data untouched. A V5
+    /// transaction stays V5.
     pub(crate) fn with_transparent_input(tx: &[u8]) -> Vec<u8> {
-        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData, TxVersion};
         use zcash_protocol::consensus::BranchId;
         use zcash_transparent::bundle::{Authorized, Bundle, OutPoint, TxIn};
 
@@ -398,19 +649,32 @@ pub(crate) mod tests {
             u32::MAX,
         ));
         let mut bytes = Vec::new();
-        TransactionData::from_parts_v6(
-            tx.consensus_branch_id(),
-            tx.lock_time(),
-            tx.expiry_height(),
-            Some(transparent),
-            tx.sapling_bundle().cloned(),
-            tx.orchard_bundle().cloned(),
-            tx.ironwood_bundle().cloned(),
-        )
-        .freeze()
-        .expect("a V6 transaction freezes")
-        .write(&mut bytes)
-        .expect("writing to a Vec cannot fail");
+        let data = if tx.version() == TxVersion::V5 {
+            TransactionData::from_parts(
+                TxVersion::V5,
+                tx.consensus_branch_id(),
+                tx.lock_time(),
+                tx.expiry_height(),
+                Some(transparent),
+                None,
+                tx.sapling_bundle().cloned(),
+                tx.orchard_bundle().cloned(),
+            )
+        } else {
+            TransactionData::from_parts_v6(
+                tx.consensus_branch_id(),
+                tx.lock_time(),
+                tx.expiry_height(),
+                Some(transparent),
+                tx.sapling_bundle().cloned(),
+                tx.orchard_bundle().cloned(),
+                tx.ironwood_bundle().cloned(),
+            )
+        };
+        data.freeze()
+            .expect("a V5 or V6 transaction freezes")
+            .write(&mut bytes)
+            .expect("writing to a Vec cannot fail");
         bytes
     }
 
@@ -432,6 +696,11 @@ pub(crate) mod tests {
             (PROVEN_A, [0, 0, 2, 2, 0]),
             (PROVEN_B, [0, 0, 2, 2, 0]),
             (MAINNET_NU7_MIGRATION, [0, 0, 2, 2, 0]),
+            (SAPLING_TO_IRONWOOD, [1, 2, 0, 2, 0]),
+            (IRONWOOD_TO_SAPLING, [0, 2, 0, 2, 0]),
+            (SAPLING_TO_SAPLING, [1, 2, 0, 0, 0]),
+            (V5_SAPLING_DESHIELD, [1, 2, 0, 0, 0]),
+            (SAPLING_OUTPUTS_ONLY, [0, 2, 0, 0, 0]),
         ] {
             let tx = Transaction::zcash_deserialize(bytes).unwrap();
             assert_eq!(
@@ -444,7 +713,8 @@ pub(crate) mod tests {
                 ],
                 counts
             );
-            assert_eq!(inspect(bytes).shielded_cost, 4);
+            let sum = counts[..4].iter().sum::<usize>() + 2 * counts[4];
+            assert_eq!(inspect(bytes).shielded_cost, u32::try_from(sum).unwrap());
         }
     }
 

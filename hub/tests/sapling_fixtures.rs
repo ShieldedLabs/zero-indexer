@@ -163,7 +163,9 @@ fn tx_bytes(
 /// The shielded sighash, as zebra-chain computes it for the hub.
 fn sighash(bytes: &[u8]) -> [u8; 32] {
     let tx = Transaction::zcash_deserialize(&mut Cursor::new(bytes)).expect("zebra parses it");
-    let nu = tx.network_upgrade().expect("V5 and V6 carry their branch id");
+    let nu = tx
+        .network_upgrade()
+        .expect("V5 and V6 carry their branch id");
     tx.sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
         .expect("no transparent inputs, so no prevouts are needed")
         .0
@@ -458,7 +460,11 @@ fn regenerate_fixtures() {
         .expect("writing to a Vec cannot fail");
         bytes
     };
-    assert_eq!(sighash(&s2i_bad_proof), sighash(&s2i), "proofs are outside the sighash");
+    assert_eq!(
+        sighash(&s2i_bad_proof),
+        sighash(&s2i),
+        "proofs are outside the sighash"
+    );
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let shim = root.join("../shim/tests/fixtures");
@@ -467,13 +473,37 @@ fn regenerate_fixtures() {
         std::fs::write(dir.join(format!("{name}.bin")), bytes).expect("fixture written");
     };
     write(&shim, "v6_sapling_to_ironwood", &s2i);
-    write(&shim, "v6_ironwood_to_sapling", &ironwood_to_sapling.signed()[0]);
-    write(&shim, "v5_sapling_to_sapling", &sapling_to_sapling(true, 13).signed()[0]);
-    write(&shim, "v6_sapling_to_sapling", &sapling_to_sapling(false, 14).signed()[0]);
-    write(&shim, "v5_sapling_deshield", &deshield(true, 15).signed()[0]);
-    write(&shim, "v6_sapling_deshield", &deshield(false, 16).signed()[0]);
+    write(
+        &shim,
+        "v6_ironwood_to_sapling",
+        &ironwood_to_sapling.signed()[0],
+    );
+    write(
+        &shim,
+        "v5_sapling_to_sapling",
+        &sapling_to_sapling(true, 13).signed()[0],
+    );
+    write(
+        &shim,
+        "v6_sapling_to_sapling",
+        &sapling_to_sapling(false, 14).signed()[0],
+    );
+    write(
+        &shim,
+        "v5_sapling_deshield",
+        &deshield(true, 15).signed()[0],
+    );
+    write(
+        &shim,
+        "v6_sapling_deshield",
+        &deshield(false, 16).signed()[0],
+    );
     write(&shim, "v5_shield_to_sapling", &shield(true, 17).signed()[0]);
-    write(&shim, "v6_shield_to_sapling", &shield(false, 18).signed()[0]);
+    write(
+        &shim,
+        "v6_shield_to_sapling",
+        &shield(false, 18).signed()[0],
+    );
     write(&shim, "v6_sapling_outputs_only", &outputs_only.signed()[0]);
     write(&hub, "v6_sapling_to_ironwood_resigned", &s2i_resigned);
     write(&hub, "v6_sapling_to_ironwood_bad_sig", &s2i_bad_sig);
