@@ -71,7 +71,7 @@ A light wallet reads the chain through an indexer. Trial decryption happens on t
 
 A move of funds from one pool to another is public on chain. So the operator can join two facts. First, something was sent from this IP at time T. Second, a transaction moving this much appeared on chain at time T. The leak is in the network connection, outside the reach of shielded cryptography. The chain is permanent, so the link can be made later too.
 
-The worst case is the move from Orchard to Ironwood. Every Orchard holder has to make it in a fixed window. So a huge number of revealing transactions land close together. Zooko called it the worst privacy-loss event in Zcash history. We start with these transactions because they can wait for a batch. In this README, a *migration* is any transaction with Orchard actions.
+The worst case is the move from Orchard to Ironwood. Every Orchard holder has to make it in a fixed window. So a huge number of revealing transactions land close together. Zooko called it the worst privacy-loss event in Zcash history. We start with these transactions because they can wait for a batch. In this README, a *migration* is any transaction with Orchard actions or Sapling data.
 
 Wallets still speak the light-wallet protocol from [ZIP 307](https://zips.z.cash/zip-0307). The shim sits in front of an unmodified [lightwalletd](https://github.com/zcash/lightwalletd) or [Zaino](https://github.com/zingolabs/zaino). The enclaves are [AWS Nitro Enclaves](https://aws.amazon.com/ec2/nitro/nitro-enclaves/) run through [Caution](https://caution.co). The shim-to-hub hop can go over the [Nym](https://nymtech.net) mixnet. The adversaries are the server-side and network-metadata adversaries in Taylor Hornby's [wallet app threat model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html).
 
@@ -153,10 +153,10 @@ In the diagram at the top, the green boxes are attested enclaves. Before the hub
 The shim, `zero-indexer-shim`, decides where a `SendTransaction` goes by the pools it touches. It ignores amounts and destinations:
 
 ```text
-divert(tx) := is_orchard_touching(tx) || is_transparent_only_spend(tx)
+divert(tx) := is_orchard_touching(tx) || is_sapling_touching(tx) || is_transparent_only_spend(tx)
 ```
 
-Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. The shim decides before it contacts the indexer. With a hub configured, the shim diverts or refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
+Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim diverts or refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
 
 The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height, or by a clock estimate of it while the tip is stale. It also flushes at shutdown. With a count trigger, an attacker could flood the queue to isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that would exceed its lane's share of the flush budget. So each batch fits in one block.
 
