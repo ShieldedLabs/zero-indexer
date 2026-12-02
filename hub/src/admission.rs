@@ -690,7 +690,7 @@ pub(crate) mod tests {
             )
         };
         data.freeze()
-            .expect("a V5 or V6 transaction freezes")
+            .expect("a V5 or V6 transaction builds")
             .write(&mut bytes)
             .expect("writing to a Vec cannot fail");
         bytes

@@ -154,7 +154,7 @@ fn tx_bytes(
     };
     let mut bytes = Vec::new();
     data.freeze()
-        .expect("the transaction freezes")
+        .expect("the transaction builds")
         .write(&mut bytes)
         .expect("writing to a Vec cannot fail");
     bytes
@@ -455,7 +455,7 @@ fn regenerate_fixtures() {
             tx.ironwood_bundle().cloned(),
         )
         .freeze()
-        .expect("the transaction freezes")
+        .expect("the transaction builds")
         .write(&mut bytes)
         .expect("writing to a Vec cannot fail");
         bytes
