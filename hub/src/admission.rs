@@ -135,10 +135,26 @@ pub struct Inspected {
     /// The ZIP 218 shielded cost: Sapling spends and outputs, Orchard and
     /// Ironwood actions, and two per JoinSplit. 0 when the bytes do not parse.
     pub shielded_cost: u32,
+    /// Whether the [`Lane::Proven`] candidate carries a Sapling bundle.
+    sapling: bool,
     pending: Option<Pending>,
 }
 
 impl Inspected {
+    /// Whether the candidate was proven-eligible with a Sapling bundle: the
+    /// queue demotes it while the Sapling check is off.
+    pub fn has_sapling(&self) -> bool {
+        self.sapling
+    }
+
+    /// Move the candidate to [`Lane::Unverified`]: no bundle key and nothing to
+    /// verify. The nullifiers stay, so a refusal can still read them.
+    pub fn demote(&mut self) {
+        self.lane = Lane::Unverified;
+        self.bundle_keys.clear();
+        self.pending = None;
+    }
+
     /// Whether [`Self::verify`] has work to do.
     pub fn needs_proof(&self) -> bool {
         self.pending.is_some()
@@ -194,6 +210,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         spends: Vec::new(),
         transparent_outputs: 0,
         shielded_cost: 0,
+        sapling: false,
         pending: None,
     };
 
@@ -238,6 +255,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .map(|spend| spend.nullifier().0)
                 .collect();
             inspected.lane = Lane::Proven;
+            inspected.sapling = pending.sapling.is_some();
             inspected.pending = Some(pending);
         }
     } else if is_transparent_only_spend(&tx) {
