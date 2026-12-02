@@ -24,8 +24,9 @@
 //!   transaction the hub cannot parse is precisely one the shim deliberately
 //!   diverted because it could not read it either. Unparseable payloads are
 //!   queued with `expiry = None` and published, in the small unverified lane.
-//!   The amendment: a submission that touches Orchard must carry proofs that
-//!   verify ([`crate::admission`]), so junk costs its sender a proof. The node
+//!   The amendment: a submission that touches Orchard or Sapling must carry
+//!   proofs that verify ([`crate::admission`]), so junk costs its sender a
+//!   proof. The node
 //!   remains the only authority on everything that needs chain state.
 //! * **Three lanes, one cap.** The entry cap is split by what a submission
 //!   costs to forge: proven, transparent-only, and unverified. Free junk fills
@@ -37,8 +38,9 @@
 //!   tip is fresh and the observed height is above the mark. A keyless
 //!   `Anchor` on that path burns the payload hash.
 //! * **A shielded-cost budget per flush.** From NU7 a block holds 330 units
-//!   of ZIP 218 shielded cost. The queue keeps [`RESERVE`] of that for other
-//!   traffic, so one batch fits one block. Proven and transparent entries
+//!   of ZIP 218 shielded cost, and at most [`SAPLING_BLOCK_IO_LIMIT`] of it
+//!   Sapling. The queue keeps [`RESERVE`] of that for other traffic, so one
+//!   batch fits one block, Sapling only included. Proven and transparent entries
 //!   share [`FLUSH_BUDGET`] less [`UNVERIFIED_FLUSH_BUDGET`]. Unverified
 //!   entries have [`UNVERIFIED_FLUSH_BUDGET`] alone, so free bytes cannot
 //!   spend the proven room. A batch in flight counts until its flush ends.
@@ -148,6 +150,13 @@ pub const RESERVE: u32 = 50;
 
 /// The shielded cost one flush may carry: the block less the reserve.
 pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
+
+// A flush of Sapling only must fit one block.
+const _: () = assert!(FLUSH_BUDGET <= SAPLING_BLOCK_IO_LIMIT);
+
+/// The Sapling spends and outputs one block holds from NU7 (ZIP 218,
+/// `SAPLING_BLOCK_IO_LIMIT` in `zebra-consensus`'s `block.rs`).
+pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
 
 /// The share of [`FLUSH_BUDGET`] for the unverified lane. The proven and
 /// transparent lanes share the rest.
@@ -811,7 +820,7 @@ impl Queue {
     /// and `flush_interval` the cadence, together deciding whether this entry
     /// provably survives the flush that would publish it.
     ///
-    /// Blocking: a submission that touches Orchard has its proofs verified here,
+    /// Blocking: a submission that touches Orchard or Sapling has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
     /// runs first, and the queue's lock is never held across the proof check.
     /// The check takes one of [`VERIFY_SLOTS`], and is refused `Full` when none
