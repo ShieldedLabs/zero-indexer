@@ -75,7 +75,7 @@ wrong shape, not merely an unbuilt one.
   check is on` and `Sapling check is off` with `reason=quorum` at each change.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
   units. The hub keeps a reserve of 50 for other traffic, so a flush carries at
-  most 280: 248 for the proven and transparent lanes, and 32 for the
+  most 280: 216 for the proven and transparent lanes, and 64 for the
   unverified lane. A transaction counts against its lane's budget from
   admission until the flush that relays it ends.
 - **Flushes** the batch on a cadence, broadcasting every member to **every**

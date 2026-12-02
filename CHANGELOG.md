@@ -19,6 +19,10 @@ changelog under `zero-indexer`.
 - The hub refuses a submission that reuses a mined Sapling nullifier. It reads
   the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
   backfills them from Sapling activation to NU6.3 once per indexer.
+- The unverified lane's share of a flush grows from 32 to 64 units, and the
+  proven and transparent lanes' share drops from 248 to 216. The shim passes
+  a Sapling transaction through when its cost is over its hub lane's share,
+  because such a transaction can never leave the hub queue.
 - After a restart, Sapling candidates wait in the unverified lane until the
   Sapling backfill completes. The mainnet backfill time is still to be
   measured.

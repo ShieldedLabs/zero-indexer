@@ -159,8 +159,10 @@ const _: () = assert!(FLUSH_BUDGET <= SAPLING_BLOCK_IO_LIMIT);
 pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
 
 /// The share of [`FLUSH_BUDGET`] for the unverified lane. The proven and
-/// transparent lanes share the rest.
-pub const UNVERIFIED_FLUSH_BUDGET: u32 = 32;
+/// transparent lanes share the rest. 64 covers the measured peak of
+/// unverified Sapling and Orchard load per 60-block window (62, mainnet,
+/// 13.5 days to height 3,589,999), mostly shielding into Sapling.
+pub const UNVERIFIED_FLUSH_BUDGET: u32 = 64;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
 /// the mining margin (12). `batcher` owns both constants, and a test there

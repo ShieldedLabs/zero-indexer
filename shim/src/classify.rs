@@ -315,6 +315,39 @@ pub fn is_sapling_touching(tx: &Transaction) -> bool {
     tx.has_sapling_shielded_data()
 }
 
+/// The hub's lane shares of one flush (`hub/src/queue.rs`): the proven lane
+/// gets `FLUSH_BUDGET - UNVERIFIED_FLUSH_BUDGET`, the unverified lane
+/// `UNVERIFIED_FLUSH_BUDGET`. `hub/tests/shim_budgets.rs` keeps these equal.
+// shortcut: copied from the hub; move to the shared wire crate (#32) when it lands.
+pub const PROVEN_LANE_BUDGET: u32 = 216;
+/// See [`PROVEN_LANE_BUDGET`].
+pub const UNVERIFIED_LANE_BUDGET: u32 = 64;
+
+/// Whether a transaction of ZIP 218 shielded `cost` fits its hub lane in one
+/// flush. `proven_eligible` follows the hub: no transparent inputs, and a
+/// Sapling spend or an Orchard-protocol bundle.
+pub fn fits_a_flush(cost: u32, proven_eligible: bool) -> bool {
+    cost <= if proven_eligible {
+        PROVEN_LANE_BUDGET
+    } else {
+        UNVERIFIED_LANE_BUDGET
+    }
+}
+
+/// The Sapling arm's verdict. A Sapling transaction too large for its hub
+/// lane can never leave the hub queue, so it passes through. Such a large
+/// transaction is distinct on chain anyway, so a batch hides little of it.
+pub fn is_divertible_sapling(tx: &Transaction) -> bool {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let halo2 =
+        count(tx.orchard_actions().count()).saturating_add(count(tx.ironwood_actions().count()));
+    let cost = count(tx.sapling_spends_count())
+        .saturating_add(count(tx.sapling_outputs().count()))
+        .saturating_add(halo2);
+    let proven_eligible = tx.inputs().is_empty() && (tx.sapling_spends_count() > 0 || halo2 > 0);
+    is_sapling_touching(tx) && fits_a_flush(cost, proven_eligible)
+}
+
 /// The second arm: the transaction spends a transparent output and has
 /// transparent parts only.
 ///
@@ -372,7 +405,7 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     // The predicate. Presence of an Orchard bundle or of Sapling data, or a
     // transparent-only spend.
     let transparent_only = is_transparent_only_spend(&tx);
-    let class = if is_orchard_touching(&tx) || is_sapling_touching(&tx) || transparent_only {
+    let class = if is_orchard_touching(&tx) || is_divertible_sapling(&tx) || transparent_only {
         Class::Migration
     } else {
         Class::PassThrough
@@ -401,8 +434,8 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     // rather than silently passing a bundle through.
     debug_assert_eq!(
         class == Class::Migration,
-        orchard_actions > 0 || sapling_spends + sapling_outputs > 0 || transparent_only,
-        "an Orchard bundle must carry an action, a Sapling bundle a description"
+        orchard_actions > 0 || is_divertible_sapling(&tx) || transparent_only,
+        "an Orchard bundle must carry an action"
     );
 
     Evidence {
@@ -628,5 +661,12 @@ mod branch_id_tests {
                 ev.error
             );
         }
+    }
+    #[test]
+    fn a_sapling_transaction_too_large_for_its_lane_passes_through() {
+        assert!(fits_a_flush(PROVEN_LANE_BUDGET, true));
+        assert!(!fits_a_flush(PROVEN_LANE_BUDGET + 1, true));
+        assert!(fits_a_flush(UNVERIFIED_LANE_BUDGET, false));
+        assert!(!fits_a_flush(UNVERIFIED_LANE_BUDGET + 1, false));
     }
 }
