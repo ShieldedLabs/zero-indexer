@@ -31,7 +31,7 @@ SL aims to:
 
 ## Coordinated disclosure and embargo
 
-- SL discloses under coordinated disclosure. A finding stays embargoed until a fix is available and deployed, with a target of 90 days from triage. SL and the reporter may extend this by agreement for consensus or cryptography issues that need a network upgrade.
+- SL discloses under coordinated disclosure. A finding stays embargoed until a fix is deployed, with a target of 90 days from triage. For a fix that requires a network upgrade, such as a consensus or cryptography issue, SL agrees a longer embargo with the reporter and discloses on the agreed date.
 - For a finding that affects more than one Zcash implementation, SL coordinates with every affected organization under its bilateral agreements before any public disclosure.
 - SL credits the reporter in the public advisory, unless the reporter asks to stay anonymous.
 - SL publishes advisories for the software it maintains first, then widens coverage to external targets.
@@ -62,7 +62,7 @@ SL runs infrastructure built on other organizations' software, such as the DNS s
 
 Anyone who learns of an embargoed finding is under a trading blackout, from that moment until 48 hours after the finding is public. During the blackout they must not:
 
-- Trade ZEC, or any Zcash-related asset or derivative, on the basis of the finding.
+- Trade ZEC, or any Zcash-related asset or derivative.
 - Pass the finding to anyone outside the embargo.
 
 SL staff, SL contractors, and everyone admitted to an embargoed discussion are under the blackout.
