@@ -32,6 +32,8 @@ changelog under `zero-indexer`.
   that step. A hub shim's PCR0 and PCR1 change on re-assembly. To pass step 4,
   re-assemble and redeploy. Then push and tag the new commit at the
   `--app-source` URL.
+- The shim answers not found when a hub's transaction has bytes after its end.
+  A mixnet send of such bytes gets an empty txid, as on the HTTP path.
 
 ## v0.1.0 - 2026-11-20
 

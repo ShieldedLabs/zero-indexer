@@ -300,18 +300,10 @@ pub fn orchard_action_count(tx: &Transaction) -> usize {
     tx.orchard_actions().count()
 }
 
-/// [`classify`], plus the parsed facts the verdict rests on, for logging.
-///
-/// The verdict this returns is byte-for-byte the same decision `classify`
-/// makes: `classify` is defined in terms of this function, so the log line can
-/// never disagree with the routing decision.
-pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
+/// Parse `raw` as one transaction that occupies every byte.
+pub(crate) fn parse_exact(raw: &[u8]) -> Result<Transaction, String> {
     let mut cursor = Cursor::new(raw);
-
-    let tx = match Transaction::zcash_deserialize(&mut cursor) {
-        Ok(tx) => tx,
-        Err(err) => return Evidence::unparseable(raw.len(), err.to_string()),
-    };
+    let tx = Transaction::zcash_deserialize(&mut cursor).map_err(|err| err.to_string())?;
 
     // Zebra's deserializer stops at the end of the transaction and ignores
     // whatever follows, so a body with trailing junk parses Ok. Reject it: we
@@ -319,15 +311,25 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     // prefix of them. Verified: a valid tx plus 16 junk bytes deserializes Ok
     // without this check.
     if cursor.position() != raw.len() as u64 {
-        return Evidence::unparseable(
-            raw.len(),
-            format!(
-                "trailing bytes: parsed {} of {} bytes",
-                cursor.position(),
-                raw.len()
-            ),
-        );
+        return Err(format!(
+            "trailing bytes: parsed {} of {} bytes",
+            cursor.position(),
+            raw.len()
+        ));
     }
+    Ok(tx)
+}
+
+/// [`classify`], plus the parsed facts the verdict rests on, for logging.
+///
+/// The verdict this returns is byte-for-byte the same decision `classify`
+/// makes: `classify` is defined in terms of this function, so the log line can
+/// never disagree with the routing decision.
+pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
+    let tx = match parse_exact(raw) {
+        Ok(tx) => tx,
+        Err(error) => return Evidence::unparseable(raw.len(), error),
+    };
 
     // The predicate. Presence of an Orchard bundle, or a transparent-only spend.
     let transparent_only = is_transparent_only_spend(&tx);
@@ -399,7 +401,7 @@ mod tests {
     const V6_IRONWOOD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_ironwood_only.bin");
 
     fn parse(raw: &[u8]) -> Transaction {
-        Transaction::zcash_deserialize(&mut Cursor::new(raw)).expect("fixture parses")
+        parse_exact(raw).expect("fixture parses")
     }
 
     #[test]
