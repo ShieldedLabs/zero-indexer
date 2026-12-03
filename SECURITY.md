@@ -1,6 +1,6 @@
 # Security policy
 
-Report vulnerabilities in `zero-indexer` through the Shielded Labs security disclosure group on Signal. The rest of the Zero distribution uses the same channel.
+Report vulnerabilities in `zero-indexer` through the Shielded Labs security disclosure group on Signal. Other Shielded Labs software uses the same channel.
 
 ## Report a vulnerability
 
@@ -29,4 +29,4 @@ The threat model and the known limitations are in [`THREAT-MODEL.md`](./THREAT-M
 
 ## Embargo and response times
 
-The embargo length and the response times will be in the Shielded Labs disclosure policy. That policy is a draft. This file will link to it after publication.
+The embargo length, response times, safe harbor, and trading blackout are in the [Shielded Labs security disclosure policy](./DISCLOSURE-POLICY.md) in this repository.
