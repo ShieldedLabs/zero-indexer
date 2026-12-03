@@ -34,7 +34,7 @@ CHECK_TIERS=simulation sh spec/quint/check.sh
 - `guards.sh` checks the repository's own claims, so that fixed review findings stay fixed.
 - The `proto/gen` command regenerates the gRPC code in `proto/src`. Change `proto/src` only through this command. Use `protoc` 36.2, the version CI pins, so that the output matches CI.
 - `CHECK_TIERS=simulation sh spec/quint/check.sh` runs the quick simulation tiers of the Quint spec. It needs Node.js, because it runs Quint with `npx`. On first use, Quint downloads its Rust evaluator.
-- The exhaustive TLC tier needs Java and about 16 GB of memory for a full local run. Quint downloads Apalache, which carries TLC, on first use. CI runs this tier in three shards, with `CHECK_TIERS=tlc`, `CHECK_SHARD=1/3` to `3/3`, `QUINT_JOBS=4`, `TLC_HEAP=3g` and `TLC_TIMEOUT=900`.
+- The exhaustive TLC tier needs Java and about 16 GB of memory for a full local run. Quint downloads Apalache, which carries TLC, on first use. CI runs this tier in four shards, with `CHECK_TIERS=tlc`, `CHECK_SHARD=1/4` to `4/4`, `QUINT_JOBS=4`, `TLC_WORKERS=4`, `TLC_HEAP=4g` and `TLC_TIMEOUT=900`.
 
 ## Pull requests
 
