@@ -36,6 +36,7 @@ changelog under `zero-indexer`.
   A mixnet send of such bytes gets an empty txid, as on the HTTP path.
 - The hub refuses a burned proof that is still in flight as `Rejected`. Before,
   it answered `Duplicate` until the flight ended.
+- The hub judges its nullifier views at the observed chain tip.
 
 ## v0.1.0 - 2026-11-20
 
