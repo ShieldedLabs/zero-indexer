@@ -21,13 +21,14 @@ module types {
   /// shim's routing rule over it is `treatAsMigration` in `shim.qnt`.
   ///
   /// - `OrchardTouching`: at least one Orchard action.
+  /// - `SaplingTouching`: Sapling data, and no Orchard action.
   /// - `TransparentOnly`: transparent parts only, with no Sprout, Sapling,
   ///   Orchard or Ironwood data.
-  /// - `OtherShielded`: a Sprout, Sapling or Ironwood bundle, and no Orchard
-  ///   action.
+  /// - `OtherShielded`: a Sprout or Ironwood bundle, with no Orchard action
+  ///   and no Sapling data.
   /// - `Unparseable`: the shim's own parser gives up. It is treated as a
   ///   migration, never forwarded.
-  type Class = OrchardTouching | TransparentOnly | OtherShielded | Unparseable
+  type Class = OrchardTouching | SaplingTouching | TransparentOnly | OtherShielded | Unparseable
 
   /// A transaction's bytes, abstracted to what a party can compute from them.
   ///
@@ -73,11 +74,20 @@ module types {
       | Some(expiry) => expiry >= payload.created + minWalletExpiry
     }
 
-  /// Whether the hub can read Orchard proofs in `payload`, and so can burn
-  /// them: it parses, touches Orchard and has no transparent inputs. Only
+  /// Whether the hub can read proofs in `payload`, and so can burn them: it
+  /// parses, touches Orchard or Sapling and has no transparent inputs. Only
   /// such a payload has bundle keys.
+  ///
+  /// A `SaplingTouching` payload stands for one that meets the code's
+  /// proven-lane rule: one or more Sapling spends, or a bundle with a Halo2
+  /// proof. Sapling outputs with no other bundle are unbalanced on chain, and
+  /// the model omits them.
   pure def hasProof(payload: Payload): bool =
-    payload.class == OrchardTouching and isSome(payload.txid) and payload.spends == Set()
+    and {
+      payload.class == OrchardTouching or payload.class == SaplingTouching,
+      isSome(payload.txid),
+      payload.spends == Set(),
+    }
 
   /// Whether two payloads are different bytes with the same transaction id.
   pure def areTwins(left: Payload, right: Payload): bool =

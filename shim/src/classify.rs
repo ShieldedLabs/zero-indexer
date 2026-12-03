@@ -3,7 +3,8 @@
 //! What it detects is ORCHARD ACTIVITY: a transaction that carries any Orchard
 //! actions at all. Not an exit, not a direction, not an amount. Presence. A
 //! second arm, below, catches the transparent-only spend that follows an
-//! Orchard-funded TEX payment.
+//! Orchard-funded TEX payment. A third arm catches SAPLING ACTIVITY in the same
+//! form.
 //!
 //! This is Zooko's ruling on the classifier's scope, in his words: any
 //! transaction that has any Orchard actions in it is (a) potentially
@@ -57,6 +58,15 @@
 //! Ironwood included (decided 2026-10-27). A transparent spend that also carries
 //! a shielded bundle, such as auto-shielding into Ironwood, still passes through.
 //!
+//! THE THIRD ARM: SAPLING. A transaction that carries Sapling data (one or more
+//! Sapling spends or outputs) is diverted, by presence, in the same form as the
+//! Orchard arm. Sapling is a legacy pool, and a Sapling spend identifies the
+//! sender in the same way as an Orchard spend: it reveals that this IP controls
+//! Sapling funds. The hub verifies the Groth16 proofs of a Sapling bundle, so a
+//! Sapling transaction gets a proven slot in a batch. The arm keeps the
+//! Ironwood boundary of the Orchard arm: an Ironwood-only transaction still
+//! passes through.
+//!
 //! This is the highest-stakes code in the shim. A false negative (a transaction
 //! carrying Orchard actions classified as `PassThrough`) is a privacy leak,
 //! because the transaction is then broadcast through the operator's own indexer,
@@ -89,8 +99,9 @@ use zebra_chain::{serialization::ZcashDeserialize, transaction::Transaction};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     /// The transaction TOUCHES ORCHARD (it carries at least one Orchard action),
-    /// or it is a TRANSPARENT-ONLY SPEND. Privacy-critical: must not be
-    /// broadcast through the operator's indexer.
+    /// TOUCHES SAPLING (it carries Sapling data), or it is a TRANSPARENT-ONLY
+    /// SPEND. Privacy-critical: must not be broadcast through the operator's
+    /// indexer.
     ///
     /// A note on the name. Post-NU6.3 any Orchard activity is legacy-fund
     /// activity, so batching all of it is the right behaviour, but "Migration"
@@ -99,15 +110,16 @@ pub enum Class {
     /// moves nothing anywhere, and a transparent-only spend may have no Orchard
     /// history at all. The variant keeps its name because it is what the log
     /// lines, the routing helper and the operator docs already call the diverted
-    /// class; [`is_orchard_touching`] and [`is_transparent_only_spend`] are the
-    /// accurate names for the predicates behind it. Both arms log the same
-    /// label, so an INFO line never says which kind of transaction was diverted.
+    /// class; [`is_orchard_touching`], [`is_sapling_touching`] and
+    /// [`is_transparent_only_spend`] are the accurate names for the predicates
+    /// behind it. All arms log the same label, so an INFO line never says which
+    /// kind of transaction was diverted.
     Migration,
-    /// A transaction with no Orchard bundle that is not a transparent-only
-    /// spend. Sapling and Ironwood transactions land here, with or without
-    /// transparent parts, which is the point. Ironwood is the new pool where
-    /// ordinary time-sensitive commerce lives, and it is forwarded to the
-    /// backing indexer.
+    /// A transaction with no Orchard bundle and no Sapling data that is not a
+    /// transparent-only spend. Ironwood and Sprout transactions and coinbases
+    /// land here, with or without transparent parts, which is the point.
+    /// Ironwood is the new pool where ordinary time-sensitive commerce lives,
+    /// and it is forwarded to the backing indexer.
     PassThrough,
     /// The bytes did not parse as a Zcash transaction. The caller treats this
     /// as a migration (fail-safe for privacy), never as a pass-through.
@@ -169,9 +181,16 @@ pub struct Evidence {
     /// logged because it is what tells an operator where an Orchard withdrawal
     /// went (into Ironwood, or out to transparent or Sapling).
     pub ironwood_vb: i64,
-    /// Sapling value balance in zatoshis. Not part of the predicate; logged
-    /// because Orchard activity that also touches Sapling is worth seeing.
+    /// Sapling value balance in zatoshis. Evidence only: the Sapling arm reads
+    /// the presence of Sapling data, which `sapling_spends` and
+    /// `sapling_outputs` show.
     pub sapling_vb: i64,
+    /// How many Sapling spends the transaction carries. With
+    /// `sapling_outputs`, **the deciding fact for the Sapling arm**: a sum
+    /// above zero is a `Migration`.
+    pub sapling_spends: usize,
+    /// How many Sapling outputs the transaction carries.
+    pub sapling_outputs: usize,
     /// `None` when the transaction sets no expiry.
     pub expiry_height: Option<u32>,
     /// Transparent input count.
@@ -223,6 +242,8 @@ impl Evidence {
             orchard_vb: 0,
             ironwood_vb: 0,
             sapling_vb: 0,
+            sapling_spends: 0,
+            sapling_outputs: 0,
             expiry_height: None,
             inputs: 0,
             outputs: 0,
@@ -236,11 +257,13 @@ impl Evidence {
 /// The turnstile predicate.
 ///
 /// ```text
-/// divert(tx) := is_orchard_touching(tx) || is_transparent_only_spend(tx)
+/// divert(tx) := is_orchard_touching(tx)
+///             || is_sapling_touching(tx)
+///             || is_transparent_only_spend(tx)
 /// ```
 ///
 /// No version guard, no destination check, no amount, no sign. See the module
-/// docs for Zooko's rationale and for the second arm.
+/// docs for Zooko's rationale and for the second and third arms.
 ///
 /// Pure: no I/O, no state.
 pub fn classify(raw: &[u8]) -> Class {
@@ -270,9 +293,59 @@ pub fn classify(raw: &[u8]) -> Class {
 /// The boundary this must NOT cross: Ironwood. A V6 carrying only Ironwood
 /// actions reads `has_orchard_shielded_data() == false` and passes through,
 /// because Ironwood is the new pool where ordinary time-sensitive commerce lives
-/// and Zooko's time-insensitivity rationale does not extend to it.
+/// and Zooko's time-insensitivity rationale does not extend to it. Sapling is
+/// the third arm, [`is_sapling_touching`].
 pub fn is_orchard_touching(tx: &Transaction) -> bool {
     tx.has_orchard_shielded_data()
+}
+
+/// The third arm: the transaction carries Sapling data.
+///
+/// Written as presence, the same form as [`is_orchard_touching`]. A parsed
+/// Sapling bundle has one or more spends or outputs: `sapling-crypto`'s
+/// `Bundle::from_parts` returns `None` when both are empty, and V5 and V6 read
+/// the bundle through it. `an_empty_sapling_bundle_is_no_bundle` and
+/// `presence_and_counts_agree` pin this. The function is version-agnostic, so a
+/// V4 Sapling transaction is caught too. The caller refuses V4 as a retired
+/// format.
+///
+/// The arm keeps the Ironwood boundary: an Ironwood-only V6 has no Sapling data
+/// and passes through.
+pub fn is_sapling_touching(tx: &Transaction) -> bool {
+    tx.has_sapling_shielded_data()
+}
+
+/// The hub's lane shares of one flush (`hub/src/queue.rs`): the proven lane
+/// gets `FLUSH_BUDGET - UNVERIFIED_FLUSH_BUDGET`, the unverified lane
+/// `UNVERIFIED_FLUSH_BUDGET`. `hub/tests/shim_budgets.rs` keeps these equal.
+// shortcut: copied from the hub; move to the shared wire crate (#32) when it lands.
+pub const PROVEN_LANE_BUDGET: u32 = 216;
+/// See [`PROVEN_LANE_BUDGET`].
+pub const UNVERIFIED_LANE_BUDGET: u32 = 64;
+
+/// Whether a transaction of ZIP 218 shielded `cost` fits its hub lane in one
+/// flush. `proven_eligible` follows the hub: no transparent inputs, and a
+/// Sapling spend or an Orchard-protocol bundle.
+pub fn fits_a_flush(cost: u32, proven_eligible: bool) -> bool {
+    cost <= if proven_eligible {
+        PROVEN_LANE_BUDGET
+    } else {
+        UNVERIFIED_LANE_BUDGET
+    }
+}
+
+/// The Sapling arm's verdict. A Sapling transaction too large for its hub
+/// lane can never leave the hub queue, so it passes through. Such a large
+/// transaction is distinct on chain anyway, so a batch hides little of it.
+pub fn is_divertible_sapling(tx: &Transaction) -> bool {
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    let halo2 =
+        count(tx.orchard_actions().count()).saturating_add(count(tx.ironwood_actions().count()));
+    let cost = count(tx.sapling_spends_count())
+        .saturating_add(count(tx.sapling_outputs().count()))
+        .saturating_add(halo2);
+    let proven_eligible = tx.inputs().is_empty() && (tx.sapling_spends_count() > 0 || halo2 > 0);
+    is_sapling_touching(tx) && fits_a_flush(cost, proven_eligible)
 }
 
 /// The second arm: the transaction spends a transparent output and has
@@ -329,9 +402,10 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
         );
     }
 
-    // The predicate. Presence of an Orchard bundle, or a transparent-only spend.
+    // The predicate. Presence of an Orchard bundle or of Sapling data, or a
+    // transparent-only spend.
     let transparent_only = is_transparent_only_spend(&tx);
-    let class = if is_orchard_touching(&tx) || transparent_only {
+    let class = if is_orchard_touching(&tx) || is_divertible_sapling(&tx) || transparent_only {
         Class::Migration
     } else {
         Class::PassThrough
@@ -350,15 +424,18 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     let orchard_vb = tx.orchard_value_balance().orchard_amount().zatoshis();
     let ironwood_vb = tx.ironwood_value_balance().ironwood_amount().zatoshis();
     let sapling_vb = tx.sapling_value_balance().sapling_amount().zatoshis();
+    let sapling_spends = tx.sapling_spends_count();
+    let sapling_outputs = tx.sapling_outputs().count();
 
-    // The equivalence the predicate relies on, checked where it is used. A
-    // bundle is an AtLeastOne, so an Orchard bundle with zero actions cannot be
-    // constructed or deserialized; if that ever changes, this fires in debug and
-    // CI rather than silently passing a bundle through.
+    // The equivalences the predicate relies on, checked where they are used.
+    // A bundle is an AtLeastOne, so an Orchard bundle with zero actions cannot
+    // be constructed or deserialized, and a Sapling bundle has one or more
+    // spends or outputs. If that ever changes, this fires in debug and CI
+    // rather than silently passing a bundle through.
     debug_assert_eq!(
         class == Class::Migration,
-        orchard_actions > 0 || transparent_only,
-        "an Orchard bundle must carry at least one action"
+        orchard_actions > 0 || is_divertible_sapling(&tx) || transparent_only,
+        "an Orchard bundle must carry an action"
     );
 
     Evidence {
@@ -368,6 +445,8 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
         orchard_vb,
         ironwood_vb,
         sapling_vb,
+        sapling_spends,
+        sapling_outputs,
         expiry_height: tx.expiry_height().map(|height| height.0),
         inputs: tx.inputs().len(),
         outputs: tx.outputs().len(),
@@ -397,6 +476,22 @@ mod tests {
     /// V6 with an Ironwood bundle and NO Orchard bundle: ordinary Ironwood
     /// commerce, which must keep passing through.
     const V6_IRONWOOD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_ironwood_only.bin");
+
+    /// The Sapling fixtures, built with real proofs by the hub's
+    /// `tests/sapling_fixtures.rs`. Each carries Sapling data.
+    const SAPLING: [&[u8]; 9] = [
+        include_bytes!("../tests/fixtures/v6_sapling_to_ironwood.bin"),
+        include_bytes!("../tests/fixtures/v6_ironwood_to_sapling.bin"),
+        include_bytes!("../tests/fixtures/v5_sapling_to_sapling.bin"),
+        include_bytes!("../tests/fixtures/v6_sapling_to_sapling.bin"),
+        include_bytes!("../tests/fixtures/v5_sapling_deshield.bin"),
+        include_bytes!("../tests/fixtures/v6_sapling_deshield.bin"),
+        include_bytes!("../tests/fixtures/v5_shield_to_sapling.bin"),
+        include_bytes!("../tests/fixtures/v6_shield_to_sapling.bin"),
+        include_bytes!("../tests/fixtures/v6_sapling_outputs_only.bin"),
+    ];
+
+    const V6_TRANSPARENT_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_transparent_only.bin");
 
     fn parse(raw: &[u8]) -> Transaction {
         Transaction::zcash_deserialize(&mut Cursor::new(raw)).expect("fixture parses")
@@ -440,6 +535,52 @@ mod tests {
         for bytes in [V6_MIGRATION, V6_REVERSE, V6_ORCHARD_ZERO, V6_IRONWOOD_ONLY] {
             let tx = parse(bytes);
             assert_eq!(is_orchard_touching(&tx), orchard_action_count(&tx) > 0);
+        }
+    }
+
+    #[test]
+    fn the_sapling_arm_is_the_presence_of_sapling_data() {
+        for bytes in SAPLING {
+            assert!(is_sapling_touching(&parse(bytes)));
+            assert_eq!(classify(bytes), Class::Migration);
+        }
+        // The Ironwood boundary holds for the Sapling arm too.
+        for bytes in [V6_IRONWOOD_ONLY, V6_MIGRATION, V6_TRANSPARENT_ONLY] {
+            assert!(!is_sapling_touching(&parse(bytes)));
+        }
+    }
+
+    #[test]
+    fn an_empty_sapling_bundle_is_no_bundle() {
+        // A V5 transaction with no transparent parts, `nSpendsSapling = 0`,
+        // `nOutputsSapling = 0` and `nActionsOrchard = 0`.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(0x8000_0000u32 | 5).to_le_bytes()); // fOverwintered | version
+        raw.extend_from_slice(&0x26A7_270Au32.to_le_bytes()); // nVersionGroupId
+        raw.extend_from_slice(&0xC2D6_D0B4u32.to_le_bytes()); // nConsensusBranchId (NU5)
+        raw.extend_from_slice(&0u32.to_le_bytes()); // lock_time
+        raw.extend_from_slice(&0u32.to_le_bytes()); // expiry_height
+        raw.extend_from_slice(&[0; 5]); // tx_in, tx_out, spends, outputs, actions
+        let tx = parse(&raw);
+        assert!(!tx.has_sapling_shielded_data());
+        assert!(!is_sapling_touching(&tx));
+        assert_eq!(classify(&raw), Class::PassThrough);
+    }
+
+    #[test]
+    fn presence_and_counts_agree() {
+        for bytes in SAPLING.into_iter().chain([
+            V6_MIGRATION,
+            V6_REVERSE,
+            V6_ORCHARD_ZERO,
+            V6_IRONWOOD_ONLY,
+            V6_TRANSPARENT_ONLY,
+        ]) {
+            let evidence = classify_with_evidence(bytes);
+            assert_eq!(
+                is_sapling_touching(&parse(bytes)),
+                evidence.sapling_spends + evidence.sapling_outputs > 0
+            );
         }
     }
 
@@ -520,5 +661,12 @@ mod branch_id_tests {
                 ev.error
             );
         }
+    }
+    #[test]
+    fn a_sapling_transaction_too_large_for_its_lane_passes_through() {
+        assert!(fits_a_flush(PROVEN_LANE_BUDGET, true));
+        assert!(!fits_a_flush(PROVEN_LANE_BUDGET + 1, true));
+        assert!(fits_a_flush(UNVERIFIED_LANE_BUDGET, false));
+        assert!(!fits_a_flush(UNVERIFIED_LANE_BUDGET + 1, false));
     }
 }

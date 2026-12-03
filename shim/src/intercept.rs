@@ -1021,6 +1021,8 @@ fn log_verdict(inspection: &Inspection, frame: &[u8]) {
                 orchard_vb = %format!("{:+}", evidence.orchard_vb),
                 ironwood_vb = %format!("{:+}", evidence.ironwood_vb),
                 sapling_vb = %format!("{:+}", evidence.sapling_vb),
+                sapling_spends = evidence.sapling_spends,
+                sapling_outputs = evidence.sapling_outputs,
                 expiry = ?evidence.expiry_height,
                 inputs = evidence.inputs,
                 outputs = evidence.outputs,

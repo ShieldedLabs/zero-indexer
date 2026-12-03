@@ -64,6 +64,11 @@ orchard = "0.16"
 rand010 = { package = "rand", version = "0.10" }
 zcash_protocol = "0.11"
 
+# The Groth16 verifier for Sapling bundles (src/admission.rs). Already in the
+# graph through zebra-chain, with the same `circuit` feature, so this adds no
+# crate to the lockfile.
+sapling-crypto = "0.9"
+
 # The wallet expiry floor (`MIN_WALLET_EXPIRY`) is the crate's
 # `NU7_DEFAULT_TX_EXPIRY_DELTA`. Already in the graph through zebra-chain, so
 # this adds no crate to the lockfile.
@@ -158,6 +163,11 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 zcash_transparent = "0.11"
 incrementalmerkletree = "0.9"
 
+# The official Sapling parameters, for tests/sapling_fixtures.rs and the test
+# that pins the embedded verifying keys to them. Dev only: the release binary
+# embeds the two verifying keys, about 1.5 KB each.
+wagyu-zcash-parameters = "0.2"
+
 # The admission tests verify real Halo2 proofs, and building the verifying key
 # alone takes minutes at opt-level 0. The release build is unaffected.
 [profile.dev.package.halo2_proofs]
@@ -182,6 +192,22 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.blake2b_simd]
+opt-level = 3
+
+# The same for the Sapling tests, which verify real Groth16 proofs.
+[profile.dev.package.bls12_381]
+opt-level = 3
+
+[profile.dev.package.jubjub]
+opt-level = 3
+
+[profile.dev.package.groth16]
+opt-level = 3
+
+[profile.dev.package.bellman]
+opt-level = 3
+
+[profile.dev.package.sapling-crypto]
 opt-level = 3
 
 # Substitute the vendored slim copy of nym-upgrade-mode-check (see

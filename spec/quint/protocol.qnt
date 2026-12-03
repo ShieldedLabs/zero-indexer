@@ -69,9 +69,13 @@ module protocol {
   /// Bytes the shim cannot parse and neither can a hub: no txid, no expiry.
   pure val junk: Payload =
     { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
-  /// A Sapling payment with no transparent inputs. The shim forwards it.
+  /// An Ironwood payment with no transparent inputs. The shim forwards it.
   pure val plain: Payload =
     { id: "plain", txid: Some("plain"), created: 1, expiry: Some(9), class: OtherShielded, spends: Set(), oversize: false, actions: 2 }
+  /// A Sapling payment with no transparent inputs. The shim diverts it, and
+  /// the hub reads its proofs.
+  pure val sapling: Payload =
+    { id: "sapling", txid: Some("sapling"), created: 1, expiry: Some(9), class: SaplingTouching, spends: Set(), oversize: false, actions: 2 }
   /// The second leg of the TEX payment `early` starts: transparent parts only,
   /// and its one prevout is `early`'s single-use output. The shim diverts it
   /// by its shape.
@@ -91,7 +95,7 @@ module protocol {
 
   /// One hub, the mixnet transport, every component honest.
   pure val baseline: Config = {
-    payloads: Set(early, late, tight, junk, plain, tex),
+    payloads: Set(early, late, tight, junk, plain, sapling, tex),
     maxRequests: 3,
     roles: allHonest,
   }
@@ -376,8 +380,8 @@ module protocol {
   // Guarantees
   // ------------------------------------------------------------------------
 
-  /// What the operator may be given, read from the pools alone: a Sprout,
-  /// Sapling or Ironwood transaction, or a coinbase. It does not call the
+  /// What the operator may be given, read from the pools alone: a Sprout or
+  /// Ironwood transaction, or a coinbase. It does not call the
   /// shim's `treatAsMigration`, so a change to the shim cannot move it.
   pure def mayReachOperator(payload: Payload): bool =
     or {
@@ -386,7 +390,7 @@ module protocol {
     }
 
   /// G1. The operator sees no migration: everything the shim hands it is a
-  /// Sprout, Sapling or Ironwood transaction or a coinbase.
+  /// Sprout or Ironwood transaction or a coinbase.
   pure def operatorBlindIn(s: System): bool =
     s.operator.forall(payload => mayReachOperator(payload))
 

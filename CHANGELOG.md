@@ -10,6 +10,23 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- The shim diverts every transaction that carries Sapling data, the same as
+  one with Orchard actions. A V4 Sapling transaction gets the retired-format
+  refusal (ZIP 2003). Ship this shim with a hub from the same release.
+- The hub verifies Sapling Groth16 proofs and signatures in the proven lane,
+  next to the Halo2 path. A transaction whose only shielded bundle is Sapling
+  needs one or more Sapling spends for a proven slot.
+- The hub refuses a submission that reuses a mined Sapling nullifier. It reads
+  the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
+  backfills them from Sapling activation to NU6.3 once per indexer.
+- The unverified lane's share of a flush grows from 32 to 64 units, and the
+  proven and transparent lanes' share drops from 248 to 216. The shim passes
+  a Sapling transaction through when its cost is over its hub lane's share,
+  because such a transaction can never leave the hub queue.
+- After a restart, Sapling candidates wait in the unverified lane until the
+  Sapling backfill completes. The mainnet backfill time is still to be
+  measured.
+
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5
   times faster. It now reads 5 000 blocks per `GetBlockRangeNullifiers` call,
   up from 1 000. The hub dials a new connection for each call, so the number

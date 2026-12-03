@@ -107,7 +107,7 @@ from hub `Confirmed`).
 
 | method | predicate |
 |---|---|
-| `SendTransaction` | **Content-conditional, not txid-conditional.** Strip the 5-byte gRPC frame, decode `RawTransaction`, run the pure `classify()` (`shim/src/classify.rs`). Divert iff `is_orchard_touching(tx)` (`has_orchard_shielded_data()`, a bundle with >=1 action) or `is_transparent_only_spend(tx)` (spends a prevout, transparent parts only: the second leg of a ZIP 320 TEX payment, whose prevout names the first). Everything else (Sapling, **Ironwood**, with or without transparent parts, and coinbase) forwards. Ironwood is deliberately not a divert arm: new pool, time-sensitive commerce. A V1 to V4 transaction that would divert is refused instead with a `SendResponse` error: ZIP 2003 retired those formats at NU7, so no node accepts one. A V5 or V6 transaction on a consensus branch the build does not know is refused the same way, since after a network upgrade that is what a shim built before it is sent. **Fail safe toward divert**, never forward: an unparseable body other than an unknown branch, gRPC compression flag set, `grpc-encoding != identity`, frame shorter than 5 bytes, length over/under-running the body. A single false negative here defeats the whole system. |
+| `SendTransaction` | **Content-conditional, not txid-conditional.** Strip the 5-byte gRPC frame, decode `RawTransaction`, run the pure `classify()` (`shim/src/classify.rs`). Divert iff `is_orchard_touching(tx)` (`has_orchard_shielded_data()`, a bundle with >=1 action), `is_sapling_touching(tx)` (`has_sapling_shielded_data()`, a bundle with >=1 spend or output) or `is_transparent_only_spend(tx)` (spends a prevout, transparent parts only: the second leg of a ZIP 320 TEX payment, whose prevout names the first). Everything else (**Ironwood**, Sprout, with or without transparent parts, and coinbase) forwards. Ironwood is deliberately not a divert arm: new pool, time-sensitive commerce. A V1 to V4 transaction that would divert (a V4 Sapling transaction included) is refused instead with a `SendResponse` error: ZIP 2003 retired those formats at NU7, so no node accepts one. A V5 or V6 transaction on a consensus branch the build does not know is refused the same way, since after a network upgrade that is what a shim built before it is sent. **Fail safe toward divert**, never forward: an unparseable body other than an unknown branch, gRPC compression flag set, `grpc-encoding != identity`, frame shorter than 5 bytes, length over/under-running the body. A single false negative here defeats the whole system. |
 
 The divert arm is also where the shim's interception state is seeded: it buffers
 the exact raw migration bytes, computes the txid, and records the tx's transparent
@@ -206,9 +206,10 @@ is timing, wallet behaviour, the new trust shift, and batch size.
   window removes them from the operator; the residual is then only whether to do
   that always (see open decisions).
 - **A shielded transaction that spends a migration's transparent output.** The
-  transparent-only arm diverts every second TEX leg, but a transaction that
-  spends a migration's output and also carries a Sapling or Ironwood bundle still
-  forwards, and its prevout names the migration. Example: a wallet deshields
+  transparent-only arm diverts every second TEX leg, and the Sapling arm diverts
+  every transaction with Sapling data. A transaction that spends a migration's
+  output and also carries an Ironwood bundle still forwards, and its prevout
+  names the migration. Example: a wallet deshields
   Orchard to its own t-address, then auto-shields that output into Ironwood.
   Catching it needs the parent, which the stateless shim does not hold. It sits
   with the conceded transparent-pool leak in `THREAT-MODEL.md`.

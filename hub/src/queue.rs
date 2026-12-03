@@ -24,8 +24,9 @@
 //!   transaction the hub cannot parse is precisely one the shim deliberately
 //!   diverted because it could not read it either. Unparseable payloads are
 //!   queued with `expiry = None` and published, in the small unverified lane.
-//!   The amendment: a submission that touches Orchard must carry proofs that
-//!   verify ([`crate::admission`]), so junk costs its sender a proof. The node
+//!   The amendment: a submission that touches Orchard or Sapling must carry
+//!   proofs that verify ([`crate::admission`]), so junk costs its sender a
+//!   proof. The node
 //!   remains the only authority on everything that needs chain state.
 //! * **Three lanes, one cap.** The entry cap is split by what a submission
 //!   costs to forge: proven, transparent-only, and unverified. Free junk fills
@@ -37,8 +38,9 @@
 //!   tip is fresh and the observed height is above the mark. A keyless
 //!   `Anchor` on that path burns the payload hash.
 //! * **A shielded-cost budget per flush.** From NU7 a block holds 330 units
-//!   of ZIP 218 shielded cost. The queue keeps [`RESERVE`] of that for other
-//!   traffic, so one batch fits one block. Proven and transparent entries
+//!   of ZIP 218 shielded cost, and at most [`SAPLING_BLOCK_IO_LIMIT`] of it
+//!   Sapling. The queue keeps [`RESERVE`] of that for other traffic, so one
+//!   batch fits one block, Sapling only included. Proven and transparent entries
 //!   share [`FLUSH_BUDGET`] less [`UNVERIFIED_FLUSH_BUDGET`]. Unverified
 //!   entries have [`UNVERIFIED_FLUSH_BUDGET`] alone, so free bytes cannot
 //!   spend the proven room. A batch in flight counts until its flush ends.
@@ -149,9 +151,18 @@ pub const RESERVE: u32 = 50;
 /// The shielded cost one flush may carry: the block less the reserve.
 pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
 
+// A flush of Sapling only must fit one block.
+const _: () = assert!(FLUSH_BUDGET <= SAPLING_BLOCK_IO_LIMIT);
+
+/// The Sapling spends and outputs one block holds from NU7 (ZIP 218,
+/// `SAPLING_BLOCK_IO_LIMIT` in `zebra-consensus`'s `block.rs`).
+pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
+
 /// The share of [`FLUSH_BUDGET`] for the unverified lane. The proven and
-/// transparent lanes share the rest.
-pub const UNVERIFIED_FLUSH_BUDGET: u32 = 32;
+/// transparent lanes share the rest. 64 covers the measured peak of
+/// unverified Sapling and Orchard load per 60-block window (62, mainnet,
+/// 13.5 days to height 3,589,999), mostly shielding into Sapling.
+pub const UNVERIFIED_FLUSH_BUDGET: u32 = 64;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
 /// the mining margin (12). `batcher` owns both constants, and a test there
@@ -811,7 +822,7 @@ impl Queue {
     /// and `flush_interval` the cadence, together deciding whether this entry
     /// provably survives the flush that would publish it.
     ///
-    /// Blocking: a submission that touches Orchard has its proofs verified here,
+    /// Blocking: a submission that touches Orchard or Sapling has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
     /// runs first, and the queue's lock is never held across the proof check.
     /// The check takes one of [`VERIFY_SLOTS`], and is refused `Full` when none
@@ -835,16 +846,29 @@ impl Queue {
 
         // A parse failure is never a refusal (REVIEW #5): such a payload is
         // admitted with no txid and no expiry, in the unverified lane.
-        let inspected = admission::inspect(tx_bytes);
+        let mut inspected = admission::inspect(tx_bytes);
 
         // A copy of a mined transaction: its proofs verify, and it can never be
-        // mined again. Checked before the queue's lock, and before any proof.
-        if self
-            .revealed
-            .as_ref()
-            .is_some_and(|revealed| revealed.any_revealed(&inspected.orchard_nullifiers, tip))
-        {
+        // mined again. Checked before the queue's lock, and before any proof,
+        // for Orchard and Sapling nullifiers alike.
+        if self.revealed.as_ref().is_some_and(|revealed| {
+            revealed.any_revealed(&inspected.orchard_nullifiers, tip)
+                || revealed.any_sapling_revealed(&inspected.sapling_nullifiers, tip)
+        }) {
             return Admission::Refused(Refusal::Rejected);
+        }
+
+        // Fail closed for Sapling: an old Sapling proof still verifies, so a
+        // Sapling candidate gets a proven slot only while enough views hold
+        // the Sapling nullifiers from Sapling activation. After the refusal
+        // above, so a mined Orchard nullifier is refused either way.
+        if inspected.has_sapling()
+            && !self
+                .revealed
+                .as_ref()
+                .is_some_and(|revealed| revealed.sapling_check_on(tip))
+        {
+            inspected.demote();
         }
 
         let key: [u8; 32] = Sha256::digest(tx_bytes).into();
@@ -1653,6 +1677,118 @@ mod tests {
             );
         }
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+    }
+
+    /// A proven Sapling spend into Sapling (tests/sapling_fixtures.rs).
+    const SAPLING_TO_SAPLING: &[u8] = admission::tests::SAPLING_TO_SAPLING;
+
+    /// Live views at 100 for `endpoints` indexers, with no Sapling backfill.
+    fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
+        let revealed = Arc::new(ChainNullifiers::new(endpoints));
+        for endpoint in 0..endpoints {
+            revealed.record(endpoint, 1, 100, vec![(1, mined.to_vec())]);
+        }
+        revealed
+    }
+
+    /// Complete the Sapling backfill of every view, with `mined` in it.
+    fn backfill(revealed: &ChainNullifiers, endpoints: usize, mined: &[[u8; 32]]) {
+        for endpoint in 0..endpoints {
+            revealed.record_backfill(endpoint, 0, 1, vec![(0, mined.to_vec())]);
+        }
+    }
+
+    /// `tx`'s bundles with the Sapling bundle of `sapling` added. The
+    /// signatures no longer verify; the nullifier refusal runs first.
+    fn with_sapling_of(tx: &[u8], sapling: &[u8]) -> Vec<u8> {
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_protocol::consensus::BranchId;
+        let tx = RawTx::read(tx, BranchId::Nu6_3).unwrap().into_data();
+        let sapling = RawTx::read(sapling, BranchId::Nu6_3).unwrap().into_data();
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v6(
+            tx.consensus_branch_id(),
+            tx.lock_time(),
+            tx.expiry_height(),
+            tx.transparent_bundle().cloned(),
+            sapling.sapling_bundle().cloned(),
+            tx.orchard_bundle().cloned(),
+            tx.ironwood_bundle().cloned(),
+        )
+        .freeze()
+        .unwrap()
+        .write(&mut bytes)
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_sapling_candidate_is_unverified_until_the_backfill_completes() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let out = q.drain_shuffled();
+        assert_eq!(out[0].lane, Lane::Unverified);
+        assert!(out[0].bundle_keys.is_empty());
+
+        backfill(&revealed, 2, &[]);
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let out = q.drain_shuffled();
+        assert_eq!(out[0].lane, Lane::Proven);
+        assert_eq!(out[0].bundle_keys.len(), 1);
+    }
+
+    #[test]
+    fn an_orchard_candidate_is_unaffected_by_a_pending_backfill() {
+        let mined = admission::inspect(PROVEN_B).orchard_nullifiers;
+        let q = Queue::watching(live_views(2, &mined));
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
+        assert_eq!(
+            q.admit(PROVEN_B, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_queue_without_views_keeps_sapling_unverified() {
+        let q = Queue::new();
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Unverified);
+    }
+
+    #[test]
+    fn a_copy_of_a_mined_sapling_transaction_is_refused_once_every_indexer_has_it() {
+        let mined = admission::inspect(SAPLING_TO_SAPLING).sapling_nullifiers;
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        revealed.record_backfill(0, 0, 1, vec![(0, mined.clone())]);
+        revealed.record_backfill(1, 0, 1, vec![]);
+        assert!(
+            admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
+            "one indexer alone decides nothing"
+        );
+        let _ = q.drain_shuffled();
+
+        revealed.record_backfill(1, 0, 1, vec![(0, mined)]);
+        assert_eq!(
+            q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_mined_orchard_nullifier_is_refused_while_sapling_is_not_ready() {
+        let both = with_sapling_of(V6_ORCHARD_ONLY, SAPLING_TO_SAPLING);
+        let mined = admission::inspect(&both).orchard_nullifiers;
+        assert!(!mined.is_empty());
+        let revealed = live_views(2, &mined);
+        assert!(!revealed.sapling_check_on(100));
+        let q = Queue::watching(revealed);
+        assert_eq!(
+            q.admit(&both, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
     }
 
     #[test]

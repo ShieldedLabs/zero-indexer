@@ -304,6 +304,8 @@ async fn the_shim_logs_a_verdict_for_every_send_transaction() {
         "tx_len=",
         "orchard_actions=",
         "transparent_only=",
+        "sapling_spends=",
+        "sapling_outputs=",
         "inputs=",
         "outputs=",
         "version=V6",
