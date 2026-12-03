@@ -551,6 +551,38 @@ async fn a_hub_reply_for_a_different_txid_is_refused_not_served() {
 }
 
 #[tokio::test]
+async fn a_hub_reply_with_a_trailing_byte_is_refused_not_served() {
+    // L4: one transaction must occupy every byte of the reply. The txid covers
+    // the transaction only, so it matches the query here.
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let hub = spawn_mock_hub_full(
+        "unused",
+        HubLookup::Found {
+            data: [V6_MIGRATION, &[0x00]].concat(),
+            height: 0,
+        },
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(None)),
+    )
+    .await;
+    let shim = spawn_diverting_shim(backend, hub).await;
+
+    let mut sender = connect_h2(shim).await;
+    let reply = get_transaction(&mut sender, shim, &wire_hash(V6_MIGRATION)).await;
+
+    assert_eq!(
+        reply.status, 5,
+        "a lookup reply with a trailing byte is refused as NOT_FOUND, not served"
+    );
+    assert_eq!(
+        backend_conns.load(Ordering::SeqCst),
+        0,
+        "refusing the reply must not fall back to the operator"
+    );
+}
+
+#[tokio::test]
 async fn an_empty_body_at_a_mined_height_is_refused() {
     // The sentinel is height 0 ONLY. A mined transaction always has bytes, so an
     // empty body at a nonzero height is not a queue hit and is not anything to
