@@ -299,6 +299,32 @@ async fn a_silent_hub_answers_best_effort_success_and_never_the_operator() {
 }
 
 #[tokio::test]
+async fn a_padded_send_is_accepted_with_an_empty_message() {
+    // The bytes do not parse exactly, so they divert and get no txid, as on the
+    // HTTP path.
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+
+    let padded = [V6_MIGRATION, &[0x00]].concat();
+    let mut sender = connect_h2(shim).await;
+    let resp = decode_send_response(&send_tx(&mut sender, shim, &padded).await);
+
+    assert_eq!(resp.error_code, 0);
+    assert_eq!(resp.error_message, "");
+    assert!(
+        eventually(|| !seen.submits.lock().unwrap().is_empty()).await,
+        "the hub received the bytes"
+    );
+    assert_eq!(seen.submits.lock().unwrap().as_slice(), &[padded]);
+    assert_eq!(
+        backend_conns.load(Ordering::SeqCst),
+        0,
+        "a diverted send must not dial the operator"
+    );
+}
+
+#[tokio::test]
 async fn an_over_cap_transaction_is_resource_exhausted_not_a_retry_forever() {
     // UNAVAILABLE is the status that tells a wallet to retry, and a
     // transaction that does not fit the frame can never succeed on this
@@ -481,6 +507,36 @@ async fn a_hub_reply_for_a_different_txid_is_refused_not_served() {
         backend_conns.load(Ordering::SeqCst),
         0,
         "refusing a mismatched reply must not fall back to the operator"
+    );
+}
+
+#[tokio::test]
+async fn a_hub_reply_with_a_trailing_byte_is_refused_not_served() {
+    // The zero byte is part of the declared body, and frame padding is also
+    // zero. The shim removes the padding and then refuses the declared byte.
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let (shim, _) = spawn_nym_shim(
+        backend,
+        OnSubmit::Accept,
+        OnLookup::Found {
+            data: [V6_MIGRATION, &[0x00]].concat(),
+            height: 0,
+        },
+    )
+    .await;
+
+    let mut sender = connect_h2(shim).await;
+    let reply = get_transaction(&mut sender, shim, &wire_hash(V6_MIGRATION)).await;
+
+    assert_eq!(
+        reply.status, 5,
+        "a lookup reply with a trailing byte is refused as NOT_FOUND, not served"
+    );
+    assert_eq!(
+        backend_conns.load(Ordering::SeqCst),
+        0,
+        "refusing the reply must not fall back to the operator"
     );
 }
 

@@ -550,17 +550,7 @@ impl Inner {
                 txid: inspected.txid.clone(),
             });
         }
-        // Another signing of proofs already held, including ones still in
-        // flight: only one of them can be mined, and the held one will be
-        // published, so its txid is the answer. The drain clears the resident
-        // index; the flight record keeps the keys until the guard drops.
-        if let Some(txid) = inspected
-            .bundle_keys
-            .iter()
-            .find_map(|bundle_key| self.holder_txid(bundle_key))
-        {
-            return Err(Admission::Duplicate { txid });
-        }
+        // Before the holders: a burned batch stays in flight until its guard drops.
         let burned = if inspected.bundle_keys.is_empty() {
             self.burned.contains(key)
         } else {
@@ -571,6 +561,17 @@ impl Inner {
         };
         if burned {
             return Err(Admission::Refused(Refusal::Rejected));
+        }
+        // Another signing of proofs already held, including ones still in
+        // flight: only one of them can be mined, and the held one will be
+        // published, so its txid is the answer. The drain clears the resident
+        // index; the flight record keeps the keys until the guard drops.
+        if let Some(txid) = inspected
+            .bundle_keys
+            .iter()
+            .find_map(|bundle_key| self.holder_txid(bundle_key))
+        {
+            return Err(Admission::Duplicate { txid });
         }
 
         let parent = match inspected.lane {
@@ -2455,6 +2456,67 @@ mod tests {
         assert!(q.is_empty());
         drop(flight);
         assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
+    }
+
+    #[test]
+    fn a_burned_proof_in_flight_is_refused() {
+        // The batch is burned while its flight is out: the burn is the answer
+        // for every signing, before and after the guard drops.
+        for anchor in [false, true] {
+            let q = Queue::new();
+            assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+            let (batch, flight) = q.begin_flight(100, None);
+            if anchor {
+                q.burn_anchor(&batch);
+            } else {
+                q.burn(&batch);
+            }
+            // With every slot busy, a copy that reaches its proof check is
+            // answered `Full`.
+            let _held = q
+                .verify_slots
+                .try_acquire_many(VERIFY_SLOTS as u32)
+                .expect("every slot is free");
+            let assert_refused = || {
+                for copy in [V6_ORCHARD_ONLY, PROVEN_A_RESIGNED, PROVEN_A_BAD_SIG] {
+                    assert_eq!(
+                        q.admit(copy, 100, N, MARGIN),
+                        Admission::Refused(Refusal::Rejected)
+                    );
+                }
+                assert!(q.is_empty());
+            };
+            assert_refused();
+            drop(flight);
+            assert_refused();
+        }
+    }
+
+    #[test]
+    fn one_burned_key_outranks_a_held_key() {
+        // Two bundles: one burned, one held by another entry.
+        let q = Queue::new();
+        let keys = admission::inspect(V6_ORCHARD_ONLY).bundle_keys;
+        q.lock().insert(Entry {
+            key: [7; 32],
+            txid: Some("held".into()),
+            expiry: None,
+            tx_bytes: Zeroizing::new(vec![0; 8]),
+            attempts: 0,
+            received_height: 100,
+            lane: Lane::Proven,
+            bundle_keys: vec![keys[1]],
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+        });
+        q.lock().remember_burn(keys[0]);
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+        assert_eq!(q.len(), 1);
     }
 
     #[test]

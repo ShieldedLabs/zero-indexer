@@ -43,7 +43,7 @@ use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zero_indexer_proto::service::{RawTransaction, SendResponse, TxFilter};
 
-use crate::classify::{classify_with_evidence, Class, Evidence};
+use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
 use crate::hub::{HubTransport, Lookup, Submit};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
@@ -720,15 +720,13 @@ fn decode_tx_filter(headers: &HeaderMap, frame: &[u8]) -> Result<TxFilter, &'sta
 
 /// Whether the transaction the hub returned is actually the one that was queried
 /// (L4). Compute the returned transaction's txid and compare it to the queried
-/// hash. Bytes that do not parse cannot be verified and do not match. Both byte
-/// orders are accepted, because a txid's wire (internal) order is the reverse of
-/// its display order and the hub checks both against its queue; matching either
-/// confirms identity, and a different transaction matches neither.
+/// hash. Bytes that do not parse cannot be verified and do not match. Bytes with
+/// anything after the transaction count as unparsed. Both byte orders are
+/// accepted, because a txid's wire (internal) order is the reverse of its display
+/// order and the hub checks both against its queue; matching either confirms
+/// identity, and a different transaction matches neither.
 fn lookup_is_for_query(tx_bytes: &[u8], wire_hash: &[u8]) -> bool {
-    use zebra_chain::serialization::ZcashDeserialize;
-    let Ok(tx) = zebra_chain::transaction::Transaction::zcash_deserialize(
-        &mut std::io::Cursor::new(tx_bytes),
-    ) else {
+    let Ok(tx) = parse_exact(tx_bytes) else {
         return false;
     };
     let txid = tx.hash().to_string();
@@ -1495,6 +1493,7 @@ mod tests {
         wire.reverse();
         assert!(lookup_is_for_query(tx, &wire));
         assert!(!lookup_is_for_query(tx, &[0; 32]));
+        assert!(!lookup_is_for_query(&[&tx[..], &[0x00]].concat(), &wire));
     }
 
     #[test]

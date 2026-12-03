@@ -31,7 +31,7 @@ use zero_indexer_shim::proxy::SHIM_HEALTH;
 
 use common::{
     bounded, connect_h2, get_transaction, send_tx, spawn_counting_backend, v5_on_an_unknown_branch,
-    V6_MIGRATION,
+    wire_hash, V6_MIGRATION,
 };
 
 /// A hub that accepts every submission and answers every lookup with `data` at
@@ -121,6 +121,18 @@ async fn a_lookup_reply_on_an_unknown_branch_turns_healthz_to_503() {
     let mut sender = connect_h2(shim).await;
     assert_eq!(
         get_transaction(&mut sender, shim, &[0x11; 32]).await.status,
+        5
+    );
+    assert_eq!(healthz(shim).await, (StatusCode::OK, "ok".to_owned()));
+
+    // A reply with a trailing byte takes the same arm.
+    let padded = spawn_hub_serving([V6_MIGRATION, &[0x00]].concat()).await;
+    let shim = spawn_diverting_shim(backend, padded).await;
+    let mut sender = connect_h2(shim).await;
+    assert_eq!(
+        get_transaction(&mut sender, shim, &wire_hash(V6_MIGRATION))
+            .await
+            .status,
         5
     );
     assert_eq!(healthz(shim).await, (StatusCode::OK, "ok".to_owned()));
