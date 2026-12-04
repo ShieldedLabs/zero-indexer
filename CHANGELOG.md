@@ -8,6 +8,8 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+## v0.1.1 - 2026-12-04
+
 ### Changed
 
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5
