@@ -1163,8 +1163,8 @@ impl Queue {
         self.len() == 0
     }
 
-    /// The held bytes for a transaction named by a wallet's `TxFilter.hash`, if
-    /// this hub is holding it unbroadcast.
+    /// Whether this hub holds, unbroadcast, the transaction named by a wallet's
+    /// `TxFilter.hash`.
     ///
     /// BOTH byte orders are checked: an `Entry.txid` is display-order hex (from
     /// zebra's `Display`), while the wire hash is internal/little-endian order,
@@ -1177,10 +1177,7 @@ impl Queue {
     /// hex strings are precomputed. If junk-stuffing ever makes the queue large
     /// enough for this to matter, add a `txid -> key` index maintained in
     /// `admit`/`drain_shuffled`/`requeue`; deferred until measured.
-    ///
-    /// The returned copy is `Zeroizing`, but note the response `hyper` builds
-    /// from it downstream is an ordinary buffer that cannot be wiped.
-    pub fn find_by_txid(&self, wire_hash: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    pub fn contains_txid(&self, wire_hash: &[u8]) -> bool {
         let forward = hex::encode(wire_hash);
         let mut reversed = wire_hash.to_vec();
         reversed.reverse();
@@ -1190,16 +1187,12 @@ impl Queue {
             Ok(inner) => inner,
             Err(poison) => poison.into_inner(),
         };
-        inner
-            .entries
-            .values()
-            .find(|entry| {
-                entry
-                    .txid
-                    .as_deref()
-                    .is_some_and(|txid| txid == forward || txid == reversed)
-            })
-            .map(|entry| Zeroizing::new(entry.tx_bytes.to_vec()))
+        inner.entries.values().any(|entry| {
+            entry
+                .txid
+                .as_deref()
+                .is_some_and(|txid| txid == forward || txid == reversed)
+        })
     }
 }
 
@@ -1369,7 +1362,7 @@ mod tests {
 
     /// A migration whose proofs verify (tests/proven_fixtures.rs). Admitting it
     /// gives an entry with a genuine display-order txid, which is what
-    /// `find_by_txid` keys on.
+    /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
@@ -1891,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn find_by_txid_matches_both_byte_orders() {
+    fn contains_txid_matches_both_byte_orders() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
@@ -1900,49 +1893,43 @@ mod tests {
 
         // What a wallet actually sends (internal order) hits.
         let internal = wire_hash(&txid);
-        let found = q
-            .find_by_txid(&internal)
-            .expect("internal-order lookup must hit");
-        assert_eq!(found.as_slice(), V6_ORCHARD_ONLY);
+        assert!(q.contains_txid(&internal), "internal-order lookup must hit");
 
         // Display order also hits, so a wallet that sends the reverse still works.
         let display = hex::decode(&txid).expect("txid is hex");
-        assert!(
-            q.find_by_txid(&display).is_some(),
-            "display-order lookup must hit"
-        );
+        assert!(q.contains_txid(&display), "display-order lookup must hit");
     }
 
     #[test]
-    fn find_by_txid_misses_an_unrelated_hash() {
+    fn contains_txid_misses_an_unrelated_hash() {
         let q = Queue::new();
         let _ = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
-        assert!(q.find_by_txid(&[0xab; 32]).is_none());
+        assert!(!q.contains_txid(&[0xab; 32]));
     }
 
     #[test]
-    fn find_by_txid_skips_entries_with_no_txid() {
+    fn contains_txid_skips_entries_with_no_txid() {
         // An unparseable payload is queued with txid None (REVIEW #5). It must be
         // present but never match a lookup, so a poll for it falls through to the
         // indexer rather than matching the wrong entry.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         assert_eq!(q.len(), 1, "the None-txid entry is held");
-        assert!(q.find_by_txid(&[0x11; 32]).is_none());
+        assert!(!q.contains_txid(&[0x11; 32]));
     }
 
     #[test]
-    fn find_by_txid_misses_after_the_queue_is_drained() {
+    fn contains_txid_misses_after_the_queue_is_drained() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
             other => panic!("expected an admitted tx, got {other:?}"),
         };
         let internal = wire_hash(&txid);
-        assert!(q.find_by_txid(&internal).is_some());
+        assert!(q.contains_txid(&internal));
         let _ = q.drain_shuffled();
         assert!(
-            q.find_by_txid(&internal).is_none(),
+            !q.contains_txid(&internal),
             "a flushed transaction is no longer held; the lookup must fall through to the indexer"
         );
     }

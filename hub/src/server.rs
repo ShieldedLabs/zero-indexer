@@ -461,7 +461,7 @@ impl Hub {
     /// height. Holding entries until broadcast returns would extend how long
     /// the hub remembers a txid, which is the wrong trade.
     pub async fn lookup(&self, wire_hash: &[u8]) -> LookupOutcome {
-        if self.queue.find_by_txid(wire_hash).is_some() {
+        if self.queue.contains_txid(wire_hash) {
             // FOUND, HEIGHT 0, AND NO BYTES.
             //
             // This used to return the queued transaction's raw bytes to whoever
