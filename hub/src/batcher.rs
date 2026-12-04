@@ -525,6 +525,10 @@ impl TipTracker {
 /// the queue holds. On shutdown, finishes any flush in progress, waits for the
 /// holdoff if the queue holds anything, drops what can no longer be mined, and
 /// flushes once more.
+///
+/// The caller binds `tip` to `queue` and sets the queue's schedule from
+/// `params` before the first `tip.observe` and before this starts. Otherwise
+/// the first ready tip starts no holdoff.
 pub async fn run(
     queue: Arc<Queue>,
     chain: Arc<ChainClient>,
@@ -551,8 +555,6 @@ async fn run_with_poll_interval(
         mining_margin = params.mining_margin,
         "batching cadence started"
     );
-    queue.set_schedule(params.flush_budget, params.hold_span());
-    tip.bind(queue.clone());
 
     let mut shutdown = std::pin::pin!(shutdown);
     let mut next_poll = tokio::time::Instant::now();
@@ -2022,6 +2024,7 @@ mod tests {
 
         let signal = mock.on_send.clone();
         let height = mock.height.clone();
+        tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
             queue.clone(),
             chain,
@@ -2101,6 +2104,7 @@ mod tests {
         let queue = Arc::new(Queue::new());
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
             queue.clone(),
             client(mock.addr),
@@ -2206,6 +2210,7 @@ mod tests {
 
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
             queue.clone(),
             client(mock.addr),
@@ -2347,6 +2352,7 @@ mod tests {
         tokio::task::JoinHandle<()>,
     ) {
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
             queue.clone(),
             client(mock.addr),
