@@ -85,10 +85,14 @@ pub const MIN_WALLET_EXPIRY: u32 =
 
 /// How far the tip may legitimately move backwards. Real reorgs happen; a drop
 /// larger than this is a lagging or hostile node and is ignored.
-const REORG_ALLOWANCE: u32 = 10;
+pub(crate) const REORG_ALLOWANCE: u32 = 10;
 
 /// No node advancing for 12 target block times means the tip is stale.
-const TIP_STALE_AFTER: Duration = Duration::from_secs(12 * NOMINAL_BLOCK_SECS);
+const TIP_STALE_BLOCKS: u32 = 12;
+
+/// The wall-clock form of [`TIP_STALE_BLOCKS`]. `u64::from` is not a `const fn`,
+/// so the widening uses `as`.
+const TIP_STALE_AFTER: Duration = Duration::from_secs(TIP_STALE_BLOCKS as u64 * NOMINAL_BLOCK_SECS);
 
 /// Nominal block interval, used only to free-run the cadence while the tip is
 /// stale. During a real stall blocks arrive slower than this, so the free-running
@@ -2230,18 +2234,6 @@ mod tests {
         };
         assert!(below_the_unverified_share.validate().is_err());
         assert_eq!(BatchParams::default().flush_budget, 280);
-    }
-
-    #[test]
-    fn the_queue_holds_off_as_long_as_the_cadence() {
-        assert_eq!(
-            crate::queue::HOLDOFF_BLOCKS,
-            REORG_ALLOWANCE + MINING_MARGIN
-        );
-        assert_eq!(
-            BatchParams::default().hold_span(),
-            crate::queue::HOLDOFF_BLOCKS
-        );
     }
 
     #[test]

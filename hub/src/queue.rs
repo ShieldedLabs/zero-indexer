@@ -154,9 +154,8 @@ pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
 pub const UNVERIFIED_FLUSH_BUDGET: u32 = 32;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
-/// the mining margin (12). `batcher` owns both constants, and a test there
-/// keeps this equal to their sum.
-pub const HOLDOFF_BLOCKS: u32 = 22;
+/// the mining margin (12). `batcher` owns both constants.
+pub const HOLDOFF_BLOCKS: u32 = crate::batcher::REORG_ALLOWANCE + crate::batcher::MINING_MARGIN;
 
 /// A lane's share of [`MAX_QUEUE_ENTRIES`].
 pub fn lane_cap(lane: Lane) -> usize {
