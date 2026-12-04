@@ -46,7 +46,8 @@ changelog under `zero-indexer`.
   It draws on the shared 256 MiB budget for request bodies, and a full budget
   gives 503. The dial has 5 s and the response head has 30 s (504 after
   either). A failed relay gets 502, where it got HTTP 200 with
-  `grpc-status: 14` before. A method other than GET or POST gets 405, and a
+  `grpc-status: 14` before. A body that fails mid-read gets 400. A method
+  other than GET or POST gets 405, and a
   gRPC content type gets 415. A bootproofd connection lives at most 60 s,
   response body included. The relay now buffers each
   request body before it dials. It sends the exact `Content-Length` of each

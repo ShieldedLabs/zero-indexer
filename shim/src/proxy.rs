@@ -271,6 +271,7 @@ const MAX_ATTESTATION_BODY_BYTES: usize = 64 * 1024;
 /// How long one bootproofd connection may live, response body included. It must
 /// exceed [`UPSTREAM_HEAD_TIMEOUT`], so that the head deadline fires first.
 const ATTESTATION_CONN_TIMEOUT: Duration = Duration::from_secs(60);
+const _: () = assert!(ATTESTATION_CONN_TIMEOUT.as_secs() > UPSTREAM_HEAD_TIMEOUT.as_secs());
 
 /// How many wallet connections may be in flight at once.
 ///
@@ -883,10 +884,7 @@ async fn handle(
                 .await
                 .or_else(|err| {
                     tracing::warn!(%method, %path, %err, "relay to bootproofd failed");
-                    Ok(text_response(
-                        502,
-                        &format!("bootproofd unreachable: {err}"),
-                    ))
+                    Ok(text_response(502, "relay to bootproofd failed"))
                 })
         }
         // The shim's own operator endpoints. Answered locally and never proxied:
@@ -1326,7 +1324,8 @@ fn caution_health_ok() -> Response<ProxyBody> {
 /// * Methods other than GET and POST get 405. A gRPC content type gets 415,
 ///   because the gRPC-web layer has rewritten that request.
 /// * The body is at most [`MAX_ATTESTATION_BODY_BYTES`] (413), arrives inside
-///   `intercept::BODY_READ_TIMEOUT` (408) and draws on `budget` (503).
+///   `intercept::BODY_READ_TIMEOUT` (408) and draws on `budget` (503). A body
+///   that fails mid-read gets 400.
 /// * At most [`MAX_ATTESTATION_RELAYS`] relays hold a permit from `relays` (503).
 /// * The dial is bounded by [`DIAL_TIMEOUT`], the response head by
 ///   [`UPSTREAM_HEAD_TIMEOUT`], and the connection by
