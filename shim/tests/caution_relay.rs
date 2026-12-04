@@ -511,11 +511,11 @@ async fn paced<F: Future>(deadline: Duration, fut: F) -> F::Output {
     }
 }
 
-fn grpc_message(response: &Response<Incoming>) -> &str {
-    response
-        .headers()
-        .get("grpc-message")
-        .map_or("", |value| value.to_str().unwrap())
+/// The status and the text of a reply.
+async fn text_of(response: Response<Incoming>) -> (StatusCode, String) {
+    let status = response.status();
+    let body = bounded(response.into_body().collect()).await.unwrap();
+    (status, String::from_utf8(body.to_bytes().to_vec()).unwrap())
 }
 
 #[tokio::test]
@@ -594,12 +594,9 @@ async fn a_bootproofd_that_sends_no_response_head_is_cut_at_the_head_deadline() 
     let start = Instant::now();
 
     let response = paced(UPSTREAM_HEAD_TIMEOUT, call).await.unwrap();
-    assert_eq!(response.headers()["grpc-status"], "14");
-    assert!(
-        grpc_message(&response).contains("bootproofd response head timed out"),
-        "got {:?}",
-        grpc_message(&response)
-    );
+    let (status, text) = text_of(response).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(text, "bootproofd response head timed out");
     paced(UPSTREAM_HEAD_TIMEOUT, bootproofd.eof.recv())
         .await
         .unwrap();
@@ -627,12 +624,9 @@ async fn a_bootproofd_whose_connect_stalls_is_cut_at_the_dial_deadline() {
     let client = connect_h2(shim).await;
     let start = Instant::now();
     let response = paced(DIAL_TIMEOUT, post(&client, shim)).await;
-    assert_eq!(response.headers()["grpc-status"], "14");
-    assert!(
-        grpc_message(&response).contains("bootproofd dial timed out"),
-        "got {:?}",
-        grpc_message(&response)
-    );
+    let (status, text) = text_of(response).await;
+    assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(text, "bootproofd dial timed out");
     assert!(start.elapsed() < UPSTREAM_HEAD_TIMEOUT);
 }
 
@@ -669,6 +663,23 @@ async fn a_stalled_response_body_is_cut_and_its_permit_returns() {
     }
 
     assert_all_permits_free(&mut bootproofd, &client, shim).await;
+}
+
+#[tokio::test]
+async fn other_methods_and_grpc_requests_are_refused_before_the_dial() {
+    let bootproofd = spawn_bootproofd(Mode::Reply).await;
+    let shim = spawn_relay(bootproofd.addr).await;
+    let mut client = connect_h2(shim).await;
+
+    let put = request_path(&mut client, shim, "PUT", CAUTION_ATTESTATION).await;
+    assert_eq!(put, StatusCode::METHOD_NOT_ALLOWED);
+    let grpc = Request::post(format!("http://{shim}{CAUTION_ATTESTATION}"))
+        .header("content-type", "application/grpc")
+        .body(Full::new(Bytes::new()).boxed())
+        .unwrap();
+    let response = bounded(client.send_request(grpc)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(bootproofd.connections.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]

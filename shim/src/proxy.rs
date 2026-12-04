@@ -878,7 +878,16 @@ async fn handle(
         // pure proxy and these fall through to `pass_through` below.
         Route::CautionHealth if caution.enabled => Ok(caution_health_ok()),
         Route::CautionAttestation if caution.enabled => {
-            forward_to_bootproofd(req, &caution.bootproofd_addr, relays, &budget).await
+            // Plain HTTP errors: `/attestation` callers read the HTTP status.
+            forward_to_bootproofd(req, &caution.bootproofd_addr, relays, &budget)
+                .await
+                .or_else(|err| {
+                    tracing::warn!(%method, %path, %err, "relay to bootproofd failed");
+                    Ok(text_response(
+                        502,
+                        &format!("bootproofd unreachable: {err}"),
+                    ))
+                })
         }
         // The shim's own operator endpoints. Answered locally and never proxied:
         // an attested shim has no other way to say whether it is working.
@@ -1314,12 +1323,15 @@ fn caution_health_ok() -> Response<ProxyBody> {
 ///
 /// The request body is buffered before the dial, and each step is bounded:
 ///
+/// * Methods other than GET and POST get 405. A gRPC content type gets 415,
+///   because the gRPC-web layer has rewritten that request.
 /// * The body is at most [`MAX_ATTESTATION_BODY_BYTES`] (413), arrives inside
 ///   `intercept::BODY_READ_TIMEOUT` (408) and draws on `budget` (503).
 /// * At most [`MAX_ATTESTATION_RELAYS`] relays hold a permit from `relays` (503).
 /// * The dial is bounded by [`DIAL_TIMEOUT`], the response head by
 ///   [`UPSTREAM_HEAD_TIMEOUT`], and the connection by
-///   [`ATTESTATION_CONN_TIMEOUT`]. The response body streams.
+///   [`ATTESTATION_CONN_TIMEOUT`]. A deadline gets 504, and a failed relay 502.
+///   The response body streams.
 ///
 /// WORKAROUND: this exists because the platform routes `/attestation` to the app
 /// under h2c. If Caution serves it itself, disable the relay and remove this.
@@ -1329,6 +1341,20 @@ async fn forward_to_bootproofd(
     relays: Arc<tokio::sync::Semaphore>,
     budget: &intercept::BodyBudget,
 ) -> Result<Response<ProxyBody>, BoxError> {
+    if req.method() != http::Method::GET && req.method() != http::Method::POST {
+        let mut response = text_response(405, "attestation takes GET or POST");
+        let allow = HeaderValue::from_static("GET, POST");
+        response.headers_mut().insert(http::header::ALLOW, allow);
+        return Ok(response);
+    }
+    let grpc = req
+        .headers()
+        .get(http::header::CONTENT_TYPE)
+        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
+    if grpc {
+        return Ok(text_response(415, "attestation takes plain HTTP"));
+    }
+
     let (mut parts, body) = req.into_parts();
     let read = intercept::read_body(body, MAX_ATTESTATION_BODY_BYTES, budget);
     let intercept::Buffered { bytes, charge, .. } =
@@ -1341,7 +1367,9 @@ async fn forward_to_bootproofd(
                 intercept::warn_budget_spent();
                 return Ok(text_response(503, "too many request bodies in flight"));
             }
-            Ok(Err(intercept::ReadFailure::Client(err))) => return Err(err),
+            Ok(Err(intercept::ReadFailure::Client(_))) => {
+                return Ok(text_response(400, "attestation request body failed"))
+            }
             Err(_) => {
                 return Ok(text_response(
                     408,
@@ -1359,9 +1387,11 @@ async fn forward_to_bootproofd(
         let stream = TcpStream::connect(addr).await?;
         Ok::<_, BoxError>(client_h1::handshake(TokioIo::new(stream)).await?)
     };
-    let (mut sender, conn) = tokio::time::timeout(DIAL_TIMEOUT, dial)
-        .await
-        .map_err(|_| -> BoxError { "bootproofd dial timed out".into() })??;
+    let Ok(dialed) = tokio::time::timeout(DIAL_TIMEOUT, dial).await else {
+        tracing::warn!("bootproofd dial timed out");
+        return Ok(text_response(504, "bootproofd dial timed out"));
+    };
+    let (mut sender, conn) = dialed?;
     // The permit lives exactly as long as the connection.
     tokio::spawn(async move {
         let _permit = permit;
@@ -1396,9 +1426,11 @@ async fn forward_to_bootproofd(
 
     let body = intercept::ReplayBody::new(bytes, None, charge);
     let send = sender.send_request(Request::from_parts(parts, body));
-    let resp = tokio::time::timeout(UPSTREAM_HEAD_TIMEOUT, send)
-        .await
-        .map_err(|_| -> BoxError { "bootproofd response head timed out".into() })??;
+    let Ok(resp) = tokio::time::timeout(UPSTREAM_HEAD_TIMEOUT, send).await else {
+        tracing::warn!("bootproofd response head timed out");
+        return Ok(text_response(504, "bootproofd response head timed out"));
+    };
+    let resp = resp?;
     Ok(resp.map(|body| body.map_err(BoxError::from).boxed_unsync()))
 }
 
