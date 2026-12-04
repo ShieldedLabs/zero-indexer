@@ -213,10 +213,6 @@ impl ChainClient {
         })
     }
 
-    pub fn node_count(&self) -> usize {
-        self.endpoints.len()
-    }
-
     /// Every endpoint's best-chain height, one per endpoint that answered. An
     /// error only when none did.
     ///
