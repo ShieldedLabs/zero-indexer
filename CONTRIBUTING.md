@@ -34,12 +34,12 @@ CHECK_TIERS=simulation sh spec/quint/check.sh
 - `guards.sh` checks the repository's own claims, so that fixed review findings stay fixed.
 - The `proto/gen` command regenerates the gRPC code in `proto/src`. Change `proto/src` only through this command. Use `protoc` 36.2, the version CI pins, so that the output matches CI.
 - `CHECK_TIERS=simulation sh spec/quint/check.sh` runs the quick simulation tiers of the Quint spec. It needs Node.js, because it runs Quint with `npx`. On first use, Quint downloads its Rust evaluator.
-- The exhaustive TLC tier needs Java and about 16 GB of memory for a full local run. Quint downloads Apalache, which carries TLC, on first use. CI runs this tier in three shards, with `CHECK_TIERS=tlc`, `CHECK_SHARD=1/3` to `3/3`, `QUINT_JOBS=4`, `TLC_HEAP=3g` and `TLC_TIMEOUT=900`.
+- The exhaustive TLC tier needs Java and about 16 GB of memory for a full local run. Quint downloads Apalache, which carries TLC, on first use. CI runs this tier in four shards, with `CHECK_TIERS=tlc`, `CHECK_SHARD=1/4` to `4/4`, `QUINT_JOBS=4`, `TLC_WORKERS=4`, `TLC_HEAP=4g` and `TLC_TIMEOUT=900`.
 
 ## Pull requests
 
 - Keep one change in each pull request.
-- A pull request into `main` needs one approval, all review threads resolved, and all `zeronym-guards` checks green.
+- A pull request into `main` needs one approval, all review threads resolved, and all `zero-indexer-guards` checks green.
 - Pull requests are squash-merged. The title becomes the commit subject. Write it as a [conventional commit](https://www.conventionalcommits.org/): `type(scope): summary`. For example, `feat(hub): scale the schedule to NU7 blocks and the 120-block expiry`. The scope is optional. Scopes in recent titles include `hub`, `readme` and `releasing`.
 - Release notes go under `## Unreleased` in the [changelog](./CHANGELOG.md), as described in the [release playbook](./RELEASING.md).
 

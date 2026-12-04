@@ -1,6 +1,6 @@
 // -*- mode: Bluespec; -*-
 
-/// The zeronym protocol as a state machine: a wallet, a shim, one hub, the
+/// The zero-indexer protocol as a state machine: a wallet, a shim, one hub, the
 /// chain behind the hub's indexer, an unreliable network between them, and an
 /// observer that can reach the hub.
 ///
@@ -400,15 +400,15 @@ module protocol {
         s.operator.contains(payload) and mayReachOperator(payload),
       })
 
-  /// G3. A transaction served to the wallet has the txid the wallet asked for.
-  /// That is all: it need not be the bytes the wallet sent (a twin passes),
-  /// and its height is whatever the hub said.
+  /// G3. A transaction served to the wallet parses in full and has the txid
+  /// the wallet asked for. That is all: it need not be the bytes the wallet
+  /// sent (a twin passes), and its height is whatever the hub said.
   pure def txidAuthenticityIn(s: System): bool =
     s.events().forall(event =>
       match event {
         | Got(got) =>
           match got.obs {
-            | Tx(tx) => tx.payload.txid == Some(got.query)
+            | Tx(tx) => tx.payload.class != Unparseable and tx.payload.txid == Some(got.query)
             | _ => true
           }
         | _ => true

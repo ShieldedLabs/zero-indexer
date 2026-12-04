@@ -12,7 +12,11 @@ module wireTest {
   pure val pB = { id: "b", txid: Some("tb"), created: 1, expiry: None, class: OtherShielded, spends: Set(), oversize: false, actions: 2 }
   pure val pJunk = { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
 
-  pure val PAYLOADS = Set(pA, pATwin, pB, pJunk)
+  /// `pA` with trailing bytes. `txid` here is the txid of the transaction
+  /// before the extra bytes.
+  pure val pATrailing = { ...pA, id: "a-trailing", class: Unparseable, expiry: None }
+
+  pure val PAYLOADS = Set(pA, pATwin, pB, pJunk, pATrailing)
   pure val HEIGHTS = WIRE_HEIGHTS
   pure val QUERIES = Set("ta", "tb", "unknown")
   pure val BODIES = Set(None).union(PAYLOADS.map(payload => Some(payload)))
@@ -23,12 +27,12 @@ module wireTest {
       .union(Set(INotFound, IUnavailable))
 
   /// The answers an honest indexer gives: a found transaction has a body, and
-  /// the body parses.
+  /// the whole body parses.
   pure val HONEST_ANSWERS = ANSWERS.filter(answer =>
     match answer {
       | IFound(found) =>
         match found.body {
-          | Some(payload) => isSome(payload.txid)
+          | Some(payload) => payload.class != Unparseable and isSome(payload.txid)
           | None => false
         }
       | INotFound => true
@@ -69,12 +73,12 @@ module wireTest {
       left != right implies render(left) != render(right))),
   }
 
-  /// The shim serves a transaction only when its txid is the one asked
-  /// for, and compares nothing else.
+  /// The shim serves a transaction only when the whole body parses and its
+  /// txid is the one asked for, and compares nothing else.
   run servedOnlyOnMatchingTxidTest = all {
     assert(tuples(REPLIES, QUERIES).forall(((reply, query)) =>
       match interpretReply(reply, query) {
-        | Tx(tx) => tx.payload.txid == Some(query)
+        | Tx(tx) => tx.payload.class != Unparseable and tx.payload.txid == Some(query)
         | _ => true
       })),
     // Found with no body at a mined height is not a transaction and not the
@@ -90,6 +94,13 @@ module wireTest {
     // Bytes that do not parse are never served, at any height.
     assert(tuples(HEIGHTS, QUERIES).forall(((height, query)) =>
       interpretReply(WFound({ body: Some(pJunk), height: height }), query) == NotFound)),
+    // Bytes after the transaction: not found, at any height.
+    assert(HEIGHTS.forall(height =>
+      interpretReply(WFound({ body: Some(pATrailing), height: height }), "ta") == NotFound)),
+    // The meaning of the same indexer answer, which `HONEST_ANSWERS` leaves
+    // out.
+    assert(HEIGHTS.forall(height =>
+      meaning(FromIndexer(IFound({ body: Some(pATrailing), height: height })), "ta") == NotFound)),
   }
 
   /// A hub error fails closed. It is never reported as not found.

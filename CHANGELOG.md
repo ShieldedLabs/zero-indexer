@@ -1,6 +1,6 @@
 # Changelog
 
-zeronym release notes. One `## vX.Y.Z` section per release, newest first.
+zero-indexer release notes. One `## vX.Y.Z` section per release, newest first.
 Stage upcoming entries under `## Unreleased`.
 
 Releases through v29 shipped from the zero monorepo, with their notes in its
@@ -23,6 +23,9 @@ changelog under `zero-indexer`.
   default from NU7 (`NU7_DEFAULT_TX_EXPIRY_DELTA`). Wallets must stamp an
   expiry of 120 blocks or more. Operators set a stop grace period of at
   least 15 minutes.
+- The project's name is now zero-indexer in the docs, the workflow file names
+  and the `PROVENANCE` file. The old name, zeronym, is still in dated records
+  and earlier entries here.
 
 ### Fixed
 
@@ -32,6 +35,11 @@ changelog under `zero-indexer`.
   that step. A hub shim's PCR0 and PCR1 change on re-assembly. To pass step 4,
   re-assemble and redeploy. Then push and tag the new commit at the
   `--app-source` URL.
+- The shim answers not found when a hub's transaction has bytes after its end.
+  A mixnet send of such bytes gets an empty txid, as on the HTTP path.
+- The hub refuses a burned proof that is still in flight as `Rejected`. Before,
+  it answered `Duplicate` until the flight ended.
+- The hub judges its nullifier views at the observed chain tip.
 - The shim bounds its `/attestation` relay to bootproofd. The listener runs at
   most 16 relays at once, and a request over that limit gets 503. A request
   body is at most 64 KiB (413 above it) and arrives inside 30 s (408 after it).

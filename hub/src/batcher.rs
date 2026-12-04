@@ -241,6 +241,10 @@ impl TipState {
         self.warm_until.is_some()
     }
 
+    fn is_stale(&self) -> bool {
+        !self.observed || self.warming() || self.last_advance.elapsed() > TIP_STALE_AFTER
+    }
+
     /// Whether the chain could have climbed to `height` from every sample in
     /// the history, each over the time since it was taken.
     fn plausible_climb(&self, height: u32, now: Instant) -> bool {
@@ -443,32 +447,20 @@ impl TipTracker {
     /// The hub cannot trust its tip: none yet, still warming up, or no node has
     /// advanced for [`TIP_STALE_AFTER`].
     pub fn is_stale(&self) -> bool {
-        let state = self.read();
-        !state.observed || state.warming() || state.last_advance.elapsed() > TIP_STALE_AFTER
+        self.read().is_stale()
     }
 
-    /// The last observed height, without extrapolation. Admission does not
-    /// judge against this alone; see [`TipTracker::admission_height`].
+    /// The observed height admission judges from, or `None` while the tip is
+    /// stale. One read answers both.
+    pub fn admission_tip(&self) -> Option<u32> {
+        let state = self.read();
+        (!state.is_stale()).then_some(state.height)
+    }
+
+    /// The last observed height, without extrapolation. Admission reads it
+    /// through [`TipTracker::admission_tip`].
     pub fn observed_height(&self) -> u32 {
         self.read().height
-    }
-
-    /// The height admission judges expiry against: the observed
-    /// height, or the boundary the cadence last recorded if that is higher.
-    ///
-    /// The observed height alone is not enough. It can sit below a boundary the
-    /// cadence has already adopted or flushed for (a tip that dipped inside the
-    /// reorg allowance, or a free-running clock that ran ahead while the tip was
-    /// stale), and the next flush worked out from it would then be one the
-    /// cadence has already spent and will not run again.
-    ///
-    /// With nothing recorded yet this is the observed height.
-    pub fn admission_height(&self) -> u32 {
-        let state = self.read();
-        match state.last_flush_boundary {
-            None => state.height,
-            Some(boundary) => state.height.max(boundary),
-        }
     }
 
     /// The boundary the cadence last recorded, `None` before the first. This is
@@ -765,12 +757,13 @@ pub async fn flush(
     // unanimous Anchor is put back. A later one burns when the tip is fresh
     // and the observed height is above the mark.
     //
-    // `observed_height`, not `admission_height`. On a stale hub the recorded
-    // boundary follows the free-running estimate, which runs ahead of a stalled
-    // chain. Judging a new arrival on that clock only refuses it, and the
-    // wallet can rebuild; judging an acknowledged entry on it would drop one
-    // that may still be mined. Read the height again: publishing can take the
-    // whole call budget, and expiry is judged on the height after it.
+    // The observed height alone. The spent boundary is the floor of admission.
+    // On a stale hub that boundary follows the free-running estimate, which
+    // runs ahead of a stalled chain. Judging a new arrival on that clock only
+    // refuses it, and the wallet can rebuild; judging an acknowledged entry on
+    // it would drop one that may still be mined. Read the height again:
+    // publishing can take the whole call budget, and expiry is judged on the
+    // height after it.
     let height = tip.observed_height();
     let requeued = queue.requeue(
         unplaced,
@@ -1079,14 +1072,13 @@ mod tests {
         // The report's brick: one answer near u32::MAX saturated the flush
         // arithmetic and refused every finite expiry until a restart.
         let (tip, warm) = warm_mainnet();
-        tip.record_flush_boundary(ON_SCHEDULE / FLUSH_INTERVAL_BLOCKS * FLUSH_INTERVAL_BLOCKS);
-        let before = tip.admission_height();
+        assert_eq!(tip.admission_tip(), Some(ON_SCHEDULE));
         for liar in [u32::MAX, 4_000_000_000, ON_SCHEDULE + 1_000] {
             let (now, unix) = at(warm, 30);
             tip.observe_at(&[liar], now, unix);
         }
         assert_eq!(tip.observed_height(), ON_SCHEDULE);
-        assert_eq!(tip.admission_height(), before);
+        assert_eq!(tip.admission_tip(), Some(ON_SCHEDULE));
     }
 
     #[test]
@@ -1251,16 +1243,28 @@ mod tests {
     }
 
     #[test]
-    fn the_admission_height_is_the_higher_of_the_tip_and_the_last_flush_boundary() {
+    fn the_admission_tip_is_the_observed_tip_while_fresh() {
         let tip = TipTracker::new(TipGuard::Unguarded);
+        assert_eq!(tip.admission_tip(), None, "no tip observed yet");
         tip.observe(&[995]);
-        assert_eq!(tip.admission_height(), 995, "nothing recorded yet");
+        assert_eq!(tip.admission_tip(), Some(995));
         tip.record_flush_boundary(1000);
-        assert_eq!(tip.admission_height(), 1000);
+        assert_eq!(tip.admission_tip(), Some(995));
         tip.record_flush_boundary(980);
-        assert_eq!(tip.admission_height(), 1000, "a spent flush stays spent");
+        assert_eq!(
+            tip.last_flush_boundary(),
+            Some(1000),
+            "a spent flush stays spent"
+        );
         tip.observe(&[1003]);
-        assert_eq!(tip.admission_height(), 1003);
+        assert_eq!(tip.admission_tip(), Some(1003));
+        tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
+        assert_eq!(tip.admission_tip(), None, "the tip is stale");
+
+        let tip = TipTracker::new(TipGuard::Mainnet);
+        tip.observe_at(&[ON_SCHEDULE], Instant::now(), Some(UNIX));
+        assert_eq!(tip.observed_height(), ON_SCHEDULE);
+        assert_eq!(tip.admission_tip(), None, "the tip is warming up");
     }
 
     #[test]
@@ -2041,10 +2045,10 @@ mod tests {
     }
 
     /// The hub starts at TIP = 1020 and adopts epoch 17 without flushing, as a
-    /// restart does. The tip is then reported as 1019. Worked out from 1019
-    /// alone the next flush is 1020, which an expiry of 1038 survives; but the
-    /// cadence will not flush at 1020 again, so the next flush is 1080 and the
-    /// hub must refuse.
+    /// restart does. The tip is then reported as 1019. From 1019 alone the
+    /// holdoff puts the next flush at 1042, which an expiry of 1054 survives.
+    /// The epoch at 1020 is spent, so the next flush is 1080 and the hub must
+    /// refuse.
     #[tokio::test]
     async fn the_hub_refuses_an_expiry_counting_on_a_boundary_adopted_before_a_tip_regression() {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
@@ -2071,7 +2075,7 @@ mod tests {
             BatchParams::default(),
             client(mock.addr),
         );
-        let tx = fixture_expiring_at(TIP + MARGIN + 6);
+        let tx = fixture_expiring_at(TIP + REORG_ALLOWANCE + 2 * MARGIN);
         assert!(
             matches!(
                 Queue::new().admit(&tx, tip.observed_height(), N, MARGIN),
@@ -2084,13 +2088,13 @@ mod tests {
                 hub.admit(&tx).await,
                 Err(crate::queue::Refusal::ExpiryTooTight)
             ),
-            "the hub accepted an expiry counting on the flush at {TIP}, which is spent"
+            "the hub accepted an expiry counting on a flush in the spent epoch at {TIP}"
         );
 
         // And the cadence does not flush inside the epoch it adopted. The second
         // height only shows that the poll which saw the first has finished.
         assert!(matches!(
-            queue.admit(&junk(1), tip.admission_height(), N, MARGIN),
+            queue.admit(&junk(1), tip.observed_height(), N, MARGIN),
             crate::queue::Admission::Admitted { .. }
         ));
         for height in [TIP + 1, TIP + 2] {
@@ -2122,8 +2126,9 @@ mod tests {
     /// - the requeue inside that flush judges at the observed 1015, so the
     ///   entry is held and offered again, not dropped on the estimate's clock.
     ///   With the holdoff from 1015 that is max(1020, 1037) + 12 = 1049;
-    /// - when the tip returns at 1018, the hub refuses an expiry of 1038, which
-    ///   judged at 1018 alone would count on a flush at 1020.
+    /// - when the tip returns at 1018, the hub refuses an expiry of 1054. From
+    ///   1018 alone the next flush is 1037, which 1054 survives. The next flush
+    ///   is 1080.
     ///
     /// The tip then moves to 1037, the one height that ends the shutdown wait
     /// and keeps 1049 through the final drop.
@@ -2187,10 +2192,11 @@ mod tests {
         );
         assert!(
             matches!(
-                hub.admit(&fixture_expiring_at(TIP + MARGIN + 6)).await,
+                hub.admit(&fixture_expiring_at(TIP + REORG_ALLOWANCE + 2 * MARGIN))
+                    .await,
                 Err(crate::queue::Refusal::ExpiryTooTight)
             ),
-            "the hub accepted an expiry counting on the flush at {TIP}, which is spent"
+            "the hub accepted an expiry counting on a flush in the spent epoch at {TIP}"
         );
 
         // The shutdown flush offers whatever the free-running flush held.
