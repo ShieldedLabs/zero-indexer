@@ -11,6 +11,7 @@ use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::combinators::BoxBody;
@@ -223,6 +224,69 @@ pub async fn spawn_status_indexer(
                                         .body(Full::new(Bytes::new()).boxed())
                                         .unwrap(),
                                 )
+                            }
+                        }),
+                    )
+                    .await;
+            });
+        }
+    });
+    addr
+}
+
+/// Zinder v0.33.2's receive pool: the unary requests it receives at once
+/// (`DEFAULT_GRPC_RECEIVE_SLOTS` in `zinder-runtime`).
+pub const ZINDER_RECEIVE_SLOTS: usize = 32;
+
+/// A mock indexer with Zinder's receive pool, made stricter. Zinder holds a
+/// slot while a request arrives. This mock holds it for the whole call, for
+/// `hold`, and refuses a call that arrives while `slots` calls are in flight,
+/// with Zinder's `UNAVAILABLE` message. It accepts every call it admits.
+/// `peak` records the most calls in flight at once, and `refused` counts the
+/// refusals.
+pub async fn spawn_receive_limited_indexer(
+    slots: usize,
+    hold: Duration,
+    peak: Arc<AtomicUsize>,
+    refused: Arc<AtomicUsize>,
+) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let (in_flight, peak, refused) = (in_flight.clone(), peak.clone(), refused.clone());
+            tokio::spawn(async move {
+                let _ = http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(
+                        TokioIo::new(stream),
+                        service_fn(move |req: Request<Incoming>| {
+                            let (in_flight, peak, refused) =
+                                (in_flight.clone(), peak.clone(), refused.clone());
+                            async move {
+                                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                                if now > slots {
+                                    in_flight.fetch_sub(1, Ordering::SeqCst);
+                                    refused.fetch_add(1, Ordering::SeqCst);
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(200)
+                                            .header("content-type", "application/grpc")
+                                            .header("grpc-status", "14")
+                                            .header(
+                                                "grpc-message",
+                                                "server is receiving too many requests at \
+                                                 once; retry with backoff",
+                                            )
+                                            .body(Full::new(Bytes::new()).boxed())
+                                            .unwrap(),
+                                    );
+                                }
+                                peak.fetch_max(now, Ordering::SeqCst);
+                                let _ = req.into_body().collect().await;
+                                tokio::time::sleep(hold).await;
+                                in_flight.fetch_sub(1, Ordering::SeqCst);
+                                Ok(grpc_send_response(0, "accepted"))
                             }
                         }),
                     )
