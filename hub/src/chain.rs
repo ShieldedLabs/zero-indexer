@@ -1413,7 +1413,9 @@ mod tests {
         // The shapes `unary` produces when nothing judged the transaction: the
         // call timeout and a raw I/O error carry no gRPC status at all, and
         // UNAVAILABLE / DEADLINE_EXCEEDED are the transport-flavoured statuses.
-        let plain: BoxError = "connect to 127.0.0.1:9 timed out".into();
+        let plain: BoxError =
+            format!("/x/SendTransaction to 127.0.0.1:9 exceeded the {RPC_TIMEOUT:?} call budget")
+                .into();
         assert!(matches!(
             classify_publish_failure(&plain),
             Publish::Retryable { .. }

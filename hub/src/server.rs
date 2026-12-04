@@ -46,7 +46,7 @@ use crate::BoxError;
 
 /// Ceiling on reading a request body off the wire.
 ///
-/// The size caps above bound how MUCH a client may send; they do not bound how
+/// `MAX_TX_BYTES` bounds how MUCH a client may send. This ceiling bounds how
 /// LONG it may take. A client that sends one byte a minute stays under every
 /// size limit forever while holding a connection and a task. hyper's
 /// `header_read_timeout` does not help: it covers the head only, and stops
