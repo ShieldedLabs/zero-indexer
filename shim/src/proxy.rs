@@ -1349,7 +1349,8 @@ async fn forward_to_bootproofd(
     let grpc = req
         .headers()
         .get(http::header::CONTENT_TYPE)
-        .is_some_and(|value| value.as_bytes().starts_with(b"application/grpc"));
+        .and_then(|value| value.as_bytes().get(..16))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"application/grpc"));
     if grpc {
         return Ok(text_response(415, "attestation takes plain HTTP"));
     }

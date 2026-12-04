@@ -673,12 +673,18 @@ async fn other_methods_and_grpc_requests_are_refused_before_the_dial() {
 
     let put = request_path(&mut client, shim, "PUT", CAUTION_ATTESTATION).await;
     assert_eq!(put, StatusCode::METHOD_NOT_ALLOWED);
-    let grpc = Request::post(format!("http://{shim}{CAUTION_ATTESTATION}"))
-        .header("content-type", "application/grpc")
-        .body(Full::new(Bytes::new()).boxed())
-        .unwrap();
-    let response = bounded(client.send_request(grpc)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    for content_type in ["application/grpc", "Application/Grpc+Proto"] {
+        let grpc = Request::post(format!("http://{shim}{CAUTION_ATTESTATION}"))
+            .header("content-type", content_type)
+            .body(Full::new(Bytes::new()).boxed())
+            .unwrap();
+        let response = bounded(client.send_request(grpc)).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "{content_type}"
+        );
+    }
     assert_eq!(bootproofd.connections.load(Ordering::SeqCst), 0);
 }
 
