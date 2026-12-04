@@ -41,14 +41,8 @@ use zeroize::Zeroizing;
 
 use crate::batcher::{BatchParams, TipTracker};
 use crate::chain::{ChainClient, TxLookup};
-use crate::queue::{Admission, Queue, Refusal};
+use crate::queue::{Admission, Queue, Refusal, MAX_TX_BYTES};
 use crate::BoxError;
-
-/// Ceiling on a submitted transaction. Real Orchard migrations are 2 to 16 KB;
-/// 64 KiB is the frame the batching design pads to (`REVIEW.md`). It is a
-/// deliberate, tight bound, NOT the shim's 4 MiB HTTP-body limit, which bounds a
-/// wallet's request into a shim and is unrelated.
-const MAX_TX_BYTES: usize = 64 * 1024;
 
 /// Ceiling on reading a request body off the wire.
 ///

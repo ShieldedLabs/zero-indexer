@@ -89,24 +89,6 @@ pub const MAX_TX_BYTES: usize = 64 * 1024;
 /// submitter who simply keeps submitting.
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Total ENTRIES the queue will hold, independently of their size.
-///
-/// The byte budget alone does not bound the batch: a submitter sending
-/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
-/// a flush publishes every entry to every endpoint at once, so the entry count
-/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
-/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
-/// can submit.
-///
-/// 1024 is where the byte budget lands for maximum-size transactions
-/// (`MAX_QUEUE_BYTES / MAX_TX_BYTES`), so this tightens nothing for the traffic
-/// the queue was sized for; it only removes the small-transaction blow-up.
-/// Refusing past it is strictly better than the alternative: a submitter who can
-/// flood the queue has already destroyed the anonymity set for that window, so
-/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
-/// to serve the next one.
-pub const MAX_QUEUE_ENTRIES: usize = MAX_QUEUE_BYTES / MAX_TX_BYTES;
-
 /// The entry cap's share for transactions whose proofs verified. Junk here
 /// costs its sender about 2.6 core-seconds per entry, so this lane gets most of
 /// the cap. Honest migrations run about 15 per window network-wide.
@@ -122,6 +104,31 @@ pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 /// circuit era this build has no key for, a class no honest shim sends. Honest
 /// traffic here is close to zero while hub and shim share one parser.
 pub const UNVERIFIED_LANE_ENTRIES: usize = 16;
+
+/// Total ENTRIES the queue will hold, independently of their size.
+///
+/// The byte budget alone does not bound the batch: a submitter sending
+/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
+/// a flush publishes every entry to every endpoint at once, so the entry count
+/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
+/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
+/// can submit.
+///
+/// The total is the sum of the three lane caps. The byte budget is set on its
+/// own and must equal this total in full-size frames, so the entry cap
+/// tightens nothing for the traffic the queue was sized for. It only removes
+/// the small-transaction blow-up.
+/// Refusing past it is strictly better than the alternative: a submitter who can
+/// flood the queue has already destroyed the anonymity set for that window, so
+/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
+/// to serve the next one.
+pub const MAX_QUEUE_ENTRIES: usize =
+    PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES;
+
+const _: () = assert!(
+    MAX_QUEUE_ENTRIES * MAX_TX_BYTES == MAX_QUEUE_BYTES,
+    "the lane caps and MAX_QUEUE_BYTES must bind at the same point: a lane-cap change must also set the byte budget"
+);
 
 /// Cap for the burn set and for the anchor-mark set.
 ///
@@ -2184,22 +2191,6 @@ mod tests {
             UNVERIFIED_LANE_ENTRIES + 2,
             "a refusal must not evict: an admission is a promise"
         );
-    }
-
-    #[test]
-    fn the_lanes_partition_the_entry_cap() {
-        assert_eq!(
-            PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES,
-            MAX_QUEUE_ENTRIES
-        );
-    }
-
-    #[test]
-    fn the_entry_cap_is_where_the_byte_budget_lands_for_full_size_transactions() {
-        // The two budgets are meant to bind at the same point for the traffic
-        // the queue was sized for, so the entry cap tightens nothing real. If
-        // someone retunes one, this says the other has to move with it.
-        assert_eq!(MAX_QUEUE_ENTRIES, MAX_QUEUE_BYTES / MAX_TX_BYTES);
     }
 
     #[test]
