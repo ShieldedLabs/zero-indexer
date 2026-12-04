@@ -8,6 +8,19 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Added
+
+- `hub/tests/regtest/run.sh` times `SendTransaction` through Zinder v0.33.2
+  (`light-wallet` preset) in front of one Zebra 7.1.0 regtest node, all in
+  Docker. It checks the reply to an accepted, a duplicate and a rejected
+  transaction, the time until the node lists a transaction in its mempool,
+  one full hub batch, and the replies while the node is stopped, behind the
+  served tip and restarting. It runs locally. No workflow runs it.
+  Zinder v0.33.2 receives 32 unary requests at once and the hub sends 64,
+  so Zinder sometimes turns a batch member away with `UNAVAILABLE`. The
+  test checks that this limit is the only cause and that a resend lands the
+  member.
+
 ### Changed
 
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5

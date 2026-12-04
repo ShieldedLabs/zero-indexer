@@ -1,0 +1,53 @@
+# Zebra 7.1.0 on regtest for tests/regtest_send.rs.
+#
+# The upgrade schedule, funding streams and lockbox entry are Zinder v0.33.2's
+# deploy/zebra/regtest-nu6-at-one.toml: every upgrade through NU6.3 at height
+# 1, and NU7 unset. Zebra 7 rejects funding streams whose height ranges
+# overlap. Zakura rejects the NU6.1 block without a lockbox disbursement, and
+# Zinder keeps the same entry so that both nodes mine the same coinbase.
+
+[network]
+network = "Regtest"
+
+[network.testnet_parameters]
+extend_funding_stream_addresses_as_required = true
+
+[network.testnet_parameters.activation_heights]
+Overwinter = 1
+Sapling = 1
+Blossom = 1
+Heartwood = 1
+Canopy = 1
+NU5 = 1
+NU6 = 1
+"NU6.1" = 1
+"NU6.2" = 1
+"NU6.3" = 1
+
+[[network.testnet_parameters.funding_streams]]
+height_range = { start = 1, end = 100000 }
+recipients = [
+  { receiver = "Deferred", numerator = 12 },
+  { receiver = "MajorGrants", numerator = 8, addresses = ["t26ovBdKAJLtrvBsE2QGF4nqBkEuptuPFZz"] },
+]
+
+[[network.testnet_parameters.lockbox_disbursements]]
+address = "t2RnBRiqrN1nW4ecZs1Fj3WWjNdnSs4kiX8"
+amount = 0
+
+# The P2PKH address of MINER_KEY in tests/regtest_send.rs. `generate` pays
+# every coinbase to it, and the test spends those outputs.
+[mining]
+miner_address = "tmVsAoEiZdSKZhAP99pExURWo4qBGnggCkn"
+
+# Reachable from the host and from Zinder on the Docker network. Regtest only,
+# so no cookie.
+[rpc]
+listen_addr = "0.0.0.0:18232"
+enable_cookie_auth = false
+
+# Kept across `docker stop` and `docker start`, which the test uses for the
+# outage and restart cases.
+[state]
+cache_dir = "/home/zebra/.cache/zebra"
+ephemeral = false

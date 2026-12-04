@@ -153,9 +153,12 @@ nym-topology = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v20
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 
 # Only for tests/proven_fixtures.rs, which builds the V6 transactions with real
-# proofs that the admission tests verify. All already in the lockfile. The
-# fixtures also use zcash_primitives from [dependencies].
-zcash_transparent = "0.11"
+# proofs that the admission tests verify, and tests/regtest_send.rs, which signs
+# transparent spends of regtest coinbase. All already in the lockfile, the
+# signing feature and secp256k1 through zcash_primitives. The fixtures also use
+# zcash_primitives from [dependencies].
+zcash_transparent = { version = "0.11", features = ["transparent-inputs"] }
+secp256k1 = "0.33"
 incrementalmerkletree = "0.9"
 
 # The admission tests verify real Halo2 proofs, and building the verifying key
