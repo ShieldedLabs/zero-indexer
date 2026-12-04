@@ -485,6 +485,16 @@ fn post_all(
         .collect()
 }
 
+/// Hold `RELAYS` new relays at once, which needs every permit back.
+async fn assert_all_permits_free(bootproofd: &mut Bootproofd, client: &Sender, shim: SocketAddr) {
+    while bootproofd.seen.try_recv().is_ok() {}
+    bootproofd.mode.send_replace(Mode::Hold);
+    let _held = post_all(client, shim, || Full::new(Bytes::from_static(b"n")).boxed());
+    for _ in 0..RELAYS {
+        bounded(bootproofd.seen.recv()).await.unwrap();
+    }
+}
+
 /// Await `fut` on a paused clock, for at most three times `deadline`. The 100 ms
 /// steps leave time for loopback I/O, as in `upstream_stall.rs`.
 async fn paced<F: Future>(deadline: Duration, fut: F) -> F::Output {
@@ -597,6 +607,8 @@ async fn a_bootproofd_that_sends_no_response_head_is_cut_at_the_head_deadline() 
         start.elapsed() < ATTESTATION_CONN_TIMEOUT,
         "the head deadline closes the socket, before the connection deadline"
     );
+    tokio::time::resume();
+    assert_all_permits_free(&mut bootproofd, &client, shim).await;
 }
 
 /// Linux only: a full accept queue there drops the SYN, so the connect stalls.
@@ -656,8 +668,7 @@ async fn a_stalled_response_body_is_cut_and_its_permit_returns() {
         );
     }
 
-    bootproofd.mode.send_replace(Mode::Reply);
-    assert_eq!(bounded(post(&client, shim)).await.status(), StatusCode::OK);
+    assert_all_permits_free(&mut bootproofd, &client, shim).await;
 }
 
 #[tokio::test]
@@ -738,5 +749,5 @@ async fn a_request_over_the_relay_limit_is_refused_and_permits_return() {
     for _ in 0..RELAYS {
         bounded(bootproofd.eof.recv()).await.unwrap();
     }
-    assert_eq!(bounded(post(&client, shim)).await.status(), StatusCode::OK);
+    assert_all_permits_free(&mut bootproofd, &client, shim).await;
 }
