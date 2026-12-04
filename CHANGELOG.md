@@ -40,6 +40,19 @@ changelog under `zero-indexer`.
 - The hub refuses a burned proof that is still in flight as `Rejected`. Before,
   it answered `Duplicate` until the flight ended.
 - The hub judges its nullifier views at the observed chain tip.
+- The shim bounds its `/attestation` relay to bootproofd. The listener runs at
+  most 16 relays at once, and a request over that limit gets 503. A request
+  body is at most 64 KiB (413 above it) and arrives inside 30 s (408 after it).
+  It draws on the shared 256 MiB budget for request bodies, and a full budget
+  gives 503. The dial has 5 s and the response head has 30 s (504 after
+  either). A failed relay gets 502, where it got HTTP 200 with
+  `grpc-status: 14` before. A body that fails mid-read gets 400. A method
+  other than GET or POST gets 405, and a
+  gRPC content type gets 415. A bootproofd connection lives at most 60 s,
+  response body included. The relay now buffers each
+  request body before it dials. It sends the exact `Content-Length` of each
+  non-empty body, so a body that arrives with no length reaches bootproofd
+  complete.
 
 ## v0.1.0 - 2026-11-20
 
