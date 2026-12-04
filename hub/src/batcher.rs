@@ -59,7 +59,6 @@ use crate::admission::Lane;
 use crate::chain::{ChainClient, Publish, SPLIT_VERDICT};
 use crate::queue::{Queue, BLOCK_SHIELDED_BUDGET, FLUSH_BUDGET, RESERVE, UNVERIFIED_FLUSH_BUDGET};
 use crate::tip_guard;
-use crate::BoxError;
 
 /// Blocks between flushes. Sixty blocks is about 25 minutes at 25 s.
 pub const FLUSH_INTERVAL_BLOCKS: u32 = 60;
@@ -116,69 +115,86 @@ pub struct BatchParams {
     pub flush_budget: u32,
 }
 
+/// The shipped schedule, built from the named consts.
+const SHIPPED: BatchParams = BatchParams {
+    flush_interval: FLUSH_INTERVAL_BLOCKS,
+    mining_margin: MINING_MARGIN,
+    delivery_lag: MAX_DELIVERY_LAG,
+    min_wallet_expiry: MIN_WALLET_EXPIRY,
+    flush_budget: FLUSH_BUDGET,
+};
+
+const _: () = assert!(
+    SHIPPED.validate().is_ok(),
+    "the shipped schedule fails BatchParams::validate"
+);
+
 impl Default for BatchParams {
     fn default() -> Self {
-        Self {
-            flush_interval: FLUSH_INTERVAL_BLOCKS,
-            mining_margin: MINING_MARGIN,
-            delivery_lag: MAX_DELIVERY_LAG,
-            min_wallet_expiry: MIN_WALLET_EXPIRY,
-            flush_budget: FLUSH_BUDGET,
-        }
+        SHIPPED
     }
 }
 
 impl BatchParams {
-    /// The budget inequality, asserted at startup rather than trusted.
+    /// The schedule relations, checked rather than trusted.
     ///
-    /// `flush_interval + mining_margin + delivery_lag <= min_wallet_expiry`.
-    /// The expiry ceiling is real and every mitigation in this space silently
-    /// spends it, so a future parameter change must fail loudly at boot instead
-    /// of quietly pushing a percentage of real traffic past its expiry and into
-    /// the shim's last-resort path.
-    pub fn validate(&self) -> Result<(), BoxError> {
-        let spent = self
+    /// This checks `shippedRelationsKept` from `spec/quint/hubMachine.qnt`.
+    /// The check runs at compile time for the shipped values and at startup
+    /// for the values `main` uses. The expiry ceiling is real and every
+    /// mitigation in this space silently spends it, so a future parameter
+    /// change must fail loudly instead of quietly pushing a percentage of real
+    /// traffic past its expiry and into the shim's last-resort path.
+    pub const fn validate(&self) -> Result<(), &'static str> {
+        let budget = self
             .flush_interval
             .saturating_add(self.mining_margin)
             .saturating_add(self.delivery_lag);
-        if spent > self.min_wallet_expiry {
-            return Err(format!(
-                "expiry budget exceeded: flush_interval ({}) + mining_margin ({}) + delivery_lag ({}) = {} > min_wallet_expiry ({}). \
-                 Lower the flush interval or raise the supported wallet expiry; do not ship this.",
-                self.flush_interval, self.mining_margin, self.delivery_lag, spent, self.min_wallet_expiry
-            )
-            .into());
+        // shippedRelationsKept, conjunct 1:
+        // min_wallet_expiry - budget > REORG_ALLOWANCE + (TIP_STALE_BLOCKS - 1).
+        if budget
+            .saturating_add(REORG_ALLOWANCE)
+            .saturating_add(TIP_STALE_BLOCKS.saturating_sub(1))
+            >= self.min_wallet_expiry
+        {
+            return Err(
+                "expiry budget exceeded (shippedRelationsKept): flush_interval + \
+                 mining_margin + delivery_lag + REORG_ALLOWANCE + (TIP_STALE_BLOCKS - 1) \
+                 must be below min_wallet_expiry. Lower the flush interval or raise the \
+                 supported wallet expiry; do not ship this.",
+            );
+        }
+        // shippedRelationsKept, conjunct 2.
+        if TIP_STALE_BLOCKS < self.mining_margin {
+            return Err("TIP_STALE_BLOCKS must be at least mining_margin (shippedRelationsKept)");
+        }
+        // shippedRelationsKept, conjunct 3.
+        if TIP_STALE_BLOCKS <= REORG_ALLOWANCE {
+            return Err("TIP_STALE_BLOCKS must exceed REORG_ALLOWANCE (shippedRelationsKept)");
         }
         if self.flush_interval == 0 {
-            return Err("flush_interval must be at least one block".into());
+            return Err("flush_interval must be at least one block");
         }
         // A flush interval shorter than the holdoff would skip boundaries.
         if self.flush_interval < self.hold_span() {
-            return Err(format!(
-                "flush_interval ({}) is shorter than the holdoff ({} reorg + {} mining margin)",
-                self.flush_interval, REORG_ALLOWANCE, self.mining_margin
-            )
-            .into());
+            return Err(
+                "flush_interval is shorter than the holdoff (REORG_ALLOWANCE + mining_margin)",
+            );
         }
         if self.flush_budget > BLOCK_SHIELDED_BUDGET - RESERVE {
-            return Err(format!(
-                "flush_budget ({}) leaves less than the reserve ({}) of a block's {}",
-                self.flush_budget, RESERVE, BLOCK_SHIELDED_BUDGET
-            )
-            .into());
+            return Err(
+                "flush_budget leaves less than the RESERVE of a block's BLOCK_SHIELDED_BUDGET",
+            );
         }
         if self.flush_budget < UNVERIFIED_FLUSH_BUDGET {
-            return Err(format!(
-                "flush_budget ({}) is below the unverified lane's share ({})",
-                self.flush_budget, UNVERIFIED_FLUSH_BUDGET
-            )
-            .into());
+            return Err(
+                "flush_budget is below the unverified lane's share (UNVERIFIED_FLUSH_BUDGET)",
+            );
         }
         Ok(())
     }
 
     /// Blocks a flush waits after the hold starts.
-    pub fn hold_span(&self) -> u32 {
+    pub const fn hold_span(&self) -> u32 {
         REORG_ALLOWANCE.saturating_add(self.mining_margin)
     }
 
@@ -878,7 +894,7 @@ mod tests {
 
     #[test]
     fn the_shipped_parameters_satisfy_the_expiry_budget() {
-        // 60 + 12 + 18 = 90 <= 120.
+        // 60 + 12 + 18 + 10 + (12 - 1) = 111 < 120.
         BatchParams::default()
             .validate()
             .expect("the shipped parameters must fit the expiry ceiling");
@@ -890,6 +906,32 @@ mod tests {
         // production as transactions quietly expiring.
         let bad = BatchParams {
             flush_interval: MIN_WALLET_EXPIRY,
+            ..BatchParams::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn the_expiry_must_exceed_the_budget_plus_reorg_and_stale_slack() {
+        // shippedRelationsKept, conjunct 1, at the edge:
+        // 60 + 12 + 18 + 10 + (12 - 1) = 111.
+        let at_the_edge = BatchParams {
+            min_wallet_expiry: 111,
+            ..BatchParams::default()
+        };
+        assert!(at_the_edge.validate().is_err());
+        let one_above = BatchParams {
+            min_wallet_expiry: 112,
+            ..BatchParams::default()
+        };
+        assert!(one_above.validate().is_ok());
+    }
+
+    #[test]
+    fn a_mining_margin_above_the_stale_window_is_refused() {
+        // shippedRelationsKept, conjunct 2: TIP_STALE_BLOCKS (12) >= mining_margin.
+        let bad = BatchParams {
+            mining_margin: TIP_STALE_BLOCKS + 1,
             ..BatchParams::default()
         };
         assert!(bad.validate().is_err());
