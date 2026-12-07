@@ -16,9 +16,9 @@
 //! * **Shim to indexer** ([`BackendTls`]). Originated here, verifying an
 //!   ordinary WebPKI chain. Note the deliberate split between *who we dial* and
 //!   *who we verify*: the address stays a literal `SocketAddr` while the name
-//!   checked against the certificate is configured separately. The enclave
-//!   therefore never resolves DNS (its egress rule is one `/32`, with no port
-//!   53), and a poisoned DNS answer cannot redirect it, yet the connection is
+//!   checked against the certificate is configured separately. The shim
+//!   therefore never resolves DNS (its backend egress rule is one `/32`), and
+//!   a poisoned DNS answer cannot redirect it, yet the connection is
 //!   still authenticated against a name rather than an address.
 //!
 //! Both directions negotiate ALPN `h2`, because the payload is gRPC and gRPC is

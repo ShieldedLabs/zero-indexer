@@ -144,8 +144,7 @@ sh hub/deploy/caution/assemble-caution.sh \
   --nym --ack-wait-ms 15000 \
   --nym-egress  92.39.63.14/32:443:tcp \
   --nym-egress  172.104.178.252/32:443:tcp \
-  --nym-egress  0.0.0.0/0:9000:tcp \
-  --nym-egress  1.1.1.1/32:53:udp
+  --nym-egress  0.0.0.0/0:9000:tcp
 ```
 
 Or drive either mode with `deploy.sh` and a `deploy.env` (see
@@ -154,9 +153,9 @@ address for you.
 
 Notes that apply to both:
 
-- `--indexers` are literal IPv4 addresses. The enclave resolves **no DNS** for
-  them (there is no port 53 rule for that path), so a poisoned answer has nothing
-  to poison.
+- `--indexers` are literal IPv4 addresses. The hub resolves **no DNS** for
+  them (the DNS relay rule is for the in-enclave Caddy's certificate), so a
+  poisoned answer has nothing to poison.
 - **Each diverting shim's `--backend` operator must differ from the operator of
   the `--indexers`.** On a queue miss the hub looks the txid up there,
   so a hub pointed at a shim's own backend hands that backend every such txid.

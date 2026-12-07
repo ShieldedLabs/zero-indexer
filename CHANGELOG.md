@@ -8,6 +8,17 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Fixed
+
+- Hub and shim deploys get their TLS certificate again. Caution enforces each
+  egress rule since its 2026-10-20 release, with no implicit DNS or ACME
+  exception, and both manifests allowed only the indexer. A v0.1.1 hub
+  therefore booted with no certificate, and every handshake failed. Both
+  manifests now allow the parent DNS relay (`10.0.100.1:53`, UDP and TCP) and
+  TCP 443 to every address for the certificate authority. Containment on 443
+  is a property of the code, and the manifests and docs say so. Operators
+  who assembled with v0.1.1 must re-assemble and redeploy.
+
 ## v0.1.1 - 2026-12-04
 
 ### Changed

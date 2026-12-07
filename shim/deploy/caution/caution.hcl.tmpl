@@ -51,35 +51,55 @@ __APP_SOURCE__
       ip_protocol = "tcp"
     }
 
-    # !! NOT ENFORCED BY THE PLATFORM (verified 2026-08-19). !!
+    # ENFORCED BY THE PLATFORM since Caution's 2026-10-20 release (platform
+    # commit 8a3e193, "enforce enclave network allowlists"). Each rule becomes
+    # an iptables ACCEPT in a chain that ends in DROP. There is no implicit DNS
+    # or ACME exception: the enclave reaches only what this list names.
     #
-    # Caution parses this whole `egress` list, validates it against the schema,
-    # and then reduces it to ONE BOOLEAN: is the list empty or not. A non-empty
-    # list gets the enclave a NATted TAP bridge to the parent with an
-    # unconditional `iptables ... -j ACCEPT`, an AWS security group whose egress
-    # is `0.0.0.0/0` on all protocols and ports, and a DHCP-supplied resolver.
-    # Confirmed in the platform source: caution-config/src/lib.rs:322-327,
-    # api/src/deployment.rs:2055-2061, terraform/.../user-data.sh:69-95.
+    # The parent EC2 host installs and enforces that chain (a systemd unit,
+    # terraform/modules/aws/nitro-enclave/network-policy.sh.tftpl), outside the
+    # enclave and outside the attestation. A malicious host can change it. So
+    # these rules contain a faulty app, and they give no protection against the
+    # host. Against the host, only the code and the TLS to the indexer hold.
     #
-    # So this enclave HAS unrestricted outbound and working DNS, and the rules
-    # below express intent only. They are kept because they are the correct
-    # intent and cost nothing if enforcement ever arrives -- but NOTHING may be
-    # built on top of them, and no document may describe containment as a
-    # network-level property. Ask Caution before relying on any of this.
+    # Attested TLS (the `e2e_encryption { mode = "tls" }` block below) needs
+    # two of these rules. The in-enclave Caddy resolves names through the
+    # parent DNS relay at 10.0.100.1:53 (UDP and TCP), and it orders its
+    # certificate from the CA on 443. Without them the enclave boots, gets no
+    # certificate, and every handshake fails. Caution's docs name both
+    # (reference/caution-hcl.md, "Attested TLS requires egress ...").
     #
-    # Egress to exactly one host and port: the backing indexer, nothing else.
+    # CONTAINMENT ON 443 IS A PROPERTY OF THE CODE. The CA has no fixed address,
+    # so the 443 rule is open to every address. The network confines the shim to
+    # TCP 443 anywhere, the parent DNS relay, and the backend port below. The
+    # shim, which sees every wallet's queries in the clear, sends them only to
+    # the indexer it fronts because its code does so.
     #
-    # The INTENT is that the shim, which sees every wallet's queries in the
-    # clear, should be structurally incapable of shipping them anywhere except
-    # the one indexer it fronts. Today that is a promise about the code, which is
-    # exactly what the wording here used to claim it was not.
-    #
-    # Note what is absent: no port 53, even though the backend is authenticated
-    # by NAME. That combination is the point. ZIS_BACKEND stays a literal
-    # address, so the enclave dials an IP and never resolves DNS;
+    # The DNS relay is for Caddy. The shim itself resolves no names:
+    # ZIS_BACKEND stays a literal address, so the shim dials an IP, while
     # ZIS_BACKEND_TLS names what the certificate must say. A poisoned DNS answer
     # has nothing to poison, and a hijacked address cannot present a valid
-    # certificate for the name. Update the CIDR whenever the backend IP moves.
+    # certificate for the name.
+    egress {
+      cidr_ipv4   = "10.0.100.1/32"
+      port        = 53
+      ip_protocol = "udp"
+    }
+
+    egress {
+      cidr_ipv4   = "10.0.100.1/32"
+      port        = 53
+      ip_protocol = "tcp"
+    }
+
+    egress {
+      cidr_ipv4   = "0.0.0.0/0"
+      port        = 443
+      ip_protocol = "tcp"
+    }
+
+    # Egress to the backing indexer, a /32 on its port. Update the CIDR
+    # whenever the backend IP moves.
     egress {
       cidr_ipv4   = "__BACKEND_CIDR__"
       port        = __BACKEND_PORT__
