@@ -29,7 +29,7 @@ pub struct Config {
     /// An indexer's `CompactTxStreamer` address, `IPv4:port`. Repeatable, and at
     /// least one is required.
     ///
-    /// A LITERAL address: the hub resolves no names, so a hostname does not
+    /// A LITERAL address: the enclave has no DNS egress, so a hostname does not
     /// degrade, it fails to parse and the enclave never starts. The certificate
     /// is verified against `--indexer-tls` instead, so a hijacked address cannot
     /// present a valid certificate for the name.

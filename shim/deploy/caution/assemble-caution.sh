@@ -344,22 +344,15 @@ if [ -n "$HUB_NYM" ]; then
 	# that would reverse that order, and the driver does not set it). So DNS cannot
 	# be dropped from this deployment by editing egress; it needs driver work.
 	# Tracked in NYM_PLAN.md M6.
-	if [ "$nym_dns_n" = 0 ]; then
-		echo "==> WARNING: no DNS (udp:53) --nym-egress rule. On the DEFAULT Nym network"
-		echo "    the enclave resolves gateway/nym-api NAMES and has no resolver, so"
-		echo "    connect_to_mixnet() fails closed on the server. Add a"
-		echo "    '<resolver>/32:53:udp' rule, or pin every endpoint by IP (which also"
-		echo "    needs driver support not yet shipped; see the note above)."
-	elif [ "$nym_dns_n" = 1 ]; then
-		echo "==> NOTE: exactly one resolver is allowlisted:$nym_dns_cidrs"
-		echo "    That is a single point of failure the enclave cannot report on. If it"
-		echo "    stops answering, every gateway and nym-api lookup fails, the shim diverts"
-		echo "    nothing, and /nym-status shows only a client that never connects. A"
-		echo "    second '--nym-egress <resolver>/32:53:udp' costs one more /32 on the"
-		echo "    resolver port and grants no other reach, so it is the cheapest redundancy"
-		echo "    available here. It helps only if the enclave's /etc/resolv.conf actually"
-		echo "    lists that resolver: this allowlist PERMITS a resolver, it does not"
-		echo "    choose one."
+	# The enclave's /etc/resolv.conf points at the parent DNS relay (10.0.100.1),
+	# which the manifest always allows for Caddy's certificate. So Nym's name
+	# lookups need no --nym-egress rule, and a :53 rule for another resolver
+	# allowlists an address the enclave never asks.
+	if [ "$nym_dns_n" -gt 0 ]; then
+		echo "==> NOTE: --nym-egress allowlists resolver(s) on port 53:$nym_dns_cidrs"
+		echo "    The enclave does not use them: /etc/resolv.conf points at the parent"
+		echo "    DNS relay (10.0.100.1:53), which the manifest already allows. Drop"
+		echo "    these rules unless a later change makes the enclave ask that resolver."
 	fi
 
 	# ZIS_HUB_NYM is the address list; the driver picks a live one and fails over

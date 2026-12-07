@@ -144,8 +144,7 @@ sh hub/deploy/caution/assemble-caution.sh \
   --nym --ack-wait-ms 15000 \
   --nym-egress  92.39.63.14/32:443:tcp \
   --nym-egress  172.104.178.252/32:443:tcp \
-  --nym-egress  0.0.0.0/0:9000:tcp \
-  --nym-egress  1.1.1.1/32:53:udp
+  --nym-egress  0.0.0.0/0:9000:tcp
 ```
 
 Or drive either mode with `deploy.sh` and a `deploy.env` (see
