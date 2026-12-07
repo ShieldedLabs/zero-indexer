@@ -55,19 +55,32 @@ else
 fi
 
 # ---------------------------------------------------------------- M7
-# Caution does not enforce `egress` rules at all, so no manifest may describe
-# containment as a network-level property.
-claim=$(grep -rn "network-level$" --include="*.tmpl" . 2>/dev/null \
-	| grep -v "NOT ENFORCED" || true)
-egress_ok=1
+# Caution enforces each `egress` rule since its 2026-10-20 release, with no
+# implicit DNS or ACME exception. Both manifests use Attested TLS, so each must
+# allow the parent DNS relay (10.0.100.1:53, UDP and TCP) and the certificate
+# authority on 443. Without them the enclave boots, gets no certificate, and
+# every handshake fails. The 443 rule is open to every address, so each manifest
+# must also say that containment on 443 is a property of the code.
+egress_bad=""
 for tmpl in shim/deploy/caution/caution.hcl.tmpl hub/deploy/caution/caution.hcl.tmpl; do
-	grep -q "NOT ENFORCED BY THE PLATFORM" "$tmpl" || egress_ok=0
+	rules=$(awk '
+		/^ *egress \{/ { inblock = 1; cidr = ""; port = ""; proto = ""; next }
+		inblock && /cidr_ipv4/   { gsub(/[" ]/, ""); split($0, a, "="); cidr = a[2] }
+		inblock && /port/        { gsub(/ /, ""); split($0, a, "="); port = a[2] }
+		inblock && /ip_protocol/ { gsub(/[" ]/, ""); split($0, a, "="); proto = a[2] }
+		inblock && /^ *\}/       { print cidr ":" port ":" proto; inblock = 0 }
+	' "$tmpl")
+	for want in 10.0.100.1/32:53:udp 10.0.100.1/32:53:tcp 0.0.0.0/0:443:tcp; do
+		echo "$rules" | grep -qx "$want" || egress_bad="$egress_bad $tmpl($want)"
+	done
+	grep -q "NOT ENFORCED BY THE PLATFORM" "$tmpl" && egress_bad="$egress_bad $tmpl(stale 'NOT ENFORCED' note)"
+	grep -q "CONTAINMENT ON 443 IS A PROPERTY OF THE CODE" "$tmpl" || egress_bad="$egress_bad $tmpl(no 443 containment note)"
 done
-if [ "$egress_ok" = 1 ]; then
-	pass "M7  both manifests say the egress rules are unenforced"
+if [ -z "$egress_bad" ]; then
+	pass "M7  both manifests allow Attested TLS egress and say 443 containment is the code's"
 else
-	fail "M7  a manifest has lost its 'NOT ENFORCED BY THE PLATFORM' note" \
-		"Caution reduces the egress list to 'is it empty', so the rules constrain nothing."
+	fail "M7  a manifest is missing Attested TLS egress or its 443 note:$egress_bad" \
+		"Caution enforces egress with no implicit DNS or ACME exception, so the enclave gets no certificate."
 fi
 
 # ---------------------------------------------------------------- M8 / hash drift

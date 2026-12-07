@@ -40,8 +40,8 @@ pub struct Config {
     /// Verify the backend's certificate as this DNS name, and speak TLS to it.
     ///
     /// Deliberately separate from `--backend`, which stays a literal address.
-    /// The enclave dials an IP and never resolves DNS (its egress rule is a
-    /// single /32 with no port 53), so no poisoned answer can redirect it, but
+    /// The shim dials an IP and never resolves DNS (its backend egress rule is
+    /// a single /32), so no poisoned answer can redirect it, but
     /// the connection is still authenticated against a name rather than an
     /// address. Unset means plaintext h2c to the backend.
     #[arg(long, env = "ZIS_BACKEND_TLS")]

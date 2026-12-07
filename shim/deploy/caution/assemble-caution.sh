@@ -223,10 +223,10 @@ if [ -n "$HUB_NYM" ]; then
 	#
 	# THREE THINGS THE HOST OPERATOR MUST DECIDE, because they are not ours to
 	# choose and this script does not invent them:
-	#   1. DNS. The default Nym network reaches its nym-apis and gateways by NAME,
-	#      and this enclave resolves nothing (no port 53 today). Either add a
-	#      `--nym-egress <resolver>/32:53:udp` rule and accept DNS, or pin every
-	#      endpoint by IP and keep the no-DNS posture. The no-DNS path ALSO needs
+	#   1. DNS. The default Nym network reaches its nym-apis and gateways by NAME.
+	#      The manifest allows the parent DNS relay (10.0.100.1:53) for Caddy's
+	#      certificate, and the enclave's resolv.conf points there. Either accept
+	#      DNS for Nym too, or pin every endpoint by IP and keep the no-DNS posture. The no-DNS path ALSO needs
 	#      shim-side support the driver does not yet expose (IP-literal --nym-apis,
 	#      no_hostname, a custom topology), so today the deployable configuration is
 	#      DNS-permitted. Tracked in NYM_PLAN.md M6.
@@ -378,8 +378,8 @@ if [ -n "$HUB_NYM" ]; then
 	[ -n "$NYM_GATEWAY" ] && echo "    entry gateway(s) pinned: $NYM_GATEWAY" || echo "    entry gateway: SDK-selected (no --nym-gateway)"
 	[ -n "$NYM_ROTATION" ] && echo "    identity rotation: every ${NYM_ROTATION}s" || echo "    identity rotation: never (--nym-rotation-secs unset; linkage window = process uptime)"
 elif [ -n "$HUB" ]; then
-	# ZIS_HUB parses as a Rust SocketAddr and the enclave resolves no DNS (there
-	# is no port 53 egress), so a hostname does not degrade, it fails to parse
+	# ZIS_HUB parses as a Rust SocketAddr and the shim resolves no names (the DNS
+	# relay rule is Caddy's), so a hostname does not degrade, it fails to parse
 	# and the enclave never starts. Catch it here where the error is readable.
 	HUB_IP=${HUB%:*}
 	HUB_PORT=${HUB##*:}
@@ -392,8 +392,8 @@ elif [ -n "$HUB" ]; then
 		echo "error: --hub port '$HUB_PORT' is not numeric" >&2; exit 2; }
 
 	# A SECOND /32, and no wider. The shim now holds migrations in the clear on
-	# their way out, so the set of places this enclave can reach is the set of
-	# places a migration could go. Two destinations, two ports, nothing else.
+	# their way out. TCP 443 is open to every address for Caddy's certificate, so
+	# on 443 the shim's code, not this rule, decides where a migration goes.
 	cat > "$HUB_EGRESS" <<EOF
 
     # The hub. Migrations go here instead of to the operator's indexer, so this

@@ -216,8 +216,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Validate every endpoint and build its egress block. ZIH_INDEXERS entries must be
-# literal IPv4:port: the enclave has no DNS egress (no port 53), so a hostname
-# would dial nothing, and the /32 egress rule needs a literal address anyway.
+# literal IPv4:port: the hub resolves no names (the DNS relay rule is Caddy's),
+# so a hostname would dial nothing, and the /32 egress rule needs a literal address.
 # Each block is emitted with the four-space indent of the network stanza so the
 # rendered HCL is clean.
 EGRESS="$STAGE/egress.txt"
@@ -231,7 +231,7 @@ for endpoint in $INDEXERS; do
 	NODE_PORT=${endpoint##*:}
 	echo "$NODE_IP" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || {
 		echo "error: --indexers entry '$endpoint' is not a literal IPv4 address and port." >&2
-		echo "       The enclave dials IPs with no DNS; a hostname will not resolve." >&2
+		echo "       The hub dials IPs and resolves no names; a hostname will not resolve." >&2
 		exit 2
 	}
 	echo "$NODE_PORT" | grep -qE '^[0-9]+$' || {

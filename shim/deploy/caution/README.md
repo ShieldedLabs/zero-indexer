@@ -42,8 +42,8 @@ diversion rather than a substitute for it.
 
 **The backend is a literal IP.** `ZIS_BACKEND` parses as a `SocketAddr`, so a
 hostname will not even parse. This costs flexibility and buys something: the
-enclave never resolves DNS, its egress rule is a single `/32`, and it therefore
-cannot be pointed at a third party by a poisoned DNS answer. When the backend
+shim never resolves DNS, its backend egress rule is a single `/32`, and it
+therefore cannot be pointed at a third party by a poisoned DNS answer. When the backend
 moves, both `ZIS_BACKEND` and the egress CIDR in `caution.hcl` must change
 together. The backend cert is authenticated by name (`ZIS_BACKEND_TLS`) even
 though the address is an IP.

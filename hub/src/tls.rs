@@ -8,8 +8,8 @@
 //! egress is plaintext is only attested about the part nobody was reading.
 //!
 //! **Dial an address, verify a NAME.** Exactly the split the shim's `BackendTls`
-//! uses, and for the same reason: the enclave has no DNS egress (no port 53 in
-//! its network policy), so it cannot resolve a hostname. `ZIH_INDEXERS`
+//! uses, and for the same reason: the hub resolves no names (the enclave's DNS
+//! relay rule is for Caddy's certificate). `ZIH_INDEXERS`
 //! therefore carries literal `IPv4:port` addresses, while `ZIH_INDEXER_TLS`
 //! names what the certificate must say. That combination is stronger than either half alone: a
 //! poisoned DNS answer has nothing to poison because no lookup happens, and a

@@ -62,37 +62,50 @@ __APP_SOURCE__
       ip_protocol = "tcp"
     }
 
-    # !! NOT ENFORCED BY THE PLATFORM (verified 2026-08-19). !!
+    # ENFORCED BY THE PLATFORM since Caution's 2026-10-20 release (platform
+    # commit 8a3e193, "enforce enclave network allowlists"). Each rule becomes
+    # an iptables ACCEPT in a chain that ends in DROP. There is no implicit DNS
+    # or ACME exception: the enclave reaches only what this list names.
     #
-    # Caution parses this whole `egress` list, validates it against the schema,
-    # and then reduces it to ONE BOOLEAN: is the list empty or not. A non-empty
-    # list gets the enclave a NATted TAP bridge to the parent with an
-    # unconditional `iptables ... -j ACCEPT`, an AWS security group whose egress
-    # is `0.0.0.0/0` on all protocols and ports, and a DHCP-supplied resolver.
-    # Confirmed in the platform source: caution-config/src/lib.rs:322-327,
-    # api/src/deployment.rs:2055-2061, terraform/.../user-data.sh:69-95.
+    # Attested TLS (the `e2e_encryption { mode = "tls" }` block below) needs
+    # two of these rules. The in-enclave Caddy resolves names through the
+    # parent DNS relay at 10.0.100.1:53 (UDP and TCP), and it orders its
+    # certificate from the CA on 443. Without them the enclave boots, gets no
+    # certificate, and every handshake fails. Caution's docs name both
+    # (reference/caution-hcl.md, "Attested TLS requires egress ...").
     #
-    # So this enclave HAS unrestricted outbound and working DNS, and the rules
-    # below express intent only. They are kept because they are the correct
-    # intent and cost nothing if enforcement ever arrives -- but NOTHING may be
-    # built on top of them, and no document may describe containment as a
-    # network-level property. Ask Caution before relying on any of this.
+    # CONTAINMENT ON 443 IS A PROPERTY OF THE CODE. The CA has no fixed address,
+    # so the 443 rule is open to every address. The network confines the hub to
+    # TCP 443 anywhere, the parent DNS relay, and the indexer ports below. The
+    # hub, which sees every migration in the clear, sends it only to the
+    # indexers it broadcasts through because its code does so.
     #
-    # Egress to exactly the indexers the hub broadcasts through, each a /32 on
-    # its gRPC port, and NOTHING else.
-    #
-    # The INTENT is that the hub, which sees every migration in the clear,
-    # should be structurally incapable of shipping it anywhere except the
-    # indexers it broadcasts through. Today that is a promise about the code,
-    # which is exactly what the wording here used to claim it was not.
-    #
-    # Note what is absent: no port 53, even though the indexer is authenticated
-    # by NAME. That combination is the point. ZIH_INDEXERS stays a list of
-    # literal addresses, so the enclave dials IPs and never resolves DNS, while
-    # ZIH_INDEXER_TLS names what the certificate must say. A poisoned DNS answer
-    # has nothing to poison, and a hijacked address cannot present a valid
-    # certificate for the name. assemble-caution.sh generates one block per
-    # endpoint from --indexers and enforces literal IPv4.
+    # The DNS relay is for Caddy. The hub itself resolves no names:
+    # ZIH_INDEXERS stays a list of literal addresses, so the hub dials IPs,
+    # while ZIH_INDEXER_TLS names what the certificate must say. A poisoned DNS
+    # answer has nothing to poison, and a hijacked address cannot present a
+    # valid certificate for the name.
+    egress {
+      cidr_ipv4   = "10.0.100.1/32"
+      port        = 53
+      ip_protocol = "udp"
+    }
+
+    egress {
+      cidr_ipv4   = "10.0.100.1/32"
+      port        = 53
+      ip_protocol = "tcp"
+    }
+
+    egress {
+      cidr_ipv4   = "0.0.0.0/0"
+      port        = 443
+      ip_protocol = "tcp"
+    }
+
+    # Egress to each indexer the hub broadcasts through, a /32 on its gRPC
+    # port. assemble-caution.sh generates one block per endpoint from
+    # --indexers and enforces literal IPv4.
     #
     # With --nym, the hub also runs its OWN mixnet client (to receive submissions
     # over the mixnet), so the operator-allowlisted gateway/nym-api egress rules
