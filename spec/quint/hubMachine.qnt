@@ -792,7 +792,7 @@ module hubMachine {
   // block left after a flight takes one of `early` and `late`, not both.
 
   pure def orchard(id: str, created: Height, expiry: Height, actions: int): Payload =
-    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: OrchardTouching, spends: Set(), oversize: false,
+    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: ProofCarrying, spends: Set(), oversize: false,
       actions: actions }
 
   /// Two migrations from supported wallets, built at heights 2 and 4, each

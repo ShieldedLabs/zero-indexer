@@ -7,7 +7,7 @@ module indexerTest {
   import indexer.* from "../indexer"
 
   pure def orchard(id: str, txid: TxId, expiry: Option[Height]): Payload =
-    { id: id, txid: Some(txid), created: 1, expiry: expiry, class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
+    { id: id, txid: Some(txid), created: 1, expiry: expiry, class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
 
   pure val pA = orchard("a", "ta", Some(9))
   pure val pATwin = orchard("a-twin", "ta", Some(9))

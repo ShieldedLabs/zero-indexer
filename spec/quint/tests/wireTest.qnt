@@ -7,7 +7,7 @@ module wireTest {
   import types.* from "../types"
   import wire.* from "../wire"
 
-  pure val pA = { id: "a", txid: Some("ta"), created: 1, expiry: Some(9), class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
+  pure val pA = { id: "a", txid: Some("ta"), created: 1, expiry: Some(9), class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
   pure val pATwin = { ...pA, id: "a-twin" }
   pure val pB = { id: "b", txid: Some("tb"), created: 1, expiry: None, class: OtherShielded, spends: Set(), oversize: false, actions: 2 }
   pure val pJunk = { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }

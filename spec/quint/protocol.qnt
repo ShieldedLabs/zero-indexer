@@ -57,7 +57,7 @@ module protocol {
   // protocol does not read them.
 
   pure def orchard(id: str, created: Height, expiry: Height): Payload =
-    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
+    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
 
   /// Two migrations from supported wallets, built at heights 2 and 4. Each
   /// pays a single-use transparent output: `early` is the first leg of a TEX
@@ -72,10 +72,6 @@ module protocol {
   /// An Ironwood payment with no transparent inputs. The shim forwards it.
   pure val plain: Payload =
     { id: "plain", txid: Some("plain"), created: 1, expiry: Some(9), class: OtherShielded, spends: Set(), oversize: false, actions: 2 }
-  /// A Sapling payment with no transparent inputs. The shim diverts it, and
-  /// the hub reads its proofs.
-  pure val sapling: Payload =
-    { id: "sapling", txid: Some("sapling"), created: 1, expiry: Some(9), class: SaplingTouching, spends: Set(), oversize: false, actions: 2 }
   /// The second leg of the TEX payment `early` starts: transparent parts only,
   /// and its one prevout is `early`'s single-use output. The shim diverts it
   /// by its shape.
@@ -95,7 +91,7 @@ module protocol {
 
   /// One hub, the mixnet transport, every component honest.
   pure val baseline: Config = {
-    payloads: Set(early, late, tight, junk, plain, sapling, tex),
+    payloads: Set(early, late, tight, junk, plain, tex),
     maxRequests: 3,
     roles: allHonest,
   }

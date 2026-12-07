@@ -79,10 +79,9 @@ module shim {
   // Views
   // ------------------------------------------------------------------------
 
-  /// Whether a transaction is diverted (`classify`, `shim/src/classify.rs`). Three arms divert:
+  /// Whether a transaction is diverted (`classify`, `shim/src/classify.rs`). Two arms divert:
   ///
-  /// - It touches Orchard.
-  /// - It carries Sapling data.
+  /// - It touches Orchard or carries Sapling data.
   /// - It spends a transparent output and has transparent parts only. The
   ///   second leg of a ZIP 320 (TEX) payment has this shape, and its one
   ///   prevout names the first leg. The shim keeps no record of what it
@@ -94,8 +93,7 @@ module shim {
   /// and a coinbase.
   pure def treatAsMigration(payload: Payload): bool =
     match payload.class {
-      | OrchardTouching => true
-      | SaplingTouching => true
+      | ProofCarrying => true
       | Unparseable => true
       | TransparentOnly => payload.spends != Set()
       | OtherShielded => false

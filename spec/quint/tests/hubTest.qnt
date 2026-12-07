@@ -21,21 +21,13 @@ module hubTest {
   }
 
   pure def orchard(id: str, expiry: Option[Height]): Payload =
-    { id: id, txid: Some(id), created: 1, expiry: expiry, class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
-
-  /// A Sapling payment with one or more Sapling spends, or a bundle with a
-  /// Halo2 proof: the hub reads its proofs like an Orchard payload's.
-  pure def sapling(id: str, expiry: Option[Height]): Payload =
-    { ...orchard(id, expiry), class: SaplingTouching }
+    { id: id, txid: Some(id), created: 1, expiry: expiry, class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
 
   pure val pA = orchard("a", Some(9))
   pure val pB = orchard("b", Some(9))
   pure val pC = orchard("c", None)
   /// A second signing of `pC`: different bytes, the same txid.
   pure val pCSigned = { ...pC, id: "c-signed" }
-  pure val pS = sapling("s", None)
-  /// A second signing of `pS`.
-  pure val pSSigned = { ...pS, id: "s-signed" }
   pure val pTight = orchard("tight", Some(6))
   pure val pJunk = { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
 
@@ -85,9 +77,6 @@ module hubTest {
   pure val resent = flushingC.after(submit(pC))
   /// After a node rejected `pC`: its proofs are burned.
   pure val burnedC = flushingC.after(verdict(pC, Rejected))
-  /// `pS` out with a flush at tip 6, and resent while it is out.
-  pure val flushingS = running(5).after(submit(pS)).after(TipHInput(6)).after(FlushDueHInput)
-  pure val resentS = flushingS.after(submit(pS))
 
   pure val STATES = Set(down, starting, running(2), running(5), holding, flushing, stale, draining, stopped,
     stale.after(DrainHInput), flushing.after(verdict(pA, Retryable)), burnedC)
@@ -162,7 +151,6 @@ module hubTest {
     // Mined nullifiers refuse a payload with proofs, after expiry and before
     // the queue; a payload with no proofs to read is not refused for them.
     assert(admission(holding, pA, true) == Refused(SpentProof)),
-    assert(admission(holding, pS, true) == Refused(SpentProof)),
     assert(admission(holding, pTight, true) == Refused(ExpiryTooTight)),
     assert(admission(running(5), pJunk, true) == Admitted),
     // Burned proofs are refused after the duplicate check, including a second
@@ -302,12 +290,6 @@ module hubTest {
       and {
         judged.burned == Set("c") and judged.queue == Map(),
         signed.burned == Set("c") and signed.queue == Map(),
-      })),
-    assert(Set(Rejected, AlreadyMined).forall(given =>
-      val judged = resentS.after(verdict(pS, given))
-      and {
-        judged.burned == Set("s") and judged.queue == Map(),
-        admission(judged, pSSigned, false) == Refused(SpentProof),
       })),
     assert(Set(Accepted, AlreadyKnown).forall(given =>
       val judged = resent.after(verdict(pC, given))
@@ -579,9 +561,6 @@ module hubTest {
     assert(realises(resent, verdict(pC, Rejected), resent.project().settleWithCopy(pC), None)),
     val signed = flushingC.after(submit(pCSigned))
     assert(realises(signed, verdict(pC, Rejected), signed.project().settleWithCopy(pC), None)),
-    assert(realises(resentS, verdict(pS, Rejected), resentS.project().settleWithCopy(pS), None)),
-    val signedS = flushingS.after(submit(pSSigned))
-    assert(realises(signedS, verdict(pS, Rejected), signedS.project().settleWithCopy(pS), None)),
     // give back what is kept: `pJunk` is held, `pA` was settled
     val ending = flushing.after(verdict(pA, Accepted)).after(verdict(pJunk, Retryable))
     assert(realises(ending, FlushDoneHInput, ending.project().giveBack(Set(pJunk)), None)),

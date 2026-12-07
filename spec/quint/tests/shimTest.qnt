@@ -11,17 +11,15 @@ module shimTest {
     { id: id, txid: Some(id), created: 1, expiry: Some(9), class: class, spends: Set(), oversize: false,
       actions: if (class == TransparentOnly or class == Unparseable) 0 else 2 }
 
-  pure val pOrchard = payload("orchard", OrchardTouching)
+  pure val pOrchard = payload("orchard", ProofCarrying)
   /// An Ironwood payment.
   pure val pPlain = payload("plain", OtherShielded)
-  /// A Sapling payment with no transparent inputs.
-  pure val pSapling = payload("sapling", SaplingTouching)
-  /// A Sapling payment that spends an output of `pOrchard`.
-  pure val pSaplingSpend = { ...payload("sapling-spend", SaplingTouching), spends: Set("orchard") }
+  /// A transaction with proofs that also spends an output of `pOrchard`.
+  pure val pProofSpend = { ...payload("proof-spend", ProofCarrying), spends: Set("orchard") }
   pure val pJunk = { ...payload("junk", Unparseable), txid: None, expiry: None }
   /// Trailing bytes: the shim's parser gives up, the hub's computes a txid.
   pure val pTrailing = { ...payload("trailing", Unparseable), expiry: None }
-  pure val pBig = { ...payload("big", OrchardTouching), oversize: true }
+  pure val pBig = { ...payload("big", ProofCarrying), oversize: true }
   pure val pBigPlain = { ...payload("big-plain", OtherShielded), oversize: true }
   /// The second leg of a TEX payment: transparent parts only, spending an
   /// output of `pOrchard`.
@@ -31,7 +29,7 @@ module shimTest {
   /// A shielded transaction that spends an output of `pOrchard`.
   pure val pShieldedSpend = { ...payload("shielded-spend", OtherShielded), spends: Set("orchard") }
 
-  pure val PAYLOADS = Set(pOrchard, pPlain, pSapling, pSaplingSpend, pJunk, pBig, pBigPlain, pTex, pCoinbase, pShieldedSpend)
+  pure val PAYLOADS = Set(pOrchard, pPlain, pProofSpend, pJunk, pBig, pBigPlain, pTex, pCoinbase, pShieldedSpend)
   pure val SEND_INPUTS = PAYLOADS.map(p => Clean(p)).union(Set(Unreadable, EmptyBody))
 
   pure def after(state: ShimState, input: ShimInput): ShimState = shim(state, input).state
@@ -114,22 +112,9 @@ module shimTest {
     // A spend that carries a shielded bundle is forwarded, whatever it
     // spends. The shim reads the shape alone (K10).
     assert(outputOf(initialShim, send(Clean(pShieldedSpend), true)) == ForwardOutput(pShieldedSpend)),
-    // Diverted: any arm, or bytes the shim cannot parse.
-    assert(Set(pOrchard, pSapling, pTex, pJunk).forall(p => treatAsMigration(p))),
+    // Diverted: either arm, or bytes the shim cannot parse.
+    assert(Set(pOrchard, pProofSpend, pTex, pJunk).forall(p => treatAsMigration(p))),
     assert(Set(pPlain, pCoinbase, pShieldedSpend).forall(p => not(treatAsMigration(p)))),
-  }
-
-  /// The Sapling arm: a Sapling payment is diverted, with or without
-  /// transparent spends, and never forwarded.
-  run saplingTouchingIsDivertedTest = all {
-    assert(Set(pSapling, pSaplingSpend).forall(p => treatAsMigration(p))),
-    assert(tuples(STATES, Set(pSapling, pSaplingSpend), Set(true, false)).forall(((state, p, handedOver)) =>
-      match outputOf(state, send(Clean(p), handedOver)) {
-        | ForwardOutput(_) => false
-        | _ => true
-      })),
-    assert(outputOf(initialShim, send(Clean(pSapling), true))
-      == DivertedOutput({ payload: pSapling, frame: Submit({ nonce: 0, payload: pSapling }), told: SentOk })),
   }
 
   run failClosedTest = all {
