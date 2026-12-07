@@ -67,6 +67,12 @@ __APP_SOURCE__
     # an iptables ACCEPT in a chain that ends in DROP. There is no implicit DNS
     # or ACME exception: the enclave reaches only what this list names.
     #
+    # The parent EC2 host installs and enforces that chain (a systemd unit,
+    # terraform/modules/aws/nitro-enclave/network-policy.sh.tftpl), outside the
+    # enclave and outside the attestation. A malicious host can change it. So
+    # these rules contain a faulty app, and they give no protection against the
+    # host. Against the host, only the code and the TLS to the indexer hold.
+    #
     # Attested TLS (the `e2e_encryption { mode = "tls" }` block below) needs
     # two of these rules. The in-enclave Caddy resolves names through the
     # parent DNS relay at 10.0.100.1:53 (UDP and TCP), and it orders its
