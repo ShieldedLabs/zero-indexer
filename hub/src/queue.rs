@@ -707,9 +707,9 @@ pub struct Queue {
     /// inserts, so a test can act inside that window.
     #[cfg(test)]
     after_verify: Option<Box<dyn Fn() + Send + Sync>>,
-    /// The Orchard nullifiers the chain has revealed. `None` admits without
-    /// that check, which is what a queue built by `new` does.
-    revealed: Option<Arc<ChainNullifiers>>,
+    /// The nullifiers the chain has revealed. A queue built by `new` holds no
+    /// views, so its check is off.
+    revealed: Arc<ChainNullifiers>,
 }
 
 impl Queue {
@@ -722,7 +722,7 @@ impl Queue {
     /// again. [`crate::spent::run`] keeps `revealed` current.
     pub fn watching(revealed: Arc<ChainNullifiers>) -> Self {
         Self {
-            revealed: Some(revealed),
+            revealed,
             ..Self::new()
         }
     }
@@ -748,7 +748,7 @@ impl Queue {
             verify_slots: tokio::sync::Semaphore::new(VERIFY_SLOTS),
             #[cfg(test)]
             after_verify: None,
-            revealed: None,
+            revealed: Arc::new(ChainNullifiers::new(0)),
         }
     }
 
@@ -851,10 +851,13 @@ impl Queue {
         // A copy of a mined transaction: its proofs verify, and it can never be
         // mined again. Checked before the queue's lock, and before any proof,
         // for Orchard and Sapling nullifiers alike.
-        if self.revealed.as_ref().is_some_and(|revealed| {
-            revealed.any_revealed(&inspected.orchard_nullifiers, tip)
-                || revealed.any_sapling_revealed(&inspected.sapling_nullifiers, tip)
-        }) {
+        if self
+            .revealed
+            .any_revealed(&inspected.orchard_nullifiers, tip)
+            || self
+                .revealed
+                .any_sapling_revealed(&inspected.sapling_nullifiers, tip)
+        {
             return Admission::Refused(Refusal::Rejected);
         }
 
@@ -862,12 +865,7 @@ impl Queue {
         // Sapling candidate gets a proven slot only while enough views hold
         // the Sapling nullifiers from Sapling activation. After the refusal
         // above, so a mined Orchard nullifier is refused either way.
-        if inspected.has_sapling()
-            && !self
-                .revealed
-                .as_ref()
-                .is_some_and(|revealed| revealed.sapling_check_on(tip))
-        {
+        if inspected.has_sapling() && !self.revealed.sapling_check_on(tip) {
             inspected.demote();
         }
 
@@ -1736,6 +1734,23 @@ mod tests {
         let out = q.drain_shuffled();
         assert_eq!(out[0].lane, Lane::Proven);
         assert_eq!(out[0].bundle_keys.len(), 1);
+    }
+
+    #[test]
+    fn a_demoted_sapling_candidate_burns_no_bundle_key() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert_eq!(judged[0].lane, Lane::Unverified);
+        q.burn(&judged);
+
+        backfill(&revealed, 2, &[]);
+        assert!(
+            admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
+            "the burn of the unverified entry left its proofs usable"
+        );
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
     }
 
     #[test]
