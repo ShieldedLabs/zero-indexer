@@ -118,7 +118,8 @@ pub struct Inspected {
     pub expiry: Option<u32>,
     pub lane: Lane,
     /// One per Orchard, Ironwood and Sapling bundle, in that order, for a
-    /// [`Lane::Proven`] candidate only.
+    /// candidate whose proofs the hub can read. A demoted candidate keeps
+    /// them for the screen.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard bundle's nullifiers, for a [`Lane::Proven`] candidate only:
     /// what [`crate::spent`] checks against the chain. Empty when the
@@ -147,11 +148,11 @@ impl Inspected {
         self.sapling
     }
 
-    /// Move the candidate to [`Lane::Unverified`]: no bundle key and nothing to
-    /// verify. The nullifiers stay, so a refusal can still read them.
+    /// Move the candidate to [`Lane::Unverified`] with nothing to verify. The
+    /// bundle keys stay, so a burned or held proof still refuses it, but the
+    /// queue stores no key for an unverified entry, so it never burns one.
     pub fn demote(&mut self) {
         self.lane = Lane::Unverified;
-        self.bundle_keys.clear();
         self.pending = None;
     }
 

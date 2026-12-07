@@ -567,14 +567,13 @@ impl Inner {
         {
             return Err(Admission::Duplicate { txid });
         }
-        let burned = if inspected.bundle_keys.is_empty() {
-            self.burned.contains(key)
-        } else {
-            inspected
+        // A demoted candidate has bundle keys, and its bytes may have been
+        // burned as a keyless entry, so both are read.
+        let burned = self.burned.contains(key)
+            || inspected
                 .bundle_keys
                 .iter()
-                .any(|bundle_key| self.burned.contains(bundle_key))
-        };
+                .any(|bundle_key| self.burned.contains(bundle_key));
         if burned {
             return Err(Admission::Refused(Refusal::Rejected));
         }
@@ -926,6 +925,12 @@ impl Queue {
         if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
             parent.has_child = true;
         }
+        // Only a verified proof is held and burned by its keys.
+        let bundle_keys = if inspected.needs_proof() {
+            inspected.bundle_keys
+        } else {
+            Vec::new()
+        };
         let txid = inspected.txid;
         inner.insert(Entry {
             key,
@@ -935,7 +940,7 @@ impl Queue {
             attempts: 0,
             received_height: tip,
             lane,
-            bundle_keys: inspected.bundle_keys,
+            bundle_keys,
             transparent_outputs: inspected.transparent_outputs,
             has_child: false,
             spends: inspected.spends,
@@ -1802,6 +1807,39 @@ mod tests {
         let q = Queue::watching(revealed);
         assert_eq!(
             q.admit(&both, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_burned_orchard_bundle_with_a_sapling_bundle_attached_is_refused() {
+        let q = Queue::watching(live_views(2, &[]));
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        q.burn(&judged);
+        let attached = with_sapling_of(V6_ORCHARD_ONLY, SAPLING_TO_SAPLING);
+        assert_eq!(
+            q.admit(&attached, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected),
+            "the Sapling check is off, and the burned Orchard key still refuses"
+        );
+    }
+
+    #[test]
+    fn a_burned_sapling_bundle_re_signed_is_refused_while_the_check_is_off() {
+        let revealed = live_views(2, &[]);
+        backfill(&revealed, 2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert_eq!(judged[0].lane, Lane::Proven);
+        q.burn(&judged);
+        // A view falls behind, so the Sapling check turns off.
+        revealed.record(1, 1, 100 - crate::spent::RESYNC_DEPTH - 1, vec![]);
+        assert!(!revealed.sapling_check_on(100));
+        let resigned = with_sapling_of(SAPLING_TO_SAPLING, SAPLING_TO_SAPLING);
+        assert_eq!(
+            q.admit(&resigned, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)
         );
     }
