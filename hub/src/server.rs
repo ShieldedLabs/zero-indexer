@@ -41,18 +41,12 @@ use zeroize::Zeroizing;
 
 use crate::batcher::{BatchParams, TipTracker};
 use crate::chain::{ChainClient, TxLookup};
-use crate::queue::{Admission, Queue, Refusal};
+use crate::queue::{Admission, Queue, Refusal, MAX_TX_BYTES};
 use crate::BoxError;
-
-/// Ceiling on a submitted transaction. Real Orchard migrations are 2 to 16 KB;
-/// 64 KiB is the frame the batching design pads to (`REVIEW.md`). It is a
-/// deliberate, tight bound, NOT the shim's 4 MiB HTTP-body limit, which bounds a
-/// wallet's request into a shim and is unrelated.
-const MAX_TX_BYTES: usize = 64 * 1024;
 
 /// Ceiling on reading a request body off the wire.
 ///
-/// The size caps above bound how MUCH a client may send; they do not bound how
+/// `MAX_TX_BYTES` bounds how MUCH a client may send. This ceiling bounds how
 /// LONG it may take. A client that sends one byte a minute stays under every
 /// size limit forever while holding a connection and a task. hyper's
 /// `header_read_timeout` does not help: it covers the head only, and stops
@@ -467,7 +461,7 @@ impl Hub {
     /// height. Holding entries until broadcast returns would extend how long
     /// the hub remembers a txid, which is the wrong trade.
     pub async fn lookup(&self, wire_hash: &[u8]) -> LookupOutcome {
-        if self.queue.find_by_txid(wire_hash).is_some() {
+        if self.queue.contains_txid(wire_hash) {
             // FOUND, HEIGHT 0, AND NO BYTES.
             //
             // This used to return the queued transaction's raw bytes to whoever

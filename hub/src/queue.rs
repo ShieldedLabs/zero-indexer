@@ -89,24 +89,6 @@ pub const MAX_TX_BYTES: usize = 64 * 1024;
 /// submitter who simply keeps submitting.
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Total ENTRIES the queue will hold, independently of their size.
-///
-/// The byte budget alone does not bound the batch: a submitter sending
-/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
-/// a flush publishes every entry to every endpoint at once, so the entry count
-/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
-/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
-/// can submit.
-///
-/// 1024 is where the byte budget lands for maximum-size transactions
-/// (`MAX_QUEUE_BYTES / MAX_TX_BYTES`), so this tightens nothing for the traffic
-/// the queue was sized for; it only removes the small-transaction blow-up.
-/// Refusing past it is strictly better than the alternative: a submitter who can
-/// flood the queue has already destroyed the anonymity set for that window, so
-/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
-/// to serve the next one.
-pub const MAX_QUEUE_ENTRIES: usize = MAX_QUEUE_BYTES / MAX_TX_BYTES;
-
 /// The entry cap's share for transactions whose proofs verified. Junk here
 /// costs its sender about 2.6 core-seconds per entry, so this lane gets most of
 /// the cap. Honest migrations run about 15 per window network-wide.
@@ -122,6 +104,31 @@ pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 /// circuit era this build has no key for, a class no honest shim sends. Honest
 /// traffic here is close to zero while hub and shim share one parser.
 pub const UNVERIFIED_LANE_ENTRIES: usize = 16;
+
+/// Total ENTRIES the queue will hold, independently of their size.
+///
+/// The byte budget alone does not bound the batch: a submitter sending
+/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
+/// a flush publishes every entry to every endpoint at once, so the entry count
+/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
+/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
+/// can submit.
+///
+/// The total is the sum of the three lane caps. The byte budget is set on its
+/// own and must equal this total in full-size frames, so the entry cap
+/// tightens nothing for the traffic the queue was sized for. It only removes
+/// the small-transaction blow-up.
+/// Refusing past it is strictly better than the alternative: a submitter who can
+/// flood the queue has already destroyed the anonymity set for that window, so
+/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
+/// to serve the next one.
+pub const MAX_QUEUE_ENTRIES: usize =
+    PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES;
+
+const _: () = assert!(
+    MAX_QUEUE_ENTRIES * MAX_TX_BYTES == MAX_QUEUE_BYTES,
+    "the lane caps and MAX_QUEUE_BYTES must bind at the same point: a lane-cap change must also set the byte budget"
+);
 
 /// Cap for the burn set and for the anchor-mark set.
 ///
@@ -154,9 +161,8 @@ pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
 pub const UNVERIFIED_FLUSH_BUDGET: u32 = 32;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
-/// the mining margin (12). `batcher` owns both constants, and a test there
-/// keeps this equal to their sum.
-pub const HOLDOFF_BLOCKS: u32 = 22;
+/// the mining margin (12). `batcher` owns both constants.
+pub const HOLDOFF_BLOCKS: u32 = crate::batcher::REORG_ALLOWANCE + crate::batcher::MINING_MARGIN;
 
 /// A lane's share of [`MAX_QUEUE_ENTRIES`].
 pub fn lane_cap(lane: Lane) -> usize {
@@ -1157,8 +1163,8 @@ impl Queue {
         self.len() == 0
     }
 
-    /// The held bytes for a transaction named by a wallet's `TxFilter.hash`, if
-    /// this hub is holding it unbroadcast.
+    /// Whether this hub holds, unbroadcast, the transaction named by a wallet's
+    /// `TxFilter.hash`.
     ///
     /// BOTH byte orders are checked: an `Entry.txid` is display-order hex (from
     /// zebra's `Display`), while the wire hash is internal/little-endian order,
@@ -1171,10 +1177,7 @@ impl Queue {
     /// hex strings are precomputed. If junk-stuffing ever makes the queue large
     /// enough for this to matter, add a `txid -> key` index maintained in
     /// `admit`/`drain_shuffled`/`requeue`; deferred until measured.
-    ///
-    /// The returned copy is `Zeroizing`, but note the response `hyper` builds
-    /// from it downstream is an ordinary buffer that cannot be wiped.
-    pub fn find_by_txid(&self, wire_hash: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    pub fn contains_txid(&self, wire_hash: &[u8]) -> bool {
         let forward = hex::encode(wire_hash);
         let mut reversed = wire_hash.to_vec();
         reversed.reverse();
@@ -1184,16 +1187,12 @@ impl Queue {
             Ok(inner) => inner,
             Err(poison) => poison.into_inner(),
         };
-        inner
-            .entries
-            .values()
-            .find(|entry| {
-                entry
-                    .txid
-                    .as_deref()
-                    .is_some_and(|txid| txid == forward || txid == reversed)
-            })
-            .map(|entry| Zeroizing::new(entry.tx_bytes.to_vec()))
+        inner.entries.values().any(|entry| {
+            entry
+                .txid
+                .as_deref()
+                .is_some_and(|txid| txid == forward || txid == reversed)
+        })
     }
 }
 
@@ -1363,7 +1362,7 @@ mod tests {
 
     /// A migration whose proofs verify (tests/proven_fixtures.rs). Admitting it
     /// gives an entry with a genuine display-order txid, which is what
-    /// `find_by_txid` keys on.
+    /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
@@ -1885,7 +1884,7 @@ mod tests {
     }
 
     #[test]
-    fn find_by_txid_matches_both_byte_orders() {
+    fn contains_txid_matches_both_byte_orders() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
@@ -1894,49 +1893,43 @@ mod tests {
 
         // What a wallet actually sends (internal order) hits.
         let internal = wire_hash(&txid);
-        let found = q
-            .find_by_txid(&internal)
-            .expect("internal-order lookup must hit");
-        assert_eq!(found.as_slice(), V6_ORCHARD_ONLY);
+        assert!(q.contains_txid(&internal), "internal-order lookup must hit");
 
         // Display order also hits, so a wallet that sends the reverse still works.
         let display = hex::decode(&txid).expect("txid is hex");
-        assert!(
-            q.find_by_txid(&display).is_some(),
-            "display-order lookup must hit"
-        );
+        assert!(q.contains_txid(&display), "display-order lookup must hit");
     }
 
     #[test]
-    fn find_by_txid_misses_an_unrelated_hash() {
+    fn contains_txid_misses_an_unrelated_hash() {
         let q = Queue::new();
         let _ = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
-        assert!(q.find_by_txid(&[0xab; 32]).is_none());
+        assert!(!q.contains_txid(&[0xab; 32]));
     }
 
     #[test]
-    fn find_by_txid_skips_entries_with_no_txid() {
+    fn contains_txid_skips_entries_with_no_txid() {
         // An unparseable payload is queued with txid None (REVIEW #5). It must be
         // present but never match a lookup, so a poll for it falls through to the
         // indexer rather than matching the wrong entry.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         assert_eq!(q.len(), 1, "the None-txid entry is held");
-        assert!(q.find_by_txid(&[0x11; 32]).is_none());
+        assert!(!q.contains_txid(&[0x11; 32]));
     }
 
     #[test]
-    fn find_by_txid_misses_after_the_queue_is_drained() {
+    fn contains_txid_misses_after_the_queue_is_drained() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
             other => panic!("expected an admitted tx, got {other:?}"),
         };
         let internal = wire_hash(&txid);
-        assert!(q.find_by_txid(&internal).is_some());
+        assert!(q.contains_txid(&internal));
         let _ = q.drain_shuffled();
         assert!(
-            q.find_by_txid(&internal).is_none(),
+            !q.contains_txid(&internal),
             "a flushed transaction is no longer held; the lookup must fall through to the indexer"
         );
     }
@@ -2185,22 +2178,6 @@ mod tests {
             UNVERIFIED_LANE_ENTRIES + 2,
             "a refusal must not evict: an admission is a promise"
         );
-    }
-
-    #[test]
-    fn the_lanes_partition_the_entry_cap() {
-        assert_eq!(
-            PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES,
-            MAX_QUEUE_ENTRIES
-        );
-    }
-
-    #[test]
-    fn the_entry_cap_is_where_the_byte_budget_lands_for_full_size_transactions() {
-        // The two budgets are meant to bind at the same point for the traffic
-        // the queue was sized for, so the entry cap tightens nothing real. If
-        // someone retunes one, this says the other has to move with it.
-        assert_eq!(MAX_QUEUE_ENTRIES, MAX_QUEUE_BYTES / MAX_TX_BYTES);
     }
 
     #[test]
