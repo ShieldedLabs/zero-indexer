@@ -97,9 +97,9 @@ ENV RUSTFLAGS="${RUSTFLAGS} -C link-arg=-Wl,--build-id=none"
 ENV SOURCE_DATE_EPOCH=1
 # Deliberately ABSENT versus the caution-zaino reference: the rocksdb and
 # libzcash_script link-args (CXXSTDLIB, --whole-archive, libc++.a shims, and so
-# on). The hub's graph, like the shim's, has neither: its only C dependency is
-# secp256k1-sys (pure C, via cc), and zcash_script is the pure-Rust
-# reimplementation. It links clean without them. If a future dependency breaks
+# on). The hub's graph, like the shim's, has neither: its C dependencies are
+# secp256k1-sys and aws-lc-sys, both built through cc, and zcash_script is the
+# pure-Rust reimplementation. It links clean without them. If a future dependency breaks
 # the link, restore the reference's flags before debugging anything else.
 
 # The context root holds hub/, vendor/ and proto/.

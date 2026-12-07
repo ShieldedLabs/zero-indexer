@@ -13,11 +13,13 @@ use zero_indexer_shim::config::{Config, HubSelection};
 use zero_indexer_shim::hub::HubClient;
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::proxy::Backend;
-use zero_indexer_shim::tls::{BackendTls, ServerTls};
+use zero_indexer_shim::tls::{self, BackendTls, ServerTls};
 use zero_indexer_shim::BoxError;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    tls::install_crypto_provider()?;
+
     // `info` deliberately does NOT include the per-request `zis::proxy` line:
     // that line names the method each wallet called, which is a metadata source
     // this component exists to deny the operator, and it would live in a log

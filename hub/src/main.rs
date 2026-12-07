@@ -18,10 +18,13 @@ use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::{self, Hub};
 use zero_indexer_hub::spent;
 use zero_indexer_hub::tip_guard;
+use zero_indexer_hub::tls;
 use zero_indexer_hub::BoxError;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    tls::install_crypto_provider()?;
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),

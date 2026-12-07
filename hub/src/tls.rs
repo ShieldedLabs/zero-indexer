@@ -28,6 +28,8 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use rustls::client::Resumption;
+use rustls::crypto::CryptoProvider;
 use rustls::{ClientConfig, RootCertStore};
 use rustls_pki_types::ServerName;
 use tokio::net::TcpStream;
@@ -38,10 +40,22 @@ use crate::BoxError;
 /// ALPN for gRPC, which is HTTP/2 only.
 const ALPN_H2: &[u8] = b"h2";
 
-/// Install the process-wide rustls crypto provider. Idempotent, and safe to
-/// call from every constructor.
-pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// The provider every config here uses: `aws-lc-rs`, with X25519MLKEM768 first
+/// (the `prefer-post-quantum` feature).
+///
+/// Passed explicitly rather than read from the process default: the mixnet
+/// build enables both `ring` and `aws_lc_rs` on the same rustls, so an explicit
+/// provider keeps our configs independent of the default and of call order.
+pub fn provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// Install [`provider`] as the process-wide `aws-lc-rs` default. Called once,
+/// first in `main`; nym-sdk's rustls 0.23 clients read this default.
+pub fn install_crypto_provider() -> Result<(), BoxError> {
+    provider()
+        .install_default()
+        .map_err(|_| -> BoxError { "a rustls crypto provider was already installed".into() })
 }
 
 /// A TLS client for the hub's indexer connections.
@@ -63,14 +77,22 @@ impl IndexerTls {
     /// One name for all endpoints, because they are expected to sit behind one
     /// ingress. If they ever need distinct names this becomes per-endpoint.
     pub fn new(sni_name: &str) -> Result<Self, BoxError> {
-        install_crypto_provider();
-
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let mut config = ClientConfig::builder()
+        Self::with_roots(sni_name, roots)
+    }
+
+    /// [`Self::new`] against the given roots, so a test can run the production
+    /// config against its own certificate.
+    fn with_roots(sni_name: &str, roots: RootCertStore) -> Result<Self, BoxError> {
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // The default store keeps each server's group as a key-share hint, so
+        // one classical ServerHello would make every later offer classical.
+        config.resumption = Resumption::disabled();
         config.alpn_protocols = vec![ALPN_H2.to_vec()];
 
         let server_name = ServerName::try_from(sni_name.to_owned())

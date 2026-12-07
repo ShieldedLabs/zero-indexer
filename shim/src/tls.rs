@@ -37,6 +37,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
+use rustls::client::Resumption;
+use rustls::crypto::CryptoProvider;
+use rustls::server::ResolvesServerCert;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_acme::caches::NoCache;
 use rustls_acme::{is_tls_alpn_challenge, AcmeConfig};
@@ -57,16 +60,22 @@ const ALPN_H2: &[u8] = b"h2";
 /// than failing cleanly.
 const ALPN_HTTP11: &[u8] = b"http/1.1";
 
-/// Install the `ring` crypto provider as the process default.
+/// The provider every config here uses: `aws-lc-rs`, with X25519MLKEM768 first
+/// (the `prefer-post-quantum` feature).
+pub fn provider() -> CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// Install [`provider`] as the process-wide `aws-lc-rs` default.
 ///
-/// rustls requires exactly one process-wide default provider, and with
-/// `default-features = false` there is no automatic one to fall back on: the
-/// first `ServerConfig::builder()` would panic with "no process-level
-/// CryptoProvider available". Calling this twice is not an error, which is why
-/// the result is discarded rather than unwrapped: a second call losing the race
-/// means the provider is already installed, which is the desired state.
-pub fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+/// Called once, first in `main`. Our own configs pass [`provider`] explicitly,
+/// so the default is for nym-sdk's rustls 0.23 clients (its `reqwest` reads
+/// it). A second install is an error: a default already in place means some
+/// other code chose the provider first.
+pub fn install_crypto_provider() -> Result<(), BoxError> {
+    provider()
+        .install_default()
+        .map_err(|_| -> BoxError { "a rustls crypto provider was already installed".into() })
 }
 
 /// Server-side TLS: an ACME-managed certificate for the wallet-facing port.
@@ -90,13 +99,11 @@ impl ServerTls {
     /// Until the order completes, handshakes fail; they do not fall back to
     /// plaintext.
     pub fn start(domain: &str, contact_email: Option<&str>, production: bool) -> Self {
-        install_crypto_provider();
-
-        // `new`/`challenge_rustls_config` without a provider argument exist
-        // only when a default-provider feature is on. This crate pins `ring`
-        // explicitly (aws-lc-rs wants cmake, which the StageX image lacks), so
-        // the provider is threaded through by hand.
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        // Threaded through by hand rather than left to the process default:
+        // the mixnet build enables both `ring` and `aws_lc_rs` on the same
+        // rustls, and an explicit provider keeps these configs independent of
+        // the default and of call order.
+        let provider = Arc::new(provider());
         let mut config = AcmeConfig::new_with_provider([domain], provider.clone())
             // Nowhere to persist: an enclave is diskless. Every restart
             // re-orders, which is what makes the weekly duplicate-certificate
@@ -114,7 +121,7 @@ impl ServerTls {
         // below, which consumes it. Reordering this is the kind of edit that
         // looks harmless and does not compile.
         let resolver = state.resolver();
-        let challenge = state.challenge_rustls_config_with_provider(provider.clone());
+        let challenge = state.challenge_rustls_config_with_provider(provider);
 
         // rustls-acme's state IS the ACME client: ordering, challenge
         // provisioning and renewal only advance while this stream is polled.
@@ -134,20 +141,8 @@ impl ServerTls {
             tracing::error!("acme state machine ended; certificates will not renew");
         });
 
-        // Built here rather than using `state.default_rustls_config()`, which
-        // returns a ready-made config with no ALPN. gRPC needs h2 advertised at
-        // the handshake, and an Arc cannot be mutated after the fact.
-        let mut serving = ServerConfig::builder_with_provider(provider)
-            // Cannot fail for a provider we just constructed; a failure here
-            // would mean `ring` supports no protocol versions at all.
-            .with_safe_default_protocol_versions()
-            .expect("ring provider supports the default protocol versions")
-            .with_no_client_auth()
-            .with_cert_resolver(resolver);
-        serving.alpn_protocols = vec![ALPN_H2.to_vec()];
-
         Self {
-            serving: Arc::new(serving),
+            serving: Arc::new(serving_config(resolver)),
             challenge,
             domain: domain.to_owned(),
         }
@@ -187,6 +182,23 @@ impl ServerTls {
 
         Ok(Some(start.into_stream(self.serving.clone()).await?))
     }
+}
+
+/// The wallet-facing config: [`provider`], TLS 1.3 only, ALPN h2.
+///
+/// Built here rather than using `state.default_rustls_config()`, which returns
+/// a ready-made config with no ALPN. gRPC needs h2 advertised at the handshake,
+/// and an Arc cannot be mutated after the fact.
+fn serving_config(resolver: Arc<dyn ResolvesServerCert>) -> ServerConfig {
+    let mut serving = ServerConfig::builder_with_provider(Arc::new(provider()))
+        // Cannot fail for a provider we just constructed; a failure here would
+        // mean `aws-lc-rs` supports no TLS 1.3, which it always does.
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("aws-lc-rs provider supports TLS 1.3")
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    serving.alpn_protocols = vec![ALPN_H2.to_vec()];
+    serving
 }
 
 /// Client-side TLS to the backing indexer.
@@ -235,14 +247,22 @@ impl BackendTls {
     }
 
     fn with_alpn(sni_name: &str, alpn: &[u8]) -> Result<Self, BoxError> {
-        install_crypto_provider();
-
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
-        let mut config = ClientConfig::builder()
+        Self::with_roots(sni_name, alpn, roots)
+    }
+
+    /// [`Self::with_alpn`] against the given roots, so a test can run the
+    /// production config against its own certificate.
+    fn with_roots(sni_name: &str, alpn: &[u8], roots: RootCertStore) -> Result<Self, BoxError> {
+        let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_root_certificates(roots)
             .with_no_client_auth();
+        // The default store keeps each server's group as a key-share hint, so
+        // one classical ServerHello would make every later offer classical.
+        config.resumption = Resumption::disabled();
         config.alpn_protocols = vec![alpn.to_vec()];
 
         let server_name = ServerName::try_from(sni_name.to_owned())
@@ -341,8 +361,9 @@ mod tests {
     }
 
     #[test]
-    fn crypto_provider_installs_idempotently() {
-        install_crypto_provider();
-        install_crypto_provider();
+    fn a_second_provider_install_is_an_error() {
+        // The only caller in this test binary, so the first call installs.
+        let _ = install_crypto_provider();
+        assert!(install_crypto_provider().is_err());
     }
 }
