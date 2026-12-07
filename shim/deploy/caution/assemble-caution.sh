@@ -106,7 +106,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-[ -n "$NAME" ] || { echo "error: --name is required (e.g. zeronym-shim-zaino)" >&2; exit 2; }
+[ -n "$NAME" ] || { echo "error: --name is required (e.g. zero-indexer-shim-zaino)" >&2; exit 2; }
 [ -n "$BACKEND" ] || { echo "error: --backend is required (e.g. 66.42.124.202:443)" >&2; exit 2; }
 [ -n "$BACKEND_TLS" ] || { echo "error: --backend-tls is required (the DNS name the backend's cert carries)" >&2; exit 2; }
 [ -n "$TLS_DOMAIN" ] || { echo "error: --tls-domain is required (the name wallets connect to)" >&2; exit 2; }
@@ -223,10 +223,10 @@ if [ -n "$HUB_NYM" ]; then
 	#
 	# THREE THINGS THE HOST OPERATOR MUST DECIDE, because they are not ours to
 	# choose and this script does not invent them:
-	#   1. DNS. The default Nym network reaches its nym-apis and gateways by NAME,
-	#      and this enclave resolves nothing (no port 53 today). Either add a
-	#      `--nym-egress <resolver>/32:53:udp` rule and accept DNS, or pin every
-	#      endpoint by IP and keep the no-DNS posture. The no-DNS path ALSO needs
+	#   1. DNS. The default Nym network reaches its nym-apis and gateways by NAME.
+	#      The manifest allows the parent DNS relay (10.0.100.1:53) for Caddy's
+	#      certificate, and the enclave's resolv.conf points there. Either accept
+	#      DNS for Nym too, or pin every endpoint by IP and keep the no-DNS posture. The no-DNS path ALSO needs
 	#      shim-side support the driver does not yet expose (IP-literal --nym-apis,
 	#      no_hostname, a custom topology), so today the deployable configuration is
 	#      DNS-permitted. Tracked in NYM_PLAN.md M6.
@@ -344,22 +344,15 @@ if [ -n "$HUB_NYM" ]; then
 	# that would reverse that order, and the driver does not set it). So DNS cannot
 	# be dropped from this deployment by editing egress; it needs driver work.
 	# Tracked in NYM_PLAN.md M6.
-	if [ "$nym_dns_n" = 0 ]; then
-		echo "==> WARNING: no DNS (udp:53) --nym-egress rule. On the DEFAULT Nym network"
-		echo "    the enclave resolves gateway/nym-api NAMES and has no resolver, so"
-		echo "    connect_to_mixnet() fails closed on the server. Add a"
-		echo "    '<resolver>/32:53:udp' rule, or pin every endpoint by IP (which also"
-		echo "    needs driver support not yet shipped; see the note above)."
-	elif [ "$nym_dns_n" = 1 ]; then
-		echo "==> NOTE: exactly one resolver is allowlisted:$nym_dns_cidrs"
-		echo "    That is a single point of failure the enclave cannot report on. If it"
-		echo "    stops answering, every gateway and nym-api lookup fails, the shim diverts"
-		echo "    nothing, and /nym-status shows only a client that never connects. A"
-		echo "    second '--nym-egress <resolver>/32:53:udp' costs one more /32 on the"
-		echo "    resolver port and grants no other reach, so it is the cheapest redundancy"
-		echo "    available here. It helps only if the enclave's /etc/resolv.conf actually"
-		echo "    lists that resolver: this allowlist PERMITS a resolver, it does not"
-		echo "    choose one."
+	# The enclave's /etc/resolv.conf points at the parent DNS relay (10.0.100.1),
+	# which the manifest always allows for Caddy's certificate. So Nym's name
+	# lookups need no --nym-egress rule, and a :53 rule for another resolver
+	# allowlists an address the enclave never asks.
+	if [ "$nym_dns_n" -gt 0 ]; then
+		echo "==> NOTE: --nym-egress allowlists resolver(s) on port 53:$nym_dns_cidrs"
+		echo "    The enclave does not use them: /etc/resolv.conf points at the parent"
+		echo "    DNS relay (10.0.100.1:53), which the manifest already allows. Drop"
+		echo "    these rules unless a later change makes the enclave ask that resolver."
 	fi
 
 	# ZIS_HUB_NYM is the address list; the driver picks a live one and fails over
@@ -378,8 +371,8 @@ if [ -n "$HUB_NYM" ]; then
 	[ -n "$NYM_GATEWAY" ] && echo "    entry gateway(s) pinned: $NYM_GATEWAY" || echo "    entry gateway: SDK-selected (no --nym-gateway)"
 	[ -n "$NYM_ROTATION" ] && echo "    identity rotation: every ${NYM_ROTATION}s" || echo "    identity rotation: never (--nym-rotation-secs unset; linkage window = process uptime)"
 elif [ -n "$HUB" ]; then
-	# ZIS_HUB parses as a Rust SocketAddr and the enclave resolves no DNS (there
-	# is no port 53 egress), so a hostname does not degrade, it fails to parse
+	# ZIS_HUB parses as a Rust SocketAddr and the shim resolves no names (the DNS
+	# relay rule is Caddy's), so a hostname does not degrade, it fails to parse
 	# and the enclave never starts. Catch it here where the error is readable.
 	HUB_IP=${HUB%:*}
 	HUB_PORT=${HUB##*:}
@@ -392,8 +385,8 @@ elif [ -n "$HUB" ]; then
 		echo "error: --hub port '$HUB_PORT' is not numeric" >&2; exit 2; }
 
 	# A SECOND /32, and no wider. The shim now holds migrations in the clear on
-	# their way out, so the set of places this enclave can reach is the set of
-	# places a migration could go. Two destinations, two ports, nothing else.
+	# their way out. TCP 443 is open to every address for Caddy's certificate, so
+	# on 443 the shim's code, not this rule, decides where a migration goes.
 	cat > "$HUB_EGRESS" <<EOF
 
     # The hub. Migrations go here instead of to the operator's indexer, so this
@@ -620,7 +613,7 @@ fi
 EXPECTED=$(cat "$ZERO_ROOT/shim/deploy/EXPECTED_SHA256" 2>/dev/null || echo "unrecorded")
 cat > "$DEST/PROVENANCE" <<EOF
 zero-indexer-shim Caution enclave ('$NAME')
-source repo:     github.com/ShieldedLabs/zeronym
+source repo:     github.com/ShieldedLabs/zero-indexer
 serves:          $TLS_DOMAIN (TLS terminated in-enclave, ACME production)
 backend:         $BACKEND verified as $BACKEND_TLS
 diversion:       $(if [ -n "$HUB_NYM" ]; then echo "ON -> Nym mixnet, hub(s): $HUB_NYM"; elif [ -n "$HUB" ]; then echo "ON -> hub $HUB${HUB_TLS:+ verified as $HUB_TLS}"; else echo "OFF (forward-only, no privacy)"; fi)
@@ -629,7 +622,7 @@ source commit:   $SHA
 expected binary: $EXPECTED
 
 The binary inside this EIF should hash to the value above. Verify with:
-  git clone https://github.com/ShieldedLabs/zeronym && cd zeronym
+  git clone https://github.com/ShieldedLabs/zero-indexer && cd zero-indexer
   git checkout $SHA
   sh shim/deploy/reproduce.sh
 EOF

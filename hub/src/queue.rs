@@ -91,24 +91,6 @@ pub const MAX_TX_BYTES: usize = 64 * 1024;
 /// submitter who simply keeps submitting.
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Total ENTRIES the queue will hold, independently of their size.
-///
-/// The byte budget alone does not bound the batch: a submitter sending
-/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
-/// a flush publishes every entry to every endpoint at once, so the entry count
-/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
-/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
-/// can submit.
-///
-/// 1024 is where the byte budget lands for maximum-size transactions
-/// (`MAX_QUEUE_BYTES / MAX_TX_BYTES`), so this tightens nothing for the traffic
-/// the queue was sized for; it only removes the small-transaction blow-up.
-/// Refusing past it is strictly better than the alternative: a submitter who can
-/// flood the queue has already destroyed the anonymity set for that window, so
-/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
-/// to serve the next one.
-pub const MAX_QUEUE_ENTRIES: usize = MAX_QUEUE_BYTES / MAX_TX_BYTES;
-
 /// The entry cap's share for transactions whose proofs verified. Junk here
 /// costs its sender about 2.6 core-seconds per entry, so this lane gets most of
 /// the cap. Honest migrations run about 15 per window network-wide.
@@ -124,6 +106,31 @@ pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 /// circuit era this build has no key for, a class no honest shim sends. Honest
 /// traffic here is close to zero while hub and shim share one parser.
 pub const UNVERIFIED_LANE_ENTRIES: usize = 16;
+
+/// Total ENTRIES the queue will hold, independently of their size.
+///
+/// The byte budget alone does not bound the batch: a submitter sending
+/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
+/// a flush publishes every entry to every endpoint at once, so the entry count
+/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
+/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
+/// can submit.
+///
+/// The total is the sum of the three lane caps. The byte budget is set on its
+/// own and must equal this total in full-size frames, so the entry cap
+/// tightens nothing for the traffic the queue was sized for. It only removes
+/// the small-transaction blow-up.
+/// Refusing past it is strictly better than the alternative: a submitter who can
+/// flood the queue has already destroyed the anonymity set for that window, so
+/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
+/// to serve the next one.
+pub const MAX_QUEUE_ENTRIES: usize =
+    PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES;
+
+const _: () = assert!(
+    MAX_QUEUE_ENTRIES * MAX_TX_BYTES == MAX_QUEUE_BYTES,
+    "the lane caps and MAX_QUEUE_BYTES must bind at the same point: a lane-cap change must also set the byte budget"
+);
 
 /// Cap for the burn set and for the anchor-mark set.
 ///
@@ -165,9 +172,8 @@ pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
 pub const UNVERIFIED_FLUSH_BUDGET: u32 = 64;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
-/// the mining margin (12). `batcher` owns both constants, and a test there
-/// keeps this equal to their sum.
-pub const HOLDOFF_BLOCKS: u32 = 22;
+/// the mining margin (12). `batcher` owns both constants.
+pub const HOLDOFF_BLOCKS: u32 = crate::batcher::REORG_ALLOWANCE + crate::batcher::MINING_MARGIN;
 
 /// A lane's share of [`MAX_QUEUE_ENTRIES`].
 pub fn lane_cap(lane: Lane) -> usize {
@@ -336,8 +342,9 @@ struct Inner {
     /// Blocks from `hold_from` until a flush may run. The schedule sets it;
     /// [`HOLDOFF_BLOCKS`] is the value a queue built on its own uses.
     hold_span: u32,
-    /// The highest flush boundary the cadence has spent. Admission judges
-    /// from here when it is above the tip copied before the proof check.
+    /// The highest flush boundary the cadence has spent. It is the floor of
+    /// the admission schedule: admission judges from here when it is above the
+    /// observed tip.
     /// Requeue does not: an acknowledged entry is not dropped on a boundary
     /// recorded ahead of the chain.
     spent_boundary: Option<u32>,
@@ -485,7 +492,11 @@ impl Inner {
     /// the boundary rule alone. While draining the final flush waits for the
     /// hold and nothing else. `admission` raises the tip to a boundary this
     /// queue has already spent, which is what a proof overlapping that flush
-    /// cannot see on the copy it was given.
+    /// cannot see on the copy it was given. The spent boundary is the floor of
+    /// the admission schedule. The observed tip can sit below it: a tip that
+    /// dipped inside the reorg allowance, or a free-running clock that ran
+    /// ahead while the tip was stale. The next flush worked out from that tip
+    /// would be one the cadence has already spent.
     fn flush_at(&self, tip: u32, flush_interval: u32, draining: bool, admission: bool) -> u32 {
         let tip = if admission {
             self.spent_boundary
@@ -556,6 +567,17 @@ impl Inner {
                 txid: inspected.txid.clone(),
             });
         }
+        // Before the holders: a burned batch stays in flight until its guard
+        // drops. A demoted candidate has bundle keys, and its bytes may have
+        // been burned as a keyless entry, so both are read.
+        let burned = self.burned.contains(key)
+            || inspected
+                .bundle_keys
+                .iter()
+                .any(|bundle_key| self.burned.contains(bundle_key));
+        if burned {
+            return Err(Admission::Refused(Refusal::Rejected));
+        }
         // Another signing of proofs already held, including ones still in
         // flight: only one of them can be mined, and the held one will be
         // published, so its txid is the answer. The drain clears the resident
@@ -566,16 +588,6 @@ impl Inner {
             .find_map(|bundle_key| self.holder_txid(bundle_key))
         {
             return Err(Admission::Duplicate { txid });
-        }
-        // A demoted candidate has bundle keys, and its bytes may have been
-        // burned as a keyless entry, so both are read.
-        let burned = self.burned.contains(key)
-            || inspected
-                .bundle_keys
-                .iter()
-                .any(|bundle_key| self.burned.contains(bundle_key));
-        if burned {
-            return Err(Admission::Refused(Refusal::Rejected));
         }
 
         let parent = match inspected.lane {
@@ -816,10 +828,10 @@ impl Queue {
 
     /// Offer a transaction to the queue.
     ///
-    /// `tip` is the height admission judges at (the observed tip, or the
-    /// boundary of the flush epoch the cadence last recorded if that is higher)
-    /// and `flush_interval` the cadence, together deciding whether this entry
-    /// provably survives the flush that would publish it.
+    /// `tip` is the observed tip. The nullifier views and the schedule both
+    /// start from it. With `flush_interval`, the cadence, and the boundaries
+    /// this queue has spent, it decides whether this entry provably survives
+    /// the flush that would publish it.
     ///
     /// Blocking: a submission that touches Orchard or Sapling has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
@@ -1178,8 +1190,8 @@ impl Queue {
         self.len() == 0
     }
 
-    /// The held bytes for a transaction named by a wallet's `TxFilter.hash`, if
-    /// this hub is holding it unbroadcast.
+    /// Whether this hub holds, unbroadcast, the transaction named by a wallet's
+    /// `TxFilter.hash`.
     ///
     /// BOTH byte orders are checked: an `Entry.txid` is display-order hex (from
     /// zebra's `Display`), while the wire hash is internal/little-endian order,
@@ -1192,10 +1204,7 @@ impl Queue {
     /// hex strings are precomputed. If junk-stuffing ever makes the queue large
     /// enough for this to matter, add a `txid -> key` index maintained in
     /// `admit`/`drain_shuffled`/`requeue`; deferred until measured.
-    ///
-    /// The returned copy is `Zeroizing`, but note the response `hyper` builds
-    /// from it downstream is an ordinary buffer that cannot be wiped.
-    pub fn find_by_txid(&self, wire_hash: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    pub fn contains_txid(&self, wire_hash: &[u8]) -> bool {
         let forward = hex::encode(wire_hash);
         let mut reversed = wire_hash.to_vec();
         reversed.reverse();
@@ -1205,16 +1214,12 @@ impl Queue {
             Ok(inner) => inner,
             Err(poison) => poison.into_inner(),
         };
-        inner
-            .entries
-            .values()
-            .find(|entry| {
-                entry
-                    .txid
-                    .as_deref()
-                    .is_some_and(|txid| txid == forward || txid == reversed)
-            })
-            .map(|entry| Zeroizing::new(entry.tx_bytes.to_vec()))
+        inner.entries.values().any(|entry| {
+            entry
+                .txid
+                .as_deref()
+                .is_some_and(|txid| txid == forward || txid == reversed)
+        })
     }
 }
 
@@ -1384,7 +1389,7 @@ mod tests {
 
     /// A migration whose proofs verify (tests/proven_fixtures.rs). Admitting it
     /// gives an entry with a genuine display-order txid, which is what
-    /// `find_by_txid` keys on.
+    /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
@@ -2068,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn find_by_txid_matches_both_byte_orders() {
+    fn contains_txid_matches_both_byte_orders() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
@@ -2077,49 +2082,43 @@ mod tests {
 
         // What a wallet actually sends (internal order) hits.
         let internal = wire_hash(&txid);
-        let found = q
-            .find_by_txid(&internal)
-            .expect("internal-order lookup must hit");
-        assert_eq!(found.as_slice(), V6_ORCHARD_ONLY);
+        assert!(q.contains_txid(&internal), "internal-order lookup must hit");
 
         // Display order also hits, so a wallet that sends the reverse still works.
         let display = hex::decode(&txid).expect("txid is hex");
-        assert!(
-            q.find_by_txid(&display).is_some(),
-            "display-order lookup must hit"
-        );
+        assert!(q.contains_txid(&display), "display-order lookup must hit");
     }
 
     #[test]
-    fn find_by_txid_misses_an_unrelated_hash() {
+    fn contains_txid_misses_an_unrelated_hash() {
         let q = Queue::new();
         let _ = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
-        assert!(q.find_by_txid(&[0xab; 32]).is_none());
+        assert!(!q.contains_txid(&[0xab; 32]));
     }
 
     #[test]
-    fn find_by_txid_skips_entries_with_no_txid() {
+    fn contains_txid_skips_entries_with_no_txid() {
         // An unparseable payload is queued with txid None (REVIEW #5). It must be
         // present but never match a lookup, so a poll for it falls through to the
         // indexer rather than matching the wrong entry.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         assert_eq!(q.len(), 1, "the None-txid entry is held");
-        assert!(q.find_by_txid(&[0x11; 32]).is_none());
+        assert!(!q.contains_txid(&[0x11; 32]));
     }
 
     #[test]
-    fn find_by_txid_misses_after_the_queue_is_drained() {
+    fn contains_txid_misses_after_the_queue_is_drained() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
             other => panic!("expected an admitted tx, got {other:?}"),
         };
         let internal = wire_hash(&txid);
-        assert!(q.find_by_txid(&internal).is_some());
+        assert!(q.contains_txid(&internal));
         let _ = q.drain_shuffled();
         assert!(
-            q.find_by_txid(&internal).is_none(),
+            !q.contains_txid(&internal),
             "a flushed transaction is no longer held; the lookup must fall through to the indexer"
         );
     }
@@ -2368,22 +2367,6 @@ mod tests {
             UNVERIFIED_LANE_ENTRIES + 2,
             "a refusal must not evict: an admission is a promise"
         );
-    }
-
-    #[test]
-    fn the_lanes_partition_the_entry_cap() {
-        assert_eq!(
-            PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES,
-            MAX_QUEUE_ENTRIES
-        );
-    }
-
-    #[test]
-    fn the_entry_cap_is_where_the_byte_budget_lands_for_full_size_transactions() {
-        // The two budgets are meant to bind at the same point for the traffic
-        // the queue was sized for, so the entry cap tightens nothing real. If
-        // someone retunes one, this says the other has to move with it.
-        assert_eq!(MAX_QUEUE_ENTRIES, MAX_QUEUE_BYTES / MAX_TX_BYTES);
     }
 
     #[test]
@@ -2642,6 +2625,67 @@ mod tests {
     }
 
     #[test]
+    fn a_burned_proof_in_flight_is_refused() {
+        // The batch is burned while its flight is out: the burn is the answer
+        // for every signing, before and after the guard drops.
+        for anchor in [false, true] {
+            let q = Queue::new();
+            assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+            let (batch, flight) = q.begin_flight(100, None);
+            if anchor {
+                q.burn_anchor(&batch);
+            } else {
+                q.burn(&batch);
+            }
+            // With every slot busy, a copy that reaches its proof check is
+            // answered `Full`.
+            let _held = q
+                .verify_slots
+                .try_acquire_many(VERIFY_SLOTS as u32)
+                .expect("every slot is free");
+            let assert_refused = || {
+                for copy in [V6_ORCHARD_ONLY, PROVEN_A_RESIGNED, PROVEN_A_BAD_SIG] {
+                    assert_eq!(
+                        q.admit(copy, 100, N, MARGIN),
+                        Admission::Refused(Refusal::Rejected)
+                    );
+                }
+                assert!(q.is_empty());
+            };
+            assert_refused();
+            drop(flight);
+            assert_refused();
+        }
+    }
+
+    #[test]
+    fn one_burned_key_outranks_a_held_key() {
+        // Two bundles: one burned, one held by another entry.
+        let q = Queue::new();
+        let keys = admission::inspect(V6_ORCHARD_ONLY).bundle_keys;
+        q.lock().insert(Entry {
+            key: [7; 32],
+            txid: Some("held".into()),
+            expiry: None,
+            tx_bytes: Zeroizing::new(vec![0; 8]),
+            attempts: 0,
+            received_height: 100,
+            lane: Lane::Proven,
+            bundle_keys: vec![keys[1]],
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+        });
+        q.lock().remember_burn(keys[0]);
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
     fn junk_costs_nothing_toward_the_budget() {
         let q = Queue::new().with_lane_budgets(cost(V6_ORCHARD_ONLY), UNVERIFIED_FLUSH_BUDGET);
         for i in 0..UNVERIFIED_LANE_ENTRIES {
@@ -2819,6 +2863,19 @@ mod tests {
         });
         assert_eq!(admission, Admission::Refused(Refusal::ExpiryTooTight));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn admission_judges_expiry_from_the_spent_boundary() {
+        // Tip 100, boundary 120 spent: the next flush is 140, so the deadline
+        // is 144.
+        let q = Queue::new();
+        q.note_boundary(120);
+        assert_eq!(
+            q.admit(&expiring_at(143), 100, N, MARGIN),
+            Admission::Refused(Refusal::ExpiryTooTight)
+        );
+        assert!(admitted(q.admit(&expiring_at(144), 100, N, MARGIN)));
     }
 
     #[test]

@@ -1,6 +1,6 @@
-# The zeronym protocol, specified in Quint
+# The zero-indexer protocol, specified in Quint
 
-A [Quint][quint] specification of zeronym: the protocol between a wallet, the shim in front of an operator's indexer, the hub that batches diverted transactions, and the chain.
+A [Quint][quint] specification of the zero-indexer protocol, between a wallet, the shim in front of an operator's indexer, the hub that batches diverted transactions, and the chain.
 
 > [!NOTE]
 > Checked against: `main` at `89a0310`. A citation marked with another commit or PR gives line numbers there.
@@ -20,7 +20,7 @@ A [Quint][quint] specification of zeronym: the protocol between a wallet, the sh
 
 > Who the actors are, what each one does, and where each lives in the specification.
 
-The architecture diagram and the prose description of the deployment are in [`README.md`][zeronym-readme].
+The architecture diagram and the prose description of the deployment are in [`README.md`][zero-indexer-readme].
 
 Only the mixnet transport is modelled; the HTTP transport is out of scope (see [Out of scope][out-of-scope]).
 
@@ -48,7 +48,7 @@ A hub answers a lookup with one of three wire replies, and the shim turns that i
 | The hub's situation | Reply on the wire | What the wallet sees |
 |---|---|---|
 | The transaction is queued here | found, height 0, no body | Pending |
-| Its indexer has the transaction | found, with the height and the body | The transaction, if the body's txid is the one asked for; otherwise not found |
+| Its indexer has the transaction | found, with the height and the body | The transaction, if the whole body parses and its txid is the one asked for; otherwise not found |
 | Its indexer says not found | not found | Not found |
 | Its indexer cannot be reached | error | Unavailable |
 | Its indexer says "found" with no body, at any height (a fault) | error | Unavailable |
@@ -93,7 +93,7 @@ A hub answers a lookup with one of three wire replies, and the shim turns that i
 | What the hub's verdict and ack say, and the HTTP transport that waits for the verdict (`HubTransport::Http`, `--hub`) | The deployment is the mixnet (`HTTP_SUBMIT=0`): the shim tells the wallet ok without waiting, and nothing reads an ack. So in every configuration the shim's ok says only that the frame left the shim. That an accepted ack is only for a queued payload is unchecked, and a Byzantine hub's ack is modelled as truthful |
 | The hub's capacity and size refusals, the burn set's bound, and denial of service generally | Not claimed properties. The shim's own too-large refusal is modelled. A free burst of junk fills the entry cap for a flush window: finding 13. A replay of published bytes can fill the per-flush budget, as it can the entry cap. Two external reports exhausted resources outside the model: HTTP/2 streams made one connection buffer about 800 MiB in the shim, and idle connections took the hub's descriptors so its publishes failed. Each ends in a loss already recorded: K1 for a shim that dies after telling a wallet ok, K5 for a hub that cannot publish |
 | An observer submitting payloads of its own making | Possible, since the hub's address is public and unauthenticated. The model's observer submits only what it has learned or the chain has published. Finding 13 is what junk of its own making buys |
-| A different transaction with the same txid (a twin) | No configuration contains one. The pure wire test shows the shim would serve it (`servedOnlyOnMatchingTxidTest`): the shim compares the txid and nothing else |
+| A different transaction with the same txid (a twin) | No configuration contains one. The pure wire test shows the shim would serve it (`servedOnlyOnMatchingTxidTest`): the shim requires a full parse and the txid, and compares nothing else |
 | More than one Byzantine component at once | The trust matrix is single-fault |
 | A batch mined across several blocks | It splits the batch in time. Anonymity sits outside trace properties (T17) |
 | Mined status in what the indexer reports | Blocks record what they include in `mined`, which G6c reads. The indexer's view (`chain`) keeps every relayed transaction in the mempool, so a lookup never answers mined and a resend never meets `AlreadyMined` |
@@ -110,7 +110,7 @@ The deployment targets the server-side and network-metadata adversaries of Taylo
 |---|---|---|---|
 | T1 | The operator sees a migration's contents | Operator behind the shim | Answered |
 | T2 | Someone obtains a queued migration's bytes and publishes it early, breaking the batch | Unauthenticated observer; Byzantine hub or indexer | Answered, if the hub and the indexer are honest |
-| T3 | The wallet is served a different transaction than the one it asked for | Byzantine hub or indexer | Answered for the txid; not for the bytes or the height |
+| T3 | The wallet is served a different transaction than the one it asked for | Byzantine hub or indexer | Answered for the txid and for trailing bytes; open for a twin's bytes and for the height |
 | T4 | The wallet is told something false about its transaction's status | Byzantine hub or indexer; network reordering | Answered for each answer, if the hub and the indexer are honest; not across answers (T8) |
 | T5 | An admitted migration expires while the hub holds it | Chain timing; a flaky tip; Byzantine hub or indexer | Answered in part for supported wallets: under a timely or regressing tip, not under a stale one. Not checked for late arrivals and unsupported wallets |
 | T6 | The hub silently drops or admits entries outside its rules | Hub implementation error | Answered |
@@ -139,7 +139,7 @@ The deployment targets the server-side and network-metadata adversaries of Taylo
 |---|---|---|---|---|
 | G1 | `operatorBlind` | Every transaction the shim forwards to the operator's indexer is a Sprout or Ironwood transaction, or a coinbase, read from its pools and not from the shim's classifier | T1 | Simulation |
 | G2 | `queuedBytesConfidential` | Everything the observer has learned is on the chain, or was a Sprout or Ironwood transaction or a coinbase given to the operator's indexer. Its knowledge is derived from the replies sent to it and the operator's view | T2 | Simulation |
-| G3 | `txidAuthenticity` | A transaction served to the wallet has the txid asked for. It need not be the bytes the wallet sent, and its height is whatever the hub said | T3 | Simulation; `servedOnlyOnMatchingTxidTest` exhaustively |
+| G3 | `txidAuthenticity` | The whole body of a transaction served to the wallet parses, and the transaction has the txid asked for. It need not be the bytes the wallet sent, and its height is whatever the hub said. No simulated configuration holds a payload with trailing bytes, so `servedOnlyOnMatchingTxidTest` is the check for them | T3 | Simulation; `servedOnlyOnMatchingTxidTest` exhaustively |
 | G4 | `lookupValidityPerHub` | Every lookup answer other than "unavailable" was true at the hub that gave it at some point between request and answer. Not-found during the flush window counts as true, as the implementation intends (`Hub::lookup`, `hub/src/server.rs`). It does not say that successive answers agree | T4 | Simulation |
 | G5 | `pendingOnlyFromQueue` | Every "pending" the wallet is told was true at the hub that gave it: the transaction was queued there. G4 restricted to pending | T4 | Simulation |
 | G10 | `oneAnswerPerLookup` | The wallet gets at most one answer per lookup the shim sent. G4 reads its window from the shim's waiters, so a second answer is invisible to it |  | Simulation |
@@ -179,7 +179,7 @@ Single-fault. "holds" is a checked row on the named [configuration][configuratio
 
 - A hub folds several indexer endpoints into one answer: the tip is the maximum of the answers the tip guard keeps (`batcher.rs:251-288`, `chain.rs:215-247`), a lookup takes the first "found", a broadcast takes the best verdict. So one misbehaving endpoint can raise the tip (on mainnet, only inside the guard's band and climb rate), inject a lookup answer or raise the verdict to `Accepted` or `AlreadyKnown`, while lowering or freezing the tip takes every endpoint. A burn happens when every endpoint that answered says mined or rejected. The model has one abstract indexer and does not enforce that difference; the indexer cells say which each needs.
 - There is no shim column: every wallet-facing guarantee assumes an honest, attested shim.
-- G3 is the only wallet-facing guarantee that survives a Byzantine hub or indexer, and it authenticates the txid only.
+- G3 is the only wallet-facing guarantee that survives a Byzantine hub or indexer, and it authenticates a full parse and the txid only.
 - G1 and G9 depend on the shim alone.
 - The hub specification has no Byzantine hub, so the hub column of G6b and A3 is an argument. A Byzantine hub breaks G6b by admitting while it has no tip, when an honest hub refuses everything. Admitting past the expiry rule cannot break it, because that rule never refuses a supported wallet's timely transaction (`conformingTimelyPayloadIsAdmissibleTest`). The protocol specification's Byzantine hub backs the other rows.
 
@@ -376,7 +376,7 @@ Only `protocol.qnt` and `hubMachine.qnt` declare variables, and no module declar
 [findings]: #findings
 [how-it-is-checked]: #how-it-is-checked
 [future-work]: #future-work
-[zeronym-readme]: ../../README.md
+[zero-indexer-readme]: ../../README.md
 [configurations]: #configurations
 [wallet-threat-model]: https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html
 [not-modelled]: #not-modelled

@@ -16,7 +16,7 @@ rocksdb and no libzcash_script.
 
 ## Why reproducibility is the whole point
 
-The Zeronym trust model is detection-based, and it hands the auditor TWO jobs,
+The zero-indexer trust model is detection-based, and it hands the auditor TWO jobs,
 not one. This section used to describe a single job -- rebuild, get the same
 hash, and check it "against the one bound into the enclave attestation" --
 and that second half was not possible: no attestation this platform produces
@@ -51,7 +51,7 @@ builds. It is a hash anyone can independently recompute.
 | `reproduce.sh` | The proof: two cold builds, compared against each other **and** against `EXPECTED_SHA256`. |
 | `EXPECTED_SHA256` | The published binary hash, in one machine-readable place. `reproduce.sh` and CI both read it; re-baselining is an explicit, reviewable edit. |
 
-`.github/workflows/zeronym-shim-reproduce.yml` runs `reproduce.sh` itself (not a
+`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` itself (not a
 copy of its logic) on a native x86_64 runner, which is the
 independent-second-machine half of the claim. Running the script rather than
 re-implementing it is deliberate: CI then exercises the exact command auditors
@@ -196,7 +196,7 @@ own repository, so the move leaves the in-image paths and the hash unchanged.
 **The gRPC code is committed, generated code.** `zero-indexer-proto` has no
 build script and the image carries no protoc, so `proto/src/` compiles as it is.
 `proto/gen` regenerates it on a developer machine, and the `proto` job
-in `zeronym-guards.yml` checks that the committed files match.
+in `zero-indexer-guards.yml` checks that the committed files match.
 
 **No cache mounts, ever, in this file.** See above. The sibling
 `overlay/Containerfile` uses them and is correspondingly unsuitable for proving
@@ -279,6 +279,8 @@ below names which deployment each superseded binary belongs to, where one does.
 | | binary sha256 | what it was built from |
 |---|---|---|
 | **current**, Sapling divert | `3759ce26ef96588b0cdcc08a5292900ff7142f5adcb7e0ec42383308c1cc753d` | two commits, `569eda0` and `c417b49`: `classify.rs` gains a third divert arm for transactions that carry Sapling data, and passes through a Sapling transaction whose cost is over its hub lane's share; `intercept.rs` gains two log fields. No recipe change and no dependency change. Measured by `zeronym-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
+| superseded, the `/attestation` relay is bounded | `2d72e5aeb151024a577410274e38dd5614f4beb882078bc6cc1da7004b51a53f` | five commits, `f591cddc`, `07b71411`, `7737bfb3`, `bec7551b` and `9573ff4f`, merged with main at `ff5349ce`: `proxy.rs` bounds the `/attestation` relay to bootproofd with a 64 KiB body cap, a 30 s body deadline, the shared body budget, 16 permits per listener, a 5 s dial deadline, a 30 s response-head deadline and a 60 s connection deadline. It sends the exact `Content-Length` of each non-empty body, and it answers failures with plain HTTP status codes (400, 405, 415, 502, 504). `intercept.rs` opens `read_body` to it. No recipe change and no dependency change. Measured by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
+| superseded, trailing bytes after a transaction are rejected | `e8f53b02192f2c8d8c8b966b4b2ae26f4555ec69bd60449064056dbe0d89759e` | one commit, `11f8dd29`: `classify.rs` gains `parse_exact`, which parses one transaction that occupies every byte, and the classifier, the lookup guard in `intercept.rs` and `local_txid` in `nym.rs` use it. No recipe change and no dependency change. Measured by `zeronym-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
 | superseded, clippy fixes | `113d1609992a8fbbfb32ca99fbf1dfe8da7a7438c72892046fe2cb8b857c7829` | one commit, `d70fe023`: in `intercept.rs` a `Bytes::from` on a value that is already `Bytes` goes away, which shortens the file by two lines, and `nym_driver.rs` uses `is_empty()`. The hash moved because the source line numbers the binary embeds moved. No recipe change and no dependency change. Measured by `zeronym-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
 | superseded, gRPC types from zero-indexer-proto | `20ffe736f5a15dac34970b9ce54ec3c153d7ec10678923ffc5f31d60a26f0dfd` | one commit, `d83157dc`: the gRPC types come from the path crate `zeronym/proto` (`zero-indexer-proto`) in place of crates.io `zaino-proto` 0.6.0, and the context gains `proto/`. The generated code equals the `zaino-proto` 0.6.0 output apart from the module path. `Cargo.lock` drops `zaino-proto` and its build-only packages. No change to shim behavior. Measured by `zeronym-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
 | superseded, a transaction on an unknown consensus branch is refused | `72e57bc05534c0509c1923022157089425556bbb476c43e4639a69f9918add7a` | two commits, `f1213bbb` and `cc2f44f3`: with a hub configured, `intercept.rs` answers a V5 or V6 transaction on a consensus branch the build does not know with a `SendResponse` error and sends it nowhere, and its per-send log line says `diverted_in_production=false` for a send the shim refuses. No recipe change and no dependency change. Measured by `zeronym-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
@@ -1130,7 +1132,7 @@ scripts are POSIX sh and run under dash).
 > `git archive HEAD` cannot see it.
 
 ```sh
-git clone https://github.com/ShieldedLabs/zeronym && cd zeronym
+git clone https://github.com/ShieldedLabs/zero-indexer && cd zero-indexer
 git checkout <the commit recorded below>
 
 # Assemble the context (git archive HEAD, so your working tree is irrelevant)

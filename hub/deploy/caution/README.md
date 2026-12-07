@@ -60,17 +60,20 @@ hub.
   The shim submits a plain `POST` of raw transaction bytes, so the enclave config
   sets **no** `upstream_protocol` (Caddy's default HTTP/1.1 is correct; the shim
   needed `h2c` only because it is an HTTP/2-only gRPC server).
-- **No DNS egress** (no port 53), same as the shim: endpoints are dialled by
+- **The hub resolves no names**, same as the shim: endpoints are dialled by
   literal IP while the certificate is verified against `--indexer-tls`, so a
   poisoned DNS answer has nothing to poison and a hijacked address cannot
-  present a valid certificate for the name.
+  present a valid certificate for the name. The manifest allows the parent DNS
+  relay and TCP 443 to every address because the in-enclave Caddy needs them
+  for its certificate (Caution enforces egress since 2026-10-20). So
+  containment on 443 is a property of the hub's code; see `caution.hcl.tmpl`.
 
 
 ## Assemble and deploy
 
 ```sh
 sh hub/deploy/caution/assemble-caution.sh \
-  --name zeronym-hub-1 \
+  --name zero-indexer-hub-1 \
   --indexers 203.0.113.10:443 \
   --indexer-tls indexer.example.org \
   --network mainnet \

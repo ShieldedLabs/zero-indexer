@@ -123,7 +123,7 @@ while [ $# -gt 0 ]; do
 	esac
 done
 
-[ -n "$NAME" ] || { echo "error: --name is required (e.g. zeronym-hub-1)" >&2; exit 2; }
+[ -n "$NAME" ] || { echo "error: --name is required (e.g. zero-indexer-hub-1)" >&2; exit 2; }
 [ -n "$INDEXERS" ] || { echo "error: --indexers is required (e.g. 1.2.3.4:8232,5.6.7.8:8232)" >&2; exit 2; }
 [ -n "$TLS_DOMAIN" ] || { echo "error: --tls-domain is required (the name shims connect to)" >&2; exit 2; }
 
@@ -216,8 +216,8 @@ cleanup() {
 trap cleanup EXIT INT TERM
 
 # Validate every endpoint and build its egress block. ZIH_INDEXERS entries must be
-# literal IPv4:port: the enclave has no DNS egress (no port 53), so a hostname
-# would dial nothing, and the /32 egress rule needs a literal address anyway.
+# literal IPv4:port: the hub resolves no names (the DNS relay rule is Caddy's),
+# so a hostname would dial nothing, and the /32 egress rule needs a literal address.
 # Each block is emitted with the four-space indent of the network stanza so the
 # rendered HCL is clean.
 EGRESS="$STAGE/egress.txt"
@@ -231,7 +231,7 @@ for endpoint in $INDEXERS; do
 	NODE_PORT=${endpoint##*:}
 	echo "$NODE_IP" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || {
 		echo "error: --indexers entry '$endpoint' is not a literal IPv4 address and port." >&2
-		echo "       The enclave dials IPs with no DNS; a hostname will not resolve." >&2
+		echo "       The hub dials IPs and resolves no names; a hostname will not resolve." >&2
 		exit 2
 	}
 	echo "$NODE_PORT" | grep -qE '^[0-9]+$' || {
@@ -360,21 +360,15 @@ if [ "$NYM" = true ]; then
 	# alongside it (the SDK has a no_hostname switch that would reverse that order,
 	# and the driver does not set it). So DNS cannot be dropped from this deployment
 	# by editing egress; it needs driver work. Tracked in NYM_PLAN.md M6.
-	if [ "$nym_dns_n" = 0 ]; then
-		echo "==> WARNING: no DNS (udp:53) --nym-egress rule. On the DEFAULT Nym network"
-		echo "    the enclave resolves gateway/nym-api NAMES and has no resolver, so the"
-		echo "    hub's mixnet client fails closed on the server. Add a"
-		echo "    '<resolver>/32:53:udp' rule, or pin every endpoint by IP."
-	elif [ "$nym_dns_n" = 1 ]; then
-		echo "==> NOTE: exactly one resolver is allowlisted:$nym_dns_cidrs"
-		echo "    That is a single point of failure the enclave cannot report on. If it"
-		echo "    stops answering, every gateway and nym-api lookup fails, the hub receives"
-		echo "    nothing over the mixnet, and /nym-status shows only a client that never"
-		echo "    connects. A second '--nym-egress <resolver>/32:53:udp' costs one more /32"
-		echo "    on the resolver port and grants no other reach, so it is the cheapest"
-		echo "    redundancy available here. It helps only if the enclave's /etc/resolv.conf"
-		echo "    actually lists that resolver: this allowlist PERMITS a resolver, it does"
-		echo "    not choose one."
+	# The enclave's /etc/resolv.conf points at the parent DNS relay (10.0.100.1),
+	# which the manifest always allows for Caddy's certificate. So Nym's name
+	# lookups need no --nym-egress rule, and a :53 rule for another resolver
+	# allowlists an address the enclave never asks.
+	if [ "$nym_dns_n" -gt 0 ]; then
+		echo "==> NOTE: --nym-egress allowlists resolver(s) on port 53:$nym_dns_cidrs"
+		echo "    The enclave does not use them: /etc/resolv.conf points at the parent"
+		echo "    DNS relay (10.0.100.1:53), which the manifest already allows. Drop"
+		echo "    these rules unless a later change makes the enclave ask that resolver."
 	fi
 	{
 		printf '\n      # Also accept submissions over the Nym mixnet (M5). The hub logs its\n'
@@ -537,7 +531,7 @@ fi
 EXPECTED=$(cat "$ZERO_ROOT/hub/deploy/EXPECTED_SHA256" 2>/dev/null || echo "unrecorded")
 cat > "$DEST/PROVENANCE" <<EOF
 zero-indexer-hub Caution enclave ('$NAME')
-source repo:     github.com/ShieldedLabs/zeronym
+source repo:     github.com/ShieldedLabs/zero-indexer
 serves:          $TLS_DOMAIN (TLS terminated in-enclave, ACME production)
 broadcasts via:  $INDEXERS_ENV verified as $INDEXER_TLS
 network:         $NETWORK
@@ -547,7 +541,7 @@ source commit:   $SHA
 expected binary: $EXPECTED
 
 The binary inside this EIF should hash to the value above. Verify with:
-  git clone https://github.com/ShieldedLabs/zeronym && cd zeronym
+  git clone https://github.com/ShieldedLabs/zero-indexer && cd zero-indexer
   git checkout $SHA
   sh hub/deploy/reproduce.sh
 EOF

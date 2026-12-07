@@ -73,7 +73,7 @@ async fn main() -> Result<(), BoxError> {
     tracing::info!(
         network = ?config.network,
         tip_guard = ?guard,
-        nodes = chain.node_count(),
+        nodes = chain.endpoint_count(),
         flush_interval = params.flush_interval,
         mining_margin = params.mining_margin,
         delivery_lag = params.delivery_lag,

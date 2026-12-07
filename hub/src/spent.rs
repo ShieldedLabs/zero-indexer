@@ -66,7 +66,7 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 /// tracker allows a 10-block reorg; this matches it. Also how far an indexer's
 /// tip may run above the tracked tip, and how far a view may lag it and still
 /// count as current.
-pub const RESYNC_DEPTH: u32 = 10;
+pub const RESYNC_DEPTH: u32 = crate::batcher::REORG_ALLOWANCE;
 
 /// How often an indexer's task looks for the tracked tip before its first read.
 const FIRST_TIP_POLL: Duration = Duration::from_secs(1);

@@ -115,6 +115,7 @@ module hub {
     // A submission, together with whether every indexer's current nullifier
     // view reports its Orchard or Sapling nullifiers mined
     // (`ChainNullifiers::any_revealed`, `ChainNullifiers::any_sapling_revealed`).
+    // Both judge the views at `observedTip`.
     | SubmitHInput({ nonce: Nonce, payload: Payload, revealed: bool })
     // A lookup, together with what the hub's indexer would answer, as its
     // client returns it (`hubReads`). The answer is used only when the queue
@@ -258,7 +259,9 @@ module hub {
 
   /// The height admission judges expiry at: the observed tip, or the boundary
   /// of the last flush epoch if that is higher, because the flush at that
-  /// boundary is spent (`TipTracker::admission_height`).
+  /// boundary is spent (`Inner::flush_at`). Rust splits `lastEpoch` across
+  /// `TipState.last_flush_boundary` (the cadence) and `Inner.spent_boundary`
+  /// (admission).
   pure def admissionHeight(state: HubState): Height =
     match state.lastEpoch {
       | Some(epoch) =>
@@ -301,8 +304,8 @@ module hub {
 
   /// The hub's decision on a submission, in the order the checks are made.
   /// `revealed` is the nullifier views' answer, which the hub reads on its own
-  /// clock. No check asks a node anything: admission must not leak a
-  /// transaction's arrival.
+  /// clock and judges at `observedTip`. No check asks a node anything:
+  /// admission must not leak a transaction's arrival.
   pure def admission(state: HubState, payload: Payload, revealed: bool): AckKind =
     if (state.isTipStale())
       Refused(TipStale)

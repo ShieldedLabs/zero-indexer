@@ -41,18 +41,12 @@ use zeroize::Zeroizing;
 
 use crate::batcher::{BatchParams, TipTracker};
 use crate::chain::{ChainClient, TxLookup};
-use crate::queue::{Admission, Queue, Refusal};
+use crate::queue::{Admission, Queue, Refusal, MAX_TX_BYTES};
 use crate::BoxError;
-
-/// Ceiling on a submitted transaction. Real Orchard migrations are 2 to 16 KB;
-/// 64 KiB is the frame the batching design pads to (`REVIEW.md`). It is a
-/// deliberate, tight bound, NOT the shim's 4 MiB HTTP-body limit, which bounds a
-/// wallet's request into a shim and is unrelated.
-const MAX_TX_BYTES: usize = 64 * 1024;
 
 /// Ceiling on reading a request body off the wire.
 ///
-/// The size caps above bound how MUCH a client may send; they do not bound how
+/// `MAX_TX_BYTES` bounds how MUCH a client may send. This ceiling bounds how
 /// LONG it may take. A client that sends one byte a minute stays under every
 /// size limit forever while holding a connection and a task. hyper's
 /// `header_read_timeout` does not help: it covers the head only, and stops
@@ -384,18 +378,17 @@ impl Hub {
         // A stale tip means neither the flush schedule nor the expiry check can
         // be trusted, so admission stops. Fail-closed: the shim holds and
         // retries, or tries another hub.
-        if self.tip.is_stale() {
+        let Some(tip) = self.tip.admission_tip() else {
             return Err(Refusal::TipStale);
-        }
+        };
 
         // The queue may verify proofs, which blocks, so it runs on the blocking
         // pool. The queue bounds how many verify at once ([`VERIFY_SLOTS`]).
         let queue = self.queue.clone();
         let bytes = Zeroizing::new(tx_bytes.to_vec());
-        let height = self.tip.admission_height();
         let params = self.params;
         let admitted = tokio::task::spawn_blocking(move || {
-            queue.admit(&bytes, height, params.flush_interval, params.mining_margin)
+            queue.admit(&bytes, tip, params.flush_interval, params.mining_margin)
         })
         .await;
         let admitted = match admitted {
@@ -468,7 +461,7 @@ impl Hub {
     /// height. Holding entries until broadcast returns would extend how long
     /// the hub remembers a txid, which is the wrong trade.
     pub async fn lookup(&self, wire_hash: &[u8]) -> LookupOutcome {
-        if self.queue.find_by_txid(wire_hash).is_some() {
+        if self.queue.contains_txid(wire_hash) {
             // FOUND, HEIGHT 0, AND NO BYTES.
             //
             // This used to return the queued transaction's raw bytes to whoever
@@ -898,6 +891,7 @@ fn json(code: StatusCode, value: &serde_json::Value) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use crate::batcher::TipGuard;
+    use crate::spent::ChainNullifiers;
 
     #[tokio::test]
     async fn http_slots_run_out_without_refusing_the_mixnet_path() {
@@ -916,5 +910,47 @@ mod tests {
         assert!(hub.admit(&[0; 64]).await.is_ok());
         drop(held);
         assert!(hub.http_slot().is_some());
+    }
+
+    #[tokio::test]
+    async fn views_are_judged_at_the_observed_tip_and_expiry_at_the_spent_boundary() {
+        const PROVEN_A: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
+        const PROVEN_B: &[u8] = include_bytes!("../tests/fixtures/v6_proven_b.bin");
+        // A transparent-only fixture with its nExpiryHeight overwritten.
+        let expiring_at = |expiry: u32| {
+            let mut bytes =
+                include_bytes!("../../shim/tests/fixtures/v6_transparent_only.bin").to_vec();
+            bytes[16..20].copy_from_slice(&expiry.to_le_bytes());
+            bytes
+        };
+
+        let mined = crate::admission::inspect(PROVEN_A).orchard_nullifiers;
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        for endpoint in 0..2 {
+            revealed.record(endpoint, 1, 100, vec![(1, mined.clone())]);
+        }
+        // The tracker stays unbound, so the queue has no holdoff.
+        let queue = Arc::new(Queue::watching(revealed));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        tip.observe(&[100]);
+        tip.record_flush_boundary(120);
+        queue.note_boundary(120);
+        let chain = match ChainClient::new(vec!["127.0.0.1:1".parse().expect("addr")], None) {
+            Ok(chain) => Arc::new(chain),
+            Err(err) => panic!("chain client: {err}"),
+        };
+        let hub = Hub::new(queue, tip, BatchParams::default(), chain);
+
+        // Both views are current at the observed tip, 100.
+        assert_eq!(hub.admit(PROVEN_A).await, Err(Refusal::Rejected));
+        assert!(hub.admit(PROVEN_B).await.is_ok());
+
+        // From the spent boundary, 120, the next flush is 180 and the deadline
+        // is 192.
+        assert_eq!(
+            hub.admit(&expiring_at(191)).await,
+            Err(Refusal::ExpiryTooTight)
+        );
+        assert!(hub.admit(&expiring_at(192)).await.is_ok());
     }
 }

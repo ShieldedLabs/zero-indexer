@@ -43,7 +43,7 @@ use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use zero_indexer_proto::service::{RawTransaction, SendResponse, TxFilter};
 
-use crate::classify::{classify_with_evidence, Class, Evidence};
+use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
 use crate::hub::{HubTransport, Lookup, Submit};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
@@ -94,7 +94,7 @@ const MAX_TX_FILTER_BYTES: usize = 1024;
 /// Thirty seconds is far above any honest client on the slowest path measured
 /// (an enclave sustains ~220 KB/s outbound, so even a maximum-size body is ~10 s)
 /// and far below the forever a slow-loris wants.
-const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Bytes of request body the shim buffers at once, across every connection and
 /// every stream.
@@ -107,8 +107,8 @@ const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 /// Every buffered body draws on this one budget as its bytes arrive and returns
 /// them when its handler returns. A forwarded body returns them when the
 /// upstream has taken its bytes or ended the stream. A request over the budget
-/// is answered UNAVAILABLE, which a wallet retries, and is never forwarded. The
-/// budget counts bytes, so a stream holds budget only for bytes it has
+/// is answered UNAVAILABLE (503 on `/attestation`), which a wallet retries, and
+/// is never forwarded. The budget counts bytes, so a stream holds budget only for bytes it has
 /// delivered: a slow, nearly empty stream takes nothing from an honest wallet,
 /// whose transaction is tens of kilobytes.
 ///
@@ -138,7 +138,7 @@ impl BodyBudget {
 
 /// The part of the budget one request holds. Returned when dropped.
 #[derive(Default)]
-struct Charge(Option<OwnedSemaphorePermit>);
+pub(crate) struct Charge(Option<OwnedSemaphorePermit>);
 
 /// The shared budget had too little left.
 #[derive(Debug)]
@@ -165,15 +165,15 @@ impl Charge {
 }
 
 /// A request body in one owned buffer, and the budget it holds.
-struct Buffered {
-    bytes: Bytes,
-    trailers: Option<HeaderMap>,
-    charge: Charge,
+pub(crate) struct Buffered {
+    pub(crate) bytes: Bytes,
+    pub(crate) trailers: Option<HeaderMap>,
+    pub(crate) charge: Charge,
 }
 
 /// Why a bounded body read stopped.
 #[derive(Debug)]
-enum ReadFailure {
+pub(crate) enum ReadFailure {
     /// Over the per-body cap.
     TooLarge,
     /// The shared budget is spent.
@@ -191,7 +191,7 @@ enum ReadFailure {
 /// far more memory than its length. One owned buffer makes the charge the real
 /// footprint, and replaces the copy `Collected::to_bytes` made of a body that
 /// arrived in more than one chunk.
-async fn read_body(
+pub(crate) async fn read_body(
     mut body: InboundBody,
     limit: usize,
     budget: &BodyBudget,
@@ -252,9 +252,9 @@ fn header_list_size(headers: &HeaderMap) -> usize {
         .sum()
 }
 
-/// The answer when the shared body budget is spent. UNAVAILABLE, because a
-/// wallet retries it, and the condition passes once the load does.
-fn budget_spent() -> Response<ProxyBody> {
+/// Warn that the shared body budget is spent, at most once per
+/// [`BUDGET_WARN_INTERVAL_SECS`].
+pub(crate) fn warn_budget_spent() {
     static LAST_WARN: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -272,6 +272,12 @@ fn budget_spent() -> Response<ProxyBody> {
              interval"
         );
     }
+}
+
+/// The answer when the shared body budget is spent. UNAVAILABLE, because a
+/// wallet retries it, and the condition passes once the load does.
+fn budget_spent() -> Response<ProxyBody> {
+    warn_budget_spent();
     grpc_error(
         GRPC_UNAVAILABLE,
         "zero-indexer-shim: too many request bodies in flight",
@@ -305,7 +311,9 @@ pub(crate) async fn send_transaction(
 ) -> Result<Response<ProxyBody>, BoxError> {
     let (parts, body) = req.into_parts();
 
-    // The only buffering in the entire shim, bounded per body and in aggregate.
+    // One of the shim's three buffered bodies, bounded per body and in
+    // aggregate. `get_transaction` and the attestation relay
+    // (`proxy::forward_to_bootproofd`) buffer the other two.
     let read = read_body(body, MAX_SEND_TX_BYTES, &budget);
     let Buffered {
         bytes: frame,
@@ -720,15 +728,13 @@ fn decode_tx_filter(headers: &HeaderMap, frame: &[u8]) -> Result<TxFilter, &'sta
 
 /// Whether the transaction the hub returned is actually the one that was queried
 /// (L4). Compute the returned transaction's txid and compare it to the queried
-/// hash. Bytes that do not parse cannot be verified and do not match. Both byte
-/// orders are accepted, because a txid's wire (internal) order is the reverse of
-/// its display order and the hub checks both against its queue; matching either
-/// confirms identity, and a different transaction matches neither.
+/// hash. Bytes that do not parse cannot be verified and do not match. Bytes with
+/// anything after the transaction count as unparsed. Both byte orders are
+/// accepted, because a txid's wire (internal) order is the reverse of its display
+/// order and the hub checks both against its queue; matching either confirms
+/// identity, and a different transaction matches neither.
 fn lookup_is_for_query(tx_bytes: &[u8], wire_hash: &[u8]) -> bool {
-    use zebra_chain::serialization::ZcashDeserialize;
-    let Ok(tx) = zebra_chain::transaction::Transaction::zcash_deserialize(
-        &mut std::io::Cursor::new(tx_bytes),
-    ) else {
+    let Ok(tx) = parse_exact(tx_bytes) else {
         return false;
     };
     let txid = tx.hash().to_string();
@@ -1076,7 +1082,7 @@ pub struct ReplayBody {
 }
 
 impl ReplayBody {
-    fn new(data: Bytes, trailers: Option<HeaderMap>, charge: Charge) -> Self {
+    pub(crate) fn new(data: Bytes, trailers: Option<HeaderMap>, charge: Charge) -> Self {
         let charged = Bytes::from_owner(Charged {
             bytes: data,
             _charge: charge,
@@ -1497,6 +1503,7 @@ mod tests {
         wire.reverse();
         assert!(lookup_is_for_query(tx, &wire));
         assert!(!lookup_is_for_query(tx, &[0; 32]));
+        assert!(!lookup_is_for_query(&[&tx[..], &[0x00]].concat(), &wire));
     }
 
     #[test]

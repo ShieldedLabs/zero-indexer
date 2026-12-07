@@ -259,7 +259,7 @@ the hub**: ask Shielded Labs which mode the hub you are pointing at runs, or rea
 ```
 
 The hub is dialled by IP and its certificate verified by name — the same pattern
-as `--backend`/`--backend-tls` for your indexer, so no DNS inside the enclave.
+as `--backend`/`--backend-tls` for your indexer, so the shim resolves no names.
 Shielded Labs supply the IP (it is only known after the hub deploys, and it
 changes on every hub redeploy because managed apps are immutable). No
 `--nym-egress` rules; assemble emits a `/32` egress to the hub for you.
@@ -271,23 +271,21 @@ supports it):
   --hub-nym    <hub-nym-address> \
   --nym-egress 92.39.63.14/32:443:tcp \
   --nym-egress 172.104.178.252/32:443:tcp \
-  --nym-egress 0.0.0.0/0:9000:tcp \
-  --nym-egress 1.1.1.1/32:53:udp
+  --nym-egress 0.0.0.0/0:9000:tcp
 ```
 
 Shielded Labs supply the hub address; it is also readable from the hub itself at
 `https://<hub-domain>/nym-address`, which is the authoritative copy (see
 "Operating" for why it can change). The `--nym-egress` rules DECLARE what the
 enclave needs for the mixnet: two of the SDK's three built-in nym-api endpoints
-(the third, Fastly, is deliberately excluded — shared CDN edges), a gateway, and
-a DNS resolver.
+(the third, Fastly, is excluded because its addresses are shared CDN edges) and a gateway.
+Name lookups go to the parent DNS relay, which the manifest always allows.
 
-They are not an allowlist, and this passage used to call them one (corrected
-2026-08-19). Caution does not enforce `egress` rules: the whole list is reduced
-to whether it is empty, and a non-empty list yields unrestricted outbound plus
-DNS. Getting these rules right still matters, because the declaration is what the
-enclave is *supposed* to need and is what a reader audits — but it constrains
-nothing today, so do not treat a narrow list as containment. Forward-only stays the default: no
+Caution enforces each `egress` rule since its 2026-10-20 release, so a missing
+rule fails closed: the enclave cannot reach that endpoint. The manifest also
+allows the parent DNS relay and TCP 443 to every address, because the in-enclave
+Caddy needs them for its certificate. So a narrow Nym list does not confine the
+shim on 443; containment there is a property of the shim's code. Forward-only stays the default: no
 `--hub-nym` and no `--hub`, no diversion.
 
 **What clearnet mode gives up.** Both modes keep batching, the operator's

@@ -78,13 +78,13 @@ module hubMachine {
 
   /// The same budget with the reorg allowance added. A hub that follows a tip
   /// report up to the allowance behind the chain can flush that much late.
-  /// Nothing in the implementation checks this; its shipped constants meet it.
+  /// `BatchParams::validate` checks `shippedRelationsKept`, which implies this.
   pure def reorgSlackFits(c: HubConfig): bool =
     c.params.flushInterval + c.params.miningMargin + c.params.deliveryLag + c.params.reorgAllowance
       <= c.params.minWalletExpiry
 
   /// The same budget with the longest silence that does not yet make a hub
-  /// stale. The shipped constants meet it.
+  /// stale. `BatchParams::validate` checks `shippedRelationsKept`, which implies this.
   pure def staleSlackFits(c: HubConfig): bool =
     c.params.flushInterval + c.params.miningMargin + c.params.deliveryLag + (c.staleWindow - 1)
       <= c.params.minWalletExpiry

@@ -363,6 +363,12 @@ fn trailing_bytes_are_unparseable() {
 }
 
 #[test]
+fn a_trailing_byte_gets_no_txid() {
+    let padded = [MAINNET_NU7_MIGRATION, &[0x00]].concat();
+    assert_eq!(zero_indexer_shim::nym::local_txid(&padded), "");
+}
+
+#[test]
 fn single_byte_truncations_never_pass_through() {
     // Every prefix of a real migration is either a parse failure or a
     // trailing/short read. None of them may be classified as an ordinary

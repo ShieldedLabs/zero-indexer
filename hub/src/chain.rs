@@ -217,10 +217,6 @@ impl ChainClient {
         })
     }
 
-    pub fn node_count(&self) -> usize {
-        self.endpoints.len()
-    }
-
     /// Every endpoint's best-chain height, one per endpoint that answered. An
     /// error only when none did.
     ///
@@ -516,9 +512,7 @@ where
         let _ = conn.await;
     });
 
-    let response = tokio::time::timeout(RPC_TIMEOUT, sender.send_request(request))
-        .await
-        .map_err(|_| -> BoxError { "gRPC call timed out".into() })??;
+    let response = sender.send_request(request).await?;
 
     // A gRPC error can arrive in the HEADERS (a trailers-only response) or in
     // the trailers after the body. Capture the header form before consuming the
@@ -534,13 +528,10 @@ where
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_owned());
 
-    let collected = tokio::time::timeout(
-        RPC_TIMEOUT,
-        Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES).collect(),
-    )
-    .await
-    .map_err(|_| -> BoxError { "reading the gRPC response timed out".into() })?
-    .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
+    let collected = Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
     let trailers = collected.trailers().cloned();
     let body = collected.to_bytes();
 
@@ -791,7 +782,7 @@ fn best_of(outcomes: Vec<Publish>) -> Publish {
 /// refuses its content. So is an INTERNAL carrying zaino's `Malformed`
 /// rejection, its relay of the node's deserialization failure (see
 /// [`classify_send_response`]). Everything else, a refused or reset connection,
-/// a TLS failure, any of the three timeouts, UNAVAILABLE, DEADLINE_EXCEEDED,
+/// a TLS failure, the call timeout, UNAVAILABLE, DEADLINE_EXCEEDED,
 /// RESOURCE_EXHAUSTED, an unframeable reply, is a failure to obtain a verdict,
 /// and is classed retryable on purpose even where it might be permanent (an
 /// UNIMPLEMENTED or UNAUTHENTICATED endpoint): re-offering an entry costs one
@@ -1444,9 +1435,11 @@ mod tests {
     #[test]
     fn a_failure_to_reach_a_verdict_is_retryable() {
         // The shapes `unary` produces when nothing judged the transaction: the
-        // three timeouts and a raw I/O error carry no gRPC status at all, and
+        // call timeout and a raw I/O error carry no gRPC status at all, and
         // UNAVAILABLE / DEADLINE_EXCEEDED are the transport-flavoured statuses.
-        let plain: BoxError = "connect to 127.0.0.1:9 timed out".into();
+        let plain: BoxError =
+            format!("/x/SendTransaction to 127.0.0.1:9 exceeded the {RPC_TIMEOUT:?} call budget")
+                .into();
         assert!(matches!(
             classify_publish_failure(&plain),
             Publish::Retryable { .. }
