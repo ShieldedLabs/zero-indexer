@@ -920,6 +920,24 @@ mod tests {
     use crate::batcher::TipGuard;
     use crate::spent::ChainNullifiers;
 
+    #[test]
+    fn the_indexer_tls_probe_group_holds_the_latest_round() {
+        let status = NymAddress::unknown();
+        let field = |status: &NymAddress| status.status_json()["indexer_tls_probe_group"].clone();
+        assert!(status
+            .status_json()
+            .as_object()
+            .is_some_and(|o| o.contains_key("indexer_tls_probe_group")));
+        assert_eq!(field(&status), serde_json::Value::Null);
+
+        status.set_indexer_tls_probe_group(Some(true));
+        assert_eq!(field(&status), serde_json::json!("X25519MLKEM768"));
+        status.set_indexer_tls_probe_group(Some(false));
+        assert_eq!(field(&status), serde_json::json!("classical"));
+        status.set_indexer_tls_probe_group(None);
+        assert_eq!(field(&status), serde_json::Value::Null);
+    }
+
     #[tokio::test]
     async fn http_slots_run_out_without_refusing_the_mixnet_path() {
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));

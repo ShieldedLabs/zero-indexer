@@ -352,6 +352,14 @@ impl BackendTls {
 mod tests {
     use super::*;
 
+    use rustls::crypto::aws_lc_rs::kx_group;
+    use rustls::crypto::SupportedKxGroup;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use rustls::sign::{CertifiedKey, SingleCertAndKey};
+    use rustls::{HandshakeKind, ProtocolVersion, SupportedProtocolVersion};
+    use tokio::net::TcpListener;
+    use tokio_rustls::TlsAcceptor;
+
     #[test]
     fn alpn_is_h2_only() {
         // gRPC is HTTP/2. Advertising http/1.1 would promise a protocol the
@@ -407,5 +415,225 @@ mod tests {
         // The only caller in this test binary, so the first call installs.
         let _ = install_crypto_provider();
         assert!(install_crypto_provider().is_err());
+    }
+
+    /// A self-signed certificate for `localhost`, and a root store that
+    /// trusts it.
+    struct Fixture {
+        roots: RootCertStore,
+        cert: CertificateDer<'static>,
+        key: Vec<u8>,
+    }
+
+    fn fixture() -> Fixture {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+            .expect("self-signed certificate");
+        let cert = certified.cert.der().clone();
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(cert.clone())
+            .expect("the certificate is a valid anchor");
+        Fixture {
+            roots,
+            cert,
+            key: certified.key_pair.serialize_der(),
+        }
+    }
+
+    fn key_of(fixture: &Fixture) -> PrivateKeyDer<'static> {
+        PrivateKeyDer::Pkcs8(fixture.key.clone().into())
+    }
+
+    fn server_config(
+        fixture: &Fixture,
+        kx_groups: Vec<&'static dyn SupportedKxGroup>,
+        versions: &[&'static SupportedProtocolVersion],
+    ) -> ServerConfig {
+        let provider = CryptoProvider {
+            kx_groups,
+            ..provider()
+        };
+        ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![fixture.cert.clone()], key_of(fixture))
+            .expect("certificate and key")
+    }
+
+    /// A loopback TLS server that completes each handshake and closes.
+    async fn serve(config: ServerConfig) -> SocketAddr {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local address");
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    if let Ok(mut tls) = acceptor.accept(stream).await {
+                        let _ = tls.shutdown().await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    async fn handshake(
+        tls: &BackendTls,
+        addr: SocketAddr,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, BoxError> {
+        let stream = TcpStream::connect(addr).await?;
+        tls.connect(addr, stream).await
+    }
+
+    fn group_of(stream: &tokio_rustls::client::TlsStream<TcpStream>) -> Option<NamedGroup> {
+        stream
+            .get_ref()
+            .1
+            .negotiated_key_exchange_group()
+            .map(|group| group.name())
+    }
+
+    /// One client per hop: the backend hop (h2) and the hub hop (http/1.1).
+    fn clients(fixture: &Fixture) -> [BackendTls; 2] {
+        [ALPN_H2, ALPN_HTTP11].map(|alpn| {
+            BackendTls::with_roots("localhost", alpn, fixture.roots.clone()).expect("valid name")
+        })
+    }
+
+    const TLS13: &[&SupportedProtocolVersion] = &[&rustls::version::TLS13];
+
+    #[test]
+    fn x25519mlkem768_is_the_first_group() {
+        assert_eq!(provider().kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+    }
+
+    #[test]
+    fn pq_state_needs_every_handshake_to_be_hybrid() {
+        assert_eq!(pq_state([]), None);
+        assert_eq!(
+            pq_state([NamedGroup::X25519MLKEM768, NamedGroup::X25519MLKEM768]),
+            Some(true)
+        );
+        assert_eq!(
+            pq_state([NamedGroup::X25519MLKEM768, NamedGroup::X25519]),
+            Some(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hybrid_server_negotiates_x25519mlkem768_over_tls13() {
+        let fixture = fixture();
+        let addr = serve(server_config(&fixture, provider().kx_groups, TLS13)).await;
+        for tls in clients(&fixture) {
+            let stream = handshake(&tls, addr).await.expect("handshake");
+            let (_, conn) = stream.get_ref();
+            assert_eq!(group_of(&stream), Some(NamedGroup::X25519MLKEM768));
+            assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
+            assert_eq!(conn.handshake_kind(), Some(HandshakeKind::Full));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tls12_only_server_fails_the_handshake() {
+        let fixture = fixture();
+        let addr = serve(server_config(
+            &fixture,
+            provider().kx_groups,
+            &[&rustls::version::TLS12],
+        ))
+        .await;
+        for tls in clients(&fixture) {
+            assert!(handshake(&tls, addr).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_classical_handshake_leaves_no_key_share_hint_for_the_next() {
+        // Same config, same name. With the default resumption store, the
+        // X25519 answer would make the second ClientHello offer an X25519 share
+        // alone. A rustls server then still reaches X25519MLKEM768, but only
+        // through a HelloRetryRequest, so the handshake kind is the signal; a
+        // server that prefers X25519 would stay classical.
+        let fixture = fixture();
+        let classical = serve(server_config(&fixture, vec![kx_group::X25519], TLS13)).await;
+        let hybrid = serve(server_config(&fixture, provider().kx_groups, TLS13)).await;
+        for tls in clients(&fixture) {
+            let first = handshake(&tls, classical)
+                .await
+                .expect("classical handshake");
+            assert_eq!(group_of(&first), Some(NamedGroup::X25519));
+            let second = handshake(&tls, hybrid).await.expect("hybrid handshake");
+            assert_eq!(group_of(&second), Some(NamedGroup::X25519MLKEM768));
+            assert_eq!(
+                second.get_ref().1.handshake_kind(),
+                Some(HandshakeKind::Full)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rustls_server_selects_in_the_client_order() {
+        let fixture = fixture();
+        let addr = serve(server_config(
+            &fixture,
+            vec![kx_group::X25519, kx_group::X25519MLKEM768],
+            TLS13,
+        ))
+        .await;
+        for tls in clients(&fixture) {
+            let stream = handshake(&tls, addr).await.expect("handshake");
+            assert_eq!(group_of(&stream), Some(NamedGroup::X25519MLKEM768));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_probe_reports_the_group_the_server_chose() {
+        let fixture = fixture();
+        let hybrid = serve(server_config(&fixture, provider().kx_groups, TLS13)).await;
+        let classical = serve(server_config(&fixture, vec![kx_group::X25519], TLS13)).await;
+        for tls in clients(&fixture) {
+            assert_eq!(
+                tls.probe(hybrid).await.expect("probe"),
+                NamedGroup::X25519MLKEM768
+            );
+            assert_eq!(
+                tls.probe(classical).await.expect("probe"),
+                NamedGroup::X25519
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_wallet_config_is_tls13_only_and_hybrid() {
+        let fixture = fixture();
+        let certified =
+            CertifiedKey::from_der(vec![fixture.cert.clone()], key_of(&fixture), &provider())
+                .expect("certified key");
+        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(SingleCertAndKey::from(certified));
+        let addr = serve(serving_config(resolver)).await;
+
+        let client = |versions: &[&'static SupportedProtocolVersion]| {
+            let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+                .with_protocol_versions(versions)
+                .expect("protocol versions")
+                .with_root_certificates(fixture.roots.clone())
+                .with_no_client_auth();
+            config.alpn_protocols = vec![ALPN_H2.to_vec()];
+            TlsConnector::from(Arc::new(config))
+        };
+        let name = ServerName::try_from("localhost").expect("valid name");
+
+        let tls12 = client(&[&rustls::version::TLS12]);
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        assert!(tls12.connect(name.clone(), stream).await.is_err());
+
+        let tls13 = client(TLS13);
+        let stream = TcpStream::connect(addr).await.expect("connect");
+        let stream = tls13.connect(name, stream).await.expect("handshake");
+        let (_, conn) = stream.get_ref();
+        assert_eq!(group_of(&stream), Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(conn.protocol_version(), Some(ProtocolVersion::TLSv1_3));
     }
 }

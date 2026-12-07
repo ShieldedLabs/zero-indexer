@@ -160,6 +160,11 @@ tokio-stream = "0.1"
 # then never reads, which hyper's server cannot be made to do. Already in the
 # tree through hyper.
 h2 = "0.4"
+# The TLS handshake tests in src/tls.rs: a self-signed certificate for a
+# loopback server, and `tls12` to build a TLS 1.2-only peer. Already in the
+# tree through rustls-acme.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
 
 # Substitute the vendored slim copy of nym-upgrade-mode-check (see
 # vendor/nym-upgrade-mode-check/Cargo.toml). The real crate's jwt-simple subtree

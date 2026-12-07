@@ -1197,6 +1197,33 @@ mod throughput_budget {
 mod tests {
     use super::*;
 
+    #[test]
+    fn the_backend_tls_probe_group_holds_the_latest_round() {
+        let status = MixnetStatus::default();
+        let before = status.to_json();
+        assert!(
+            before.contains("\"backend_tls_probe_group\":null"),
+            "{before}"
+        );
+
+        status.set_backend_tls_probe_group(Some(true));
+        let pq = status.to_json();
+        assert_eq!(
+            pq,
+            before.replace(
+                "\"backend_tls_probe_group\":null",
+                "\"backend_tls_probe_group\":\"X25519MLKEM768\""
+            ),
+            "the setter changes its own field only"
+        );
+        status.set_backend_tls_probe_group(Some(false));
+        assert!(status
+            .to_json()
+            .contains("\"backend_tls_probe_group\":\"classical\""));
+        status.set_backend_tls_probe_group(None);
+        assert_eq!(status.to_json(), before);
+    }
+
     /// The abandoned-waiter sweep, tested directly because the map is private
     /// state inside [`run_transport`]: an integration test can only observe
     /// that correlation still works, not that the map actually shrank, and the

@@ -166,6 +166,12 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 zcash_transparent = "0.11"
 incrementalmerkletree = "0.9"
 
+# The TLS handshake tests in src/tls.rs: a self-signed certificate for a
+# loopback server, and `tls12` to build a TLS 1.2-only peer. With resolver 2
+# neither reaches the release build.
+rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
+rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+
 # The admission tests verify real Halo2 proofs, and building the verifying key
 # alone takes minutes at opt-level 0. The release build is unaffected.
 [profile.dev.package.halo2_proofs]
