@@ -97,6 +97,10 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// toward it. A view that reaches it stops recording and abstains. The check refuses
 /// only while at least `min(2, configured endpoints)` views are not full and
 /// current. The hub logs a full view at error, once.
+///
+/// A full live scan clears when a reorg retreats it. A full Sapling backfill
+/// stays until the process restarts. With 2 endpoints, one such view turns
+/// off the Orchard and the Sapling checks until a restart.
 pub const MAX_NULLIFIERS_PER_INDEXER: usize = 1 << 22;
 
 /// A nullifier as a view holds it: its first 16 bytes. Half the memory of the
