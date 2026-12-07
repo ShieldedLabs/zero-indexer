@@ -231,8 +231,9 @@ async fn main() -> Result<(), BoxError> {
 ///
 /// Zero-oracle: the first round runs at once, and each later one after a
 /// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
-/// runs and no wallet event starts one. Logs only when a round changes the
-/// stored value.
+/// runs and no wallet event starts one. Logs the first round, then only when
+/// a round changes the stored value. The value is `None` when any handshake
+/// fails.
 async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddress) {
     use futures_util::future::join_all;
     use rand::Rng;
@@ -240,7 +241,8 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
     let Some(indexer_tls) = chain.tls() else {
         return;
     };
-    let mut stored: Option<bool> = None;
+    // `None` until the first round, so the first round always logs.
+    let mut stored: Option<Option<bool>> = None;
     loop {
         let endpoints = chain.endpoints();
         let results = join_all(endpoints.iter().map(|addr| indexer_tls.probe(*addr))).await;
@@ -249,9 +251,15 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
                 .iter()
                 .filter_map(|result| result.as_ref().ok().copied()),
         );
+        // A failed handshake is an unknown group: claim X25519MLKEM768 only when
+        // every indexer completed with it.
+        let state = match state {
+            Some(true) if results.iter().any(Result::is_err) => None,
+            state => state,
+        };
         nym_address.set_indexer_tls_probe_group(state);
 
-        if state != stored {
+        if stored != Some(state) {
             let dials = endpoints
                 .iter()
                 .zip(&results)
@@ -279,10 +287,10 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
                     hop = "hub to indexers",
                     server_name,
                     dials,
-                    "indexer TLS probe: zero handshakes completed"
+                    "indexer TLS probe: a handshake failed, so the group is unknown"
                 ),
             }
-            stored = state;
+            stored = Some(state);
         }
 
         let wait = Duration::from_millis(rand::rng().random_range(60_000..=180_000));

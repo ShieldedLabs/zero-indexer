@@ -335,7 +335,7 @@ what identified the deployed hub rather than the network.
 | `address_published` | `false` after startup — the client has never connected |
 | `client_deaths` | climbing: gateway churn |
 | `consecutive_rebuild_failures` | growing — it is down and not recovering; at 60 it takes a NEW identity and every shim needs re-pointing |
-| `indexer_tls_probe_group` | `"classical"` — an indexer chose a classical group in the latest probe round. The log line names the address. Fix the peer. The value recovers at the next round, in 3 minutes or less. A restart clears nothing and costs one certificate of the weekly 5. `null` — zero probe handshakes completed in the latest round, or the hop has no TLS |
+| `indexer_tls_probe_group` | `"classical"` — an indexer chose a classical group in the latest probe round. The log line names the address. Fix the peer. The value recovers at the next round, in 3 minutes or less. A restart clears nothing and costs one certificate of the weekly 5. `null` — a probe handshake failed in the latest round, or the hop has no TLS |
 
 Poll `mixnet_connected`. It is the single field that says whether the system is
 carrying migrations. Poll `/healthz` beside it: a hub with a stale tip refuses

@@ -149,6 +149,9 @@ impl IndexerTls {
     pub async fn probe(&self, addr: SocketAddr) -> Result<NamedGroup, BoxError> {
         let handshake = async {
             let stream = TcpStream::connect(addr).await?;
+            // Same socket options as traffic: with Nagle on, the multi-MSS
+            // hybrid ClientHello arrives later and marks the probe.
+            stream.set_nodelay(true)?;
             let mut tls = self.connect(addr, stream).await?;
             let group = tls
                 .get_ref()

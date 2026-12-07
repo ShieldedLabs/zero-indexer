@@ -27,7 +27,7 @@ The enclaves run on AWS Nitro through [Caution](https://caution.co). The *parent
   - The post-quantum key exchange protects recorded traffic. Against an active party with a certificate for the name, the residual stays the same.
   - In Nym mode, Sphinx packets use x25519.
 - **Recorded traffic, against a future quantum computer.**
-  - Hops where the peer lacks X25519MLKEM768 or chooses a classical group. The hub reports `indexer_tls_probe_group`, and the shim reports `backend_tls_probe_group`. Each field is the latest result of a probe at random times. A peer that tells probes from traffic can show `"X25519MLKEM768"` and serve a classical group to traffic.
+  - Hops where the peer lacks X25519MLKEM768 or chooses a classical group. The hub reports `indexer_tls_probe_group`, and the shim reports `backend_tls_probe_group`. Each field is the latest result of a probe at random times. A peer that tells probes from traffic can show `"X25519MLKEM768"` and serve a classical group to traffic. The shim keeps one long-lived connection to the backend, so the backend can treat each new connection as a probe.
   - Nym Sphinx packets (x25519), and `nym-sdk`'s DNS over HTTPS and TLS (hickory on `ring`).
   - In the mixnet build, `tendermint-rpc`'s `reqwest 0.11` client and the Nym gateway websocket (`tokio-tungstenite 0.20`) use `rustls 0.21` on `ring`. They have classical key exchange only. Their TLS use in production is unverified.
   - Signatures and certificates: Nitro attestation (ECDSA P-384), WebPKI certificates, Nym ed25519. These matter against a live quantum attacker. The attestation binds the certificate, so `caution verify` stays as it is.

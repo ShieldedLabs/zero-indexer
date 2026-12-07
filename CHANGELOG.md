@@ -11,7 +11,8 @@ changelog under `zero-indexer`.
 ### Changed
 
 - The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
-  first, and TLS 1.3 only, on every rustls config in their code. The provider
+  first, and TLS 1.3 only, on every rustls config in their code. The ACME
+  paths in the mixnet build also allow TLS 1.2, because `nym` enables `tls12`. The provider
   is `aws-lc-rs` instead of `ring`. TLS 1.2-only indexers and wallets now fail
   to connect. Our client configs disable TLS session resumption, so one
   classical handshake does not change the offer of the next. The shim's ACME

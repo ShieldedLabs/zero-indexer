@@ -269,8 +269,8 @@ async fn shutdown() {
 ///
 /// Zero-oracle: the first round runs at once, and each later one after a
 /// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
-/// runs and no wallet event starts one. Logs only when a round changes the
-/// stored value.
+/// runs and no wallet event starts one. Logs the first round, then only when
+/// a round changes the stored value.
 async fn probe_backend_tls(
     backend_tls: BackendTls,
     addr: std::net::SocketAddr,
@@ -279,13 +279,14 @@ async fn probe_backend_tls(
 ) {
     use rand::Rng;
 
-    let mut stored: Option<bool> = None;
+    // `None` until the first round, so the first round always logs.
+    let mut stored: Option<Option<bool>> = None;
     loop {
         let result = backend_tls.probe(addr).await;
         let state = tls::pq_state(result.as_ref().ok().copied());
         status.set_backend_tls_probe_group(state);
 
-        if state != stored {
+        if stored != Some(state) {
             let dials = match &result {
                 Ok(group) => format!("{addr} {group:?}"),
                 Err(err) => format!("{addr} error: {err}"),
@@ -310,7 +311,7 @@ async fn probe_backend_tls(
                     "backend TLS probe: zero handshakes completed"
                 ),
             }
-            stored = state;
+            stored = Some(state);
         }
 
         let wait = std::time::Duration::from_millis(rand::thread_rng().gen_range(60_000..=180_000));
