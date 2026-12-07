@@ -468,7 +468,7 @@ today the recovery is manual.
 
   ```
   curl https://<tls-domain>/nym-status
-  {"diversion_configured":true,"mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0}
+  {"diversion_configured":true,"mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0,"backend_tls_probe_group":"X25519MLKEM768"}
   ```
 
   | field | alert when |
@@ -477,6 +477,7 @@ today the recovery is manual.
   | `mixnet_connected` | `false` — **migrations are being silently dropped right now** |
   | `client_deaths` | climbing steadily: gateway churn |
   | `consecutive_rebuild_failures` | non-zero and growing: it is down and not recovering |
+  | `backend_tls_probe_group` | `"classical"` — the backend chose a classical group in the latest probe round. The log line names the address. Fix the peer. The value recovers at the next round, in 3 minutes or less. A restart clears nothing and costs one certificate of the weekly 5. `null` — zero probe handshakes completed in the latest round, or the hop has no TLS |
 
   `GET /healthz` carries the verdict on its status code, for a monitor that reads
   nothing else. It answers `503` while `mixnet_connected` is `false` on a shim
