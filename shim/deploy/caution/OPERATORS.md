@@ -278,7 +278,7 @@ Shielded Labs supply the hub address; it is also readable from the hub itself at
 `https://<hub-domain>/nym-address`, which is the authoritative copy (see
 "Operating" for why it can change). The `--nym-egress` rules DECLARE what the
 enclave needs for the mixnet: two of the SDK's three built-in nym-api endpoints
-(the third, Fastly, is deliberately excluded — shared CDN edges) and a gateway.
+(the third, Fastly, is excluded because its addresses are shared CDN edges) and a gateway.
 Name lookups go to the parent DNS relay, which the manifest always allows.
 
 Caution enforces each `egress` rule since its 2026-10-20 release, so a missing
