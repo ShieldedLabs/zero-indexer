@@ -1689,6 +1689,9 @@ mod tests {
 
     /// A proven Sapling spend into Sapling (tests/sapling_fixtures.rs).
     const SAPLING_TO_SAPLING: &[u8] = admission::tests::SAPLING_TO_SAPLING;
+    const SAPLING_TO_IRONWOOD: &[u8] = admission::tests::SAPLING_TO_IRONWOOD;
+    /// The bundle of [`SAPLING_TO_IRONWOOD`] with new signatures.
+    const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] = admission::tests::SAPLING_TO_IRONWOOD_RESIGNED;
 
     /// Live views at 100 for `endpoints` indexers, with no Sapling backfill.
     fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
@@ -1835,17 +1838,35 @@ mod tests {
         let revealed = live_views(2, &[]);
         backfill(&revealed, 2, &[]);
         let q = Queue::watching(revealed.clone());
-        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
         let judged = q.drain_shuffled();
         assert_eq!(judged[0].lane, Lane::Proven);
         q.burn(&judged);
         // A view falls behind, so the Sapling check turns off.
         revealed.record(1, 1, 100 - crate::spent::RESYNC_DEPTH - 1, vec![]);
         assert!(!revealed.sapling_check_on(100));
-        let resigned = with_sapling_of(SAPLING_TO_SAPLING, SAPLING_TO_SAPLING);
+        assert_ne!(SAPLING_TO_IRONWOOD, SAPLING_TO_IRONWOOD_RESIGNED);
         assert_eq!(
-            q.admit(&resigned, 100, N, MARGIN),
+            q.admit(SAPLING_TO_IRONWOOD_RESIGNED, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_proven_candidate_is_refused_by_a_burned_payload_hash() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert!(judged[0].bundle_keys.is_empty());
+        // A keyless entry burns by its payload hash only.
+        q.burn_anchor(&judged);
+
+        backfill(&revealed, 2, &[]);
+        assert_eq!(
+            q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected),
+            "the same bytes, now proven, are refused by their payload hash"
         );
     }
 

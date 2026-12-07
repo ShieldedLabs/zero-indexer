@@ -392,9 +392,9 @@ pub(crate) mod tests {
     const TRANSPARENT_ONLY: &[u8] =
         include_bytes!("../../shim/tests/fixtures/v6_transparent_only.bin");
     // The Sapling fixtures carry real Groth16 proofs (tests/sapling_fixtures.rs).
-    const SAPLING_TO_IRONWOOD: &[u8] =
+    pub(crate) const SAPLING_TO_IRONWOOD: &[u8] =
         include_bytes!("../../shim/tests/fixtures/v6_sapling_to_ironwood.bin");
-    const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] =
+    pub(crate) const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] =
         include_bytes!("../tests/fixtures/v6_sapling_to_ironwood_resigned.bin");
     const SAPLING_TO_IRONWOOD_BAD_SIG: &[u8] =
         include_bytes!("../tests/fixtures/v6_sapling_to_ironwood_bad_sig.bin");
