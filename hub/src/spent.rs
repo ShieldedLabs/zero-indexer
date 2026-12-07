@@ -137,82 +137,103 @@ pub fn sapling_backfill_from(network: Network) -> u32 {
     }
 }
 
-/// One indexer's account of the chain's Orchard and Sapling nullifiers: the
-/// live range from [`sync_from`], and the Sapling backfill below it.
-struct View {
-    /// The blocks a later read can replace: those inside [`RESYNC_DEPTH`] of
-    /// `synced_to`. Older blocks live in `nullifiers` alone.
-    by_height: BTreeMap<u32, Vec<Held>>,
+/// One upward read of an indexer's nullifiers: what it holds, how far it
+/// reached, the size of its next read, and whether it reached the cap.
+struct Scan {
     nullifiers: HashSet<Held>,
     /// The highest height read so far. `None` before the first read.
-    synced_to: Option<u32>,
-    /// Set when the view reached [`MAX_NULLIFIERS_PER_INDEXER`].
-    full: bool,
-    /// Whether this indexer's last read succeeded. A view whose indexer
-    /// failed, or fell back, holds what it saw before and may hold a block a
-    /// reorg has since taken back.
-    fresh: bool,
-    /// Blocks in this indexer's next read. See [`SYNC_CHUNK_BLOCKS`].
+    to: Option<u32>,
+    /// Blocks in the next read. See [`SYNC_CHUNK_BLOCKS`].
     chunk: u32,
-    /// The Sapling nullifiers below [`sync_from`]. A reorg cannot reach these
-    /// blocks, so nothing replaces them.
-    backfill: HashSet<Held>,
-    /// The highest height the backfill read so far. `None` before its first
-    /// read.
-    backfilled_to: Option<u32>,
-    /// Set when the backfill read its last block.
-    sapling_backfilled: bool,
-    /// Set when the backfill dropped nullifiers at the cap. A retreat keeps
-    /// it, so a sparse backfill never counts as ready.
-    backfill_full: bool,
-    /// Blocks in the backfill's next read, adapted as `chunk` is.
-    backfill_chunk: u32,
+    /// Set when this scan dropped nullifiers at [`MAX_NULLIFIERS_PER_INDEXER`].
+    full: bool,
 }
 
-impl Default for View {
+impl Default for Scan {
     fn default() -> Self {
         Self {
-            by_height: BTreeMap::new(),
             nullifiers: HashSet::new(),
-            synced_to: None,
-            full: false,
-            fresh: false,
+            to: None,
             chunk: SYNC_CHUNK_BLOCKS,
-            backfill: HashSet::new(),
-            backfilled_to: None,
-            sapling_backfilled: false,
-            backfill_full: false,
-            backfill_chunk: SYNC_CHUNK_BLOCKS,
+            full: false,
         }
     }
 }
 
+impl Scan {
+    /// Halve the chunk after a failed read, or double it after one that
+    /// succeeded, within `1..=SYNC_CHUNK_BLOCKS`.
+    fn adapt_chunk(&mut self, read_ok: bool) {
+        self.chunk = if read_ok {
+            self.chunk.saturating_mul(2).min(SYNC_CHUNK_BLOCKS)
+        } else {
+            (self.chunk / 2).max(1)
+        };
+    }
+}
+
+/// One indexer's account of the chain's Orchard and Sapling nullifiers: the
+/// live range from [`sync_from`], and the Sapling backfill below it.
+#[derive(Default)]
+struct View {
+    /// The Sapling and Orchard nullifiers from [`sync_from`].
+    live: Scan,
+    /// The live blocks a later read can replace: those inside
+    /// [`RESYNC_DEPTH`] of `live.to`. Older blocks live in `live.nullifiers`
+    /// alone.
+    by_height: BTreeMap<u32, Vec<Held>>,
+    /// Whether this indexer's last live read succeeded. A view whose indexer
+    /// failed, or fell back, holds what it saw before and may hold a block a
+    /// reorg has since taken back.
+    fresh: bool,
+    /// The Sapling nullifiers below [`sync_from`]. A reorg cannot reach these
+    /// blocks, so nothing replaces them, and a retreat keeps them.
+    backfill: Scan,
+    /// The first height above the backfill. `None` before its first read.
+    backfill_until: Option<u32>,
+}
+
 impl View {
+    /// Whether either scan dropped nullifiers at the cap.
+    fn full(&self) -> bool {
+        self.live.full || self.backfill.full
+    }
+
     /// Current at `tip`: within [`RESYNC_DEPTH`] of it, last read
     /// successfully, and not full.
     fn is_current(&self, tip: u32) -> bool {
         self.fresh
-            && !self.full
+            && !self.full()
             && self
-                .synced_to
+                .live
+                .to
                 .is_some_and(|synced| synced >= tip.saturating_sub(RESYNC_DEPTH))
+    }
+
+    /// Whether the backfill read its last block.
+    fn sapling_backfilled(&self) -> bool {
+        self.backfill
+            .to
+            .zip(self.backfill_until)
+            .is_some_and(|(to, until)| to.saturating_add(1) >= until)
     }
 
     /// Current at `tip`, with the Sapling backfill complete.
     fn is_sapling_ready(&self, tip: u32) -> bool {
-        self.sapling_backfilled && !self.backfill_full && self.is_current(tip)
+        self.sapling_backfilled() && self.is_current(tip)
     }
 
     /// Whether the view holds `nullifier`, in the live range or the backfill.
     fn holds(&self, nullifier: &Held) -> bool {
-        self.nullifiers.contains(nullifier) || self.backfill.contains(nullifier)
+        self.live.nullifiers.contains(nullifier) || self.backfill.nullifiers.contains(nullifier)
     }
 
     /// Whether `more` nullifiers would take the view past the cap.
     fn over_cap(&self, more: usize) -> bool {
-        self.nullifiers
+        self.live
+            .nullifiers
             .len()
-            .saturating_add(self.backfill.len())
+            .saturating_add(self.backfill.nullifiers.len())
             .saturating_add(more)
             > MAX_NULLIFIERS_PER_INDEXER
     }
@@ -223,12 +244,12 @@ impl View {
     ///
     /// Returns whether this read made the view full.
     fn replace(&mut self, start: u32, end: u32, blocks: Vec<(u32, Vec<[u8; 32]>)>) -> bool {
-        let was_full = self.full;
+        let was_full = self.full();
         let stale: Vec<u32> = self.by_height.range(start..).map(|(h, _)| *h).collect();
         for height in stale {
             if let Some(old) = self.by_height.remove(&height) {
                 for nullifier in old {
-                    self.nullifiers.remove(&nullifier);
+                    self.live.nullifiers.remove(&nullifier);
                 }
             }
         }
@@ -236,40 +257,39 @@ impl View {
             if nullifiers.is_empty() {
                 continue;
             }
-            if self.full || self.over_cap(nullifiers.len()) {
-                self.full = true;
+            if self.full() || self.over_cap(nullifiers.len()) {
+                self.live.full = true;
                 continue;
             }
             let nullifiers: Vec<Held> = nullifiers.iter().map(held).collect();
-            self.nullifiers.extend(nullifiers.iter().copied());
+            self.live.nullifiers.extend(nullifiers.iter().copied());
             self.by_height.insert(height, nullifiers);
         }
-        self.synced_to = Some(end);
+        self.live.to = Some(end);
         self.fresh = true;
         // A later read starts no lower than `end - RESYNC_DEPTH + 1`.
         self.by_height = self
             .by_height
             .split_off(&end.saturating_sub(RESYNC_DEPTH).saturating_add(1));
-        self.full && !was_full
+        self.full() && !was_full
     }
 
-    /// Add the Sapling backfill's `blocks`, read up to `end`. Sets
-    /// `sapling_backfilled` when `end` is the last height below `until`.
+    /// Add the Sapling backfill's `blocks`, read up to `end`, out of a
+    /// backfill that stops below `until`.
     ///
     /// Returns whether this read made the view full.
     fn add_backfill(&mut self, end: u32, until: u32, blocks: Vec<(u32, Vec<[u8; 32]>)>) -> bool {
-        let was_full = self.full;
+        let was_full = self.full();
         for (_, nullifiers) in blocks {
-            if self.full || self.over_cap(nullifiers.len()) {
-                self.full = true;
-                self.backfill_full = true;
+            if self.full() || self.over_cap(nullifiers.len()) {
+                self.backfill.full = true;
                 continue;
             }
-            self.backfill.extend(nullifiers.iter().map(held));
+            self.backfill.nullifiers.extend(nullifiers.iter().map(held));
         }
-        self.backfilled_to = Some(end);
-        self.sapling_backfilled = end.saturating_add(1) >= until;
-        self.full && !was_full
+        self.backfill.to = Some(end);
+        self.backfill_until = Some(until);
+        self.full() && !was_full
     }
 }
 
@@ -415,10 +435,12 @@ impl ChainNullifiers {
     /// range is complete at once.
     pub fn sapling_backfill_done(&self, endpoint: usize, from: u32, until: u32) -> bool {
         self.view(endpoint).is_some_and(|mut view| {
-            if from >= until {
-                view.sapling_backfilled = true;
+            if from >= until && view.backfill.to.is_none() {
+                // Nothing to read: the backfill reached the height below `until`.
+                view.backfill.to = Some(until.saturating_sub(1));
+                view.backfill_until = Some(until);
             }
-            view.sapling_backfilled
+            view.sapling_backfilled()
         })
     }
 
@@ -427,7 +449,7 @@ impl ChainNullifiers {
         (0..self.views.len())
             .map(|endpoint| {
                 self.view(endpoint)
-                    .is_some_and(|view| view.sapling_backfilled)
+                    .is_some_and(|view| view.sapling_backfilled())
             })
             .collect()
     }
@@ -435,23 +457,19 @@ impl ChainNullifiers {
     /// Where `endpoint`'s next backfill read starts.
     fn backfill_resume_from(&self, endpoint: usize, from: u32) -> u32 {
         self.view(endpoint)
-            .and_then(|view| view.backfilled_to)
+            .and_then(|view| view.backfill.to)
             .map_or(from, |done| done.saturating_add(1).max(from))
     }
 
     fn backfill_chunk(&self, endpoint: usize) -> u32 {
         self.view(endpoint)
-            .map_or(SYNC_CHUNK_BLOCKS, |view| view.backfill_chunk)
+            .map_or(SYNC_CHUNK_BLOCKS, |view| view.backfill.chunk)
     }
 
     /// [`Self::adapt_chunk`] for the backfill's chunk.
     fn adapt_backfill_chunk(&self, endpoint: usize, read_ok: bool) {
         if let Some(mut view) = self.view(endpoint) {
-            view.backfill_chunk = if read_ok {
-                view.backfill_chunk.saturating_mul(2).min(SYNC_CHUNK_BLOCKS)
-            } else {
-                (view.backfill_chunk / 2).max(1)
-            };
+            view.backfill.adapt_chunk(read_ok);
         }
     }
 
@@ -475,20 +493,16 @@ impl ChainNullifiers {
     /// `from`; until that read is current it refuses nothing. The Sapling
     /// backfill lies below `from`, where a reorg cannot reach, so it is kept.
     fn retreated(&self, endpoint: usize, from: u32, tip: u32) -> bool {
-        let synced = self.view(endpoint).and_then(|view| view.synced_to);
+        let synced = self.view(endpoint).and_then(|view| view.live.to);
         let retreated = synced.is_some() && self.resume_from(endpoint, from) > tip;
         if retreated {
             if let Some(mut view) = self.view(endpoint) {
-                let old = std::mem::take(&mut *view);
-                *view = View {
-                    chunk: old.chunk,
-                    backfill: old.backfill,
-                    backfilled_to: old.backfilled_to,
-                    sapling_backfilled: old.sapling_backfilled,
-                    backfill_full: old.backfill_full,
-                    backfill_chunk: old.backfill_chunk,
-                    ..View::default()
+                view.live = Scan {
+                    chunk: view.live.chunk,
+                    ..Scan::default()
                 };
+                view.by_height.clear();
+                view.fresh = false;
             }
         }
         retreated
@@ -503,18 +517,14 @@ impl ChainNullifiers {
 
     fn chunk(&self, endpoint: usize) -> u32 {
         self.view(endpoint)
-            .map_or(SYNC_CHUNK_BLOCKS, |view| view.chunk)
+            .map_or(SYNC_CHUNK_BLOCKS, |view| view.live.chunk)
     }
 
     /// Halve `endpoint`'s chunk after a failed read, or double it after one
     /// that succeeded, within `1..=SYNC_CHUNK_BLOCKS`.
     fn adapt_chunk(&self, endpoint: usize, read_ok: bool) {
         if let Some(mut view) = self.view(endpoint) {
-            view.chunk = if read_ok {
-                view.chunk.saturating_mul(2).min(SYNC_CHUNK_BLOCKS)
-            } else {
-                (view.chunk / 2).max(1)
-            };
+            view.live.adapt_chunk(read_ok);
         }
     }
 
@@ -524,7 +534,10 @@ impl ChainNullifiers {
         (0..self.views.len())
             .map(|endpoint| {
                 self.view(endpoint).map_or(0, |view| {
-                    view.nullifiers.len().saturating_add(view.backfill.len())
+                    view.live
+                        .nullifiers
+                        .len()
+                        .saturating_add(view.backfill.nullifiers.len())
                 })
             })
             .collect()
@@ -533,14 +546,14 @@ impl ChainNullifiers {
     /// The height each indexer's view reaches, for the operator's log.
     pub fn synced_to(&self) -> Vec<Option<u32>> {
         (0..self.views.len())
-            .map(|endpoint| self.view(endpoint).and_then(|view| view.synced_to))
+            .map(|endpoint| self.view(endpoint).and_then(|view| view.live.to))
             .collect()
     }
 
     /// Where `endpoint`'s next read starts.
     fn resume_from(&self, endpoint: usize, from: u32) -> u32 {
         self.view(endpoint)
-            .and_then(|view| view.synced_to)
+            .and_then(|view| view.live.to)
             .map_or(from, |synced| {
                 synced
                     .saturating_sub(RESYNC_DEPTH)
@@ -944,9 +957,9 @@ mod tests {
             "and only once"
         );
         let view = set.view(0).unwrap();
-        assert!(view.full);
+        assert!(view.live.full);
         assert!(
-            view.nullifiers.is_empty(),
+            view.live.nullifiers.is_empty(),
             "the oversized block is refused whole"
         );
     }
@@ -960,7 +973,11 @@ mod tests {
             view.by_height.keys().copied().collect::<Vec<_>>(),
             vec![995]
         );
-        assert_eq!(view.nullifiers.len(), 2, "older blocks stay in the set");
+        assert_eq!(
+            view.live.nullifiers.len(),
+            2,
+            "older blocks stay in the set"
+        );
     }
 
     #[test]
@@ -984,7 +1001,7 @@ mod tests {
         set.record(0, 1, 100, Vec::new());
         set.record(1, 1, 80, Vec::new());
         assert_eq!(set.current(100 + RESYNC_DEPTH), 1);
-        set.view(0).unwrap().full = true;
+        set.view(0).unwrap().live.full = true;
         assert_eq!(set.current(100), 0);
     }
 
@@ -994,7 +1011,7 @@ mod tests {
         set.record(0, 100, 101, vec![(101, vec![nf(1)])]);
         set.record(1, 100, 101, vec![(101, vec![nf(1)])]);
         set.record(2, 100, 101, vec![(101, vec![nf(1)])]);
-        set.view(0).unwrap().full = true;
+        set.view(0).unwrap().live.full = true;
         assert!(
             set.any_revealed(&[nf(1)], 101),
             "one full view plus two current views that hold the candidate"
@@ -1003,21 +1020,21 @@ mod tests {
         let one_voter = ChainNullifiers::new(2);
         one_voter.record(0, 100, 101, vec![(101, vec![nf(1)])]);
         one_voter.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        one_voter.view(0).unwrap().full = true;
+        one_voter.view(0).unwrap().live.full = true;
         assert!(!one_voter.any_revealed(&[nf(1)], 101));
 
         let missing = ChainNullifiers::new(3);
         missing.record(0, 100, 101, vec![(101, vec![nf(1)])]);
         missing.record(1, 100, 101, vec![(101, vec![nf(1)])]);
         missing.record(2, 100, 101, vec![(101, vec![nf(2)])]);
-        missing.view(0).unwrap().full = true;
+        missing.view(0).unwrap().live.full = true;
         assert!(!missing.any_revealed(&[nf(1)], 101));
 
         let stale = ChainNullifiers::new(3);
         stale.record(0, 100, 101, vec![(101, vec![nf(1)])]);
         stale.record(1, 100, 101, vec![(101, vec![nf(1)])]);
         stale.record(2, 100, 101, vec![(101, vec![nf(1)])]);
-        stale.view(0).unwrap().full = true;
+        stale.view(0).unwrap().live.full = true;
         stale.mark_stale(1);
         assert!(!stale.any_revealed(&[nf(1)], 101));
 
@@ -1041,7 +1058,7 @@ mod tests {
 
         let lone = ChainNullifiers::new(1);
         lone.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        lone.view(0).unwrap().full = true;
+        lone.view(0).unwrap().live.full = true;
         assert!(!lone.any_revealed(&[nf(1)], 101));
 
         let only = ChainNullifiers::new(1);
@@ -1052,8 +1069,8 @@ mod tests {
         two_full.record(0, 100, 101, vec![(101, vec![nf(1)])]);
         two_full.record(1, 100, 101, vec![(101, vec![nf(1)])]);
         two_full.record(2, 100, 101, vec![(101, vec![nf(1)])]);
-        two_full.view(0).unwrap().full = true;
-        two_full.view(1).unwrap().full = true;
+        two_full.view(0).unwrap().live.full = true;
+        two_full.view(1).unwrap().live.full = true;
         assert!(!two_full.any_revealed(&[nf(1)], 101));
     }
 
@@ -1068,8 +1085,8 @@ mod tests {
         set.record(2, 100, 101, vec![]);
         assert_eq!(set.nullifier_check(101), NullifierCheck::On);
 
-        set.view(0).unwrap().full = true;
-        set.view(1).unwrap().full = true;
+        set.view(0).unwrap().live.full = true;
+        set.view(1).unwrap().live.full = true;
         assert_eq!(set.nullifier_check(101), NullifierCheck::Quorum);
 
         let stale = ChainNullifiers::new(2);
@@ -1175,6 +1192,7 @@ mod tests {
             !set.sapling_check_on(900),
             "a sparse backfill is never ready"
         );
+        assert_eq!(set.current(900), 0, "a full view abstains for Orchard too");
     }
 
     #[test]
