@@ -111,6 +111,15 @@ async fn main() -> Result<(), BoxError> {
         mixnet_status.enable_diag();
     }
 
+    if let (Some(tls), Some(server_name)) = (backend.tls.clone(), config.backend_tls.clone()) {
+        tokio::spawn(probe_backend_tls(
+            tls,
+            backend.addr,
+            server_name,
+            mixnet_status.clone(),
+        ));
+    }
+
     let selection = config.hub_selection().map_err(|err| err.to_string())?;
 
     // SAY IT OUT LOUD when more than one hub is configured. Every migration goes
@@ -252,6 +261,60 @@ async fn shutdown() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+/// Probe the backend's TLS key exchange group for the life of the process, and
+/// publish each round as `backend_tls_probe_group` on `/nym-status`.
+///
+/// Zero-oracle: the first round runs at once, and each later one after a
+/// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
+/// runs and no wallet event starts one. Logs only when a round changes the
+/// stored value.
+async fn probe_backend_tls(
+    backend_tls: BackendTls,
+    addr: std::net::SocketAddr,
+    server_name: String,
+    status: zero_indexer_shim::nym::MixnetStatus,
+) {
+    use rand::Rng;
+
+    let mut stored: Option<bool> = None;
+    loop {
+        let result = backend_tls.probe(addr).await;
+        let state = tls::pq_state(result.as_ref().ok().copied());
+        status.set_backend_tls_probe_group(state);
+
+        if state != stored {
+            let dials = match &result {
+                Ok(group) => format!("{addr} {group:?}"),
+                Err(err) => format!("{addr} error: {err}"),
+            };
+            match state {
+                Some(true) => tracing::info!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: the handshake used X25519MLKEM768"
+                ),
+                Some(false) => tracing::warn!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: the backend chose a CLASSICAL key exchange group"
+                ),
+                None => tracing::warn!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: zero handshakes completed"
+                ),
+            }
+            stored = state;
+        }
+
+        let wait = std::time::Duration::from_millis(rand::thread_rng().gen_range(60_000..=180_000));
+        tokio::time::sleep(wait).await;
     }
 }
 

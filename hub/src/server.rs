@@ -157,7 +157,14 @@ struct NymState {
     /// recoverable state the driver is actively working out of; this describes
     /// nobody working on it at all, which no other field can express.
     driver_exited: std::sync::atomic::AtomicBool,
+    /// The latest indexer TLS probe round: 0 = unknown, 1 = X25519MLKEM768,
+    /// 2 = a classical group. Written by the probe task in `main` only.
+    indexer_tls_probe_group: std::sync::atomic::AtomicU8,
 }
+
+const PROBE_GROUP_UNKNOWN: u8 = 0;
+const PROBE_GROUP_PQ: u8 = 1;
+const PROBE_GROUP_CLASSICAL: u8 = 2;
 
 impl NymAddress {
     /// A handle with no address yet.
@@ -247,6 +254,18 @@ impl NymAddress {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Store the latest indexer TLS probe round, as `tls::pq_state` gives it.
+    pub fn set_indexer_tls_probe_group(&self, v: Option<bool>) {
+        let encoded = match v {
+            None => PROBE_GROUP_UNKNOWN,
+            Some(true) => PROBE_GROUP_PQ,
+            Some(false) => PROBE_GROUP_CLASSICAL,
+        };
+        self.0
+            .indexer_tls_probe_group
+            .store(encoded, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The current address, if the mixnet client has connected at least once.
     ///
     /// A poisoned lock reads as `None`: the endpoint then reports "not yet
@@ -260,8 +279,15 @@ impl NymAddress {
     /// Same discipline as the address endpoint: this is CLIENT LIFECYCLE only.
     /// No queue depth, no admission counts, no txids — those would be an oracle
     /// for how many migrations are in flight, which is the anonymity-set size.
+    /// `indexer_tls_probe_group` is a peer property, from a probe on a random
+    /// timer that no wallet event starts.
     pub fn status_json(&self) -> serde_json::Value {
         use std::sync::atomic::Ordering;
+        let probe_group = match self.0.indexer_tls_probe_group.load(Ordering::Relaxed) {
+            PROBE_GROUP_PQ => serde_json::json!("X25519MLKEM768"),
+            PROBE_GROUP_CLASSICAL => serde_json::json!("classical"),
+            _ => serde_json::Value::Null,
+        };
         serde_json::json!({
             "mixnet_connected": self.0.connected.load(Ordering::Relaxed),
             "address_published": self.get().is_some(),
@@ -276,6 +302,7 @@ impl NymAddress {
             // replaced at least once. See the field's own comment: this is the
             // number that says the fleet is stale, and `client_deaths` is not.
             "address_generation": self.0.address_generation.load(Ordering::Relaxed),
+            "indexer_tls_probe_group": probe_group,
         })
     }
 }

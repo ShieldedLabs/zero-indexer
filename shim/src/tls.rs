@@ -36,11 +36,12 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use rustls::client::Resumption;
 use rustls::crypto::CryptoProvider;
 use rustls::server::ResolvesServerCert;
-use rustls::{ClientConfig, RootCertStore, ServerConfig};
+use rustls::{ClientConfig, NamedGroup, RootCertStore, ServerConfig};
 use rustls_acme::caches::NoCache;
 use rustls_acme::{is_tls_alpn_challenge, AcmeConfig};
 use rustls_pki_types::ServerName;
@@ -60,6 +61,9 @@ const ALPN_H2: &[u8] = b"h2";
 /// than failing cleanly.
 const ALPN_HTTP11: &[u8] = b"http/1.1";
 
+/// Deadline over one probe: TCP connect, handshake and shutdown.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// The provider every config here uses: `aws-lc-rs`, with X25519MLKEM768 first
 /// (the `prefer-post-quantum` feature).
 pub fn provider() -> CryptoProvider {
@@ -76,6 +80,20 @@ pub fn install_crypto_provider() -> Result<(), BoxError> {
     provider()
         .install_default()
         .map_err(|_| -> BoxError { "a rustls crypto provider was already installed".into() })
+}
+
+/// The post-quantum state of one probe round: `None` when zero handshakes
+/// completed, `Some(true)` when every one used X25519MLKEM768, `Some(false)`
+/// when any used another group.
+pub fn pq_state(groups: impl IntoIterator<Item = NamedGroup>) -> Option<bool> {
+    let mut any = false;
+    for group in groups {
+        if group != NamedGroup::X25519MLKEM768 {
+            return Some(false);
+        }
+        any = true;
+    }
+    any.then_some(true)
 }
 
 /// Server-side TLS: an ACME-managed certificate for the wallet-facing port.
@@ -303,6 +321,30 @@ impl BackendTls {
             .connector
             .connect(self.server_name.clone(), stream)
             .await?)
+    }
+
+    /// Handshake with `addr` and return the key exchange group it chose.
+    ///
+    /// The same connector as traffic, so the same ClientHello. Writes and logs
+    /// nothing; the probe task in `main` owns the result.
+    pub async fn probe(&self, addr: SocketAddr) -> Result<NamedGroup, BoxError> {
+        let handshake = async {
+            let stream = TcpStream::connect(addr).await?;
+            let mut tls = self.connect(addr, stream).await?;
+            let group = tls
+                .get_ref()
+                .1
+                .negotiated_key_exchange_group()
+                .map(|group| group.name())
+                .ok_or("the handshake reported no key exchange group")?;
+            let _ = tls.shutdown().await;
+            Ok(group)
+        };
+        tokio::time::timeout(PROBE_TIMEOUT, handshake)
+            .await
+            .map_err(|_| -> BoxError {
+                format!("TLS probe of {addr} exceeded {PROBE_TIMEOUT:?}").into()
+            })?
     }
 }
 

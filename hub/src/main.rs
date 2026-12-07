@@ -6,6 +6,7 @@
 //! share the queue and the tip, and nothing else.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -121,6 +122,10 @@ async fn main() -> Result<(), BoxError> {
     // one.
     let nym_address = server::NymAddress::unknown();
 
+    if chain.tls().is_some() {
+        tokio::spawn(probe_indexer_tls(chain.clone(), nym_address.clone()));
+    }
+
     // Shutdown is ORDERED, not merely broadcast. Everything that stops must stop
     // in one sequence: admission closes, then the cadence publishes what it
     // holds, then the process leaves. `shutdown_signal()` on its own gives every
@@ -218,6 +223,70 @@ async fn main() -> Result<(), BoxError> {
             result
         }
         result = &mut cadence => result.map_err(BoxError::from).and(Ok(())),
+    }
+}
+
+/// Probe every indexer's TLS key exchange group for the life of the process,
+/// and publish each round as `indexer_tls_probe_group` on `/nym-status`.
+///
+/// Zero-oracle: the first round runs at once, and each later one after a
+/// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
+/// runs and no wallet event starts one. Logs only when a round changes the
+/// stored value.
+async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddress) {
+    use futures_util::future::join_all;
+    use rand::Rng;
+
+    let Some(indexer_tls) = chain.tls() else {
+        return;
+    };
+    let mut stored: Option<bool> = None;
+    loop {
+        let endpoints = chain.endpoints();
+        let results = join_all(endpoints.iter().map(|addr| indexer_tls.probe(*addr))).await;
+        let state = tls::pq_state(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().ok().copied()),
+        );
+        nym_address.set_indexer_tls_probe_group(state);
+
+        if state != stored {
+            let dials = endpoints
+                .iter()
+                .zip(&results)
+                .map(|(addr, result)| match result {
+                    Ok(group) => format!("{addr} {group:?}"),
+                    Err(err) => format!("{addr} error: {err}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let server_name = indexer_tls.authority();
+            match state {
+                Some(true) => tracing::info!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: every handshake used X25519MLKEM768"
+                ),
+                Some(false) => tracing::warn!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: an indexer chose a CLASSICAL key exchange group"
+                ),
+                None => tracing::warn!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: zero handshakes completed"
+                ),
+            }
+            stored = state;
+        }
+
+        let wait = Duration::from_millis(rand::rng().random_range(60_000..=180_000));
+        tokio::time::sleep(wait).await;
     }
 }
 
