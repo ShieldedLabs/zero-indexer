@@ -8,6 +8,16 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- The hub keeps one verified entry per note. It refuses a transaction with
+  proofs to verify that spends an Orchard, Ironwood or Sapling note that a
+  verified entry it holds or relays also spends. The refusal is `rejected`,
+  and on the mixnet wire it has the code of `queue_full`. Each re-proof of a
+  note has a new bundle key, so before this change one note could fill proven
+  slots at the cost of one proof per copy. A burn releases the note. The rule
+  holds at each hub, and another hub can hold another copy.
+
 ### Fixed
 
 - Hub and shim deploys get their TLS certificate again. Caution enforces each
