@@ -127,6 +127,7 @@ pub struct MixnetStatus(std::sync::Arc<MixnetStatusInner>);
 const PROBE_GROUP_UNKNOWN: u8 = 0;
 const PROBE_GROUP_PQ: u8 = 1;
 const PROBE_GROUP_CLASSICAL: u8 = 2;
+const PROBE_GROUP_PLAINTEXT: u8 = 3;
 
 /// Wall-clock seconds since the epoch, saturating to 0 if the clock is before
 /// it. Only used by the temporary diagnostic block.
@@ -224,12 +225,21 @@ impl MixnetStatus {
             .store(encoded, Ordering::Relaxed);
     }
 
+    /// Mark the backend hop as plaintext. A config fact, set once at startup;
+    /// no probe runs on a plaintext hop, so nothing overwrites it.
+    pub fn set_backend_tls_plaintext(&self) {
+        self.0
+            .backend_tls_probe_group
+            .store(PROBE_GROUP_PLAINTEXT, Ordering::Relaxed);
+    }
+
     /// The status as the JSON the endpoint serves. Hand-rolled rather than
     /// pulling in serde_json for five scalars.
     pub fn to_json(&self) -> String {
         let probe_group = match self.0.backend_tls_probe_group.load(Ordering::Relaxed) {
             PROBE_GROUP_PQ => "\"X25519MLKEM768\"",
             PROBE_GROUP_CLASSICAL => "\"classical\"",
+            PROBE_GROUP_PLAINTEXT => "\"plaintext\"",
             _ => "null",
         };
         format!(
@@ -1222,6 +1232,12 @@ mod tests {
             .contains("\"backend_tls_probe_group\":\"classical\""));
         status.set_backend_tls_probe_group(None);
         assert_eq!(status.to_json(), before);
+
+        let plaintext = MixnetStatus::default();
+        plaintext.set_backend_tls_plaintext();
+        assert!(plaintext
+            .to_json()
+            .contains("\"backend_tls_probe_group\":\"plaintext\""));
     }
 
     /// The abandoned-waiter sweep, tested directly because the map is private

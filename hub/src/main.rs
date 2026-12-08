@@ -129,6 +129,8 @@ async fn main() -> Result<(), BoxError> {
 
     if chain.tls().is_some() {
         tokio::spawn(probe_indexer_tls(chain.clone(), nym_address.clone()));
+    } else {
+        nym_address.set_indexer_tls_plaintext();
     }
 
     // Shutdown is ORDERED, not merely broadcast. Everything that stops must stop
@@ -237,8 +239,8 @@ async fn main() -> Result<(), BoxError> {
 /// Zero-oracle: the first round runs at once, and each later one after a
 /// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
 /// runs and no wallet event starts one. Logs the first round, then only when
-/// a round changes the stored value. The value is `None` when any handshake
-/// fails.
+/// the outcome of an address changes. The value is classical when any
+/// completed handshake is classical, else `None` when any handshake fails.
 async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddress) {
     use futures_util::future::join_all;
     use rand::Rng;
@@ -246,8 +248,10 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
     let Some(indexer_tls) = chain.tls() else {
         return;
     };
-    // `None` until the first round, so the first round always logs.
-    let mut stored: Option<Option<bool>> = None;
+    // `None` until the first round, so the first round always logs. Holds each
+    // address with its group, or `None` for a failed handshake; error text varies
+    // between rounds, so it stays out of the comparison.
+    let mut stored: Option<Vec<(std::net::SocketAddr, Option<rustls::NamedGroup>)>> = None;
     loop {
         let endpoints = chain.endpoints();
         let results = join_all(endpoints.iter().map(|addr| indexer_tls.probe(*addr))).await;
@@ -264,7 +268,12 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
         };
         nym_address.set_indexer_tls_probe_group(state);
 
-        if stored != Some(state) {
+        let outcomes: Vec<_> = endpoints
+            .iter()
+            .zip(&results)
+            .map(|(addr, result)| (*addr, result.as_ref().ok().copied()))
+            .collect();
+        if stored.as_ref() != Some(&outcomes) {
             let dials = endpoints
                 .iter()
                 .zip(&results)
@@ -295,7 +304,7 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
                     "indexer TLS probe: a handshake failed, so the group is unknown"
                 ),
             }
-            stored = Some(state);
+            stored = Some(outcomes);
         }
 
         let wait = Duration::from_millis(rand::rng().random_range(60_000..=180_000));

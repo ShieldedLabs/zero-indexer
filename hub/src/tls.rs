@@ -111,6 +111,9 @@ impl IndexerTls {
             .with_no_client_auth();
         // The default store keeps each server's group as a key-share hint, so
         // one classical ServerHello would make every later offer classical.
+        // Cost: `ChainClient` dials per RPC, so each call is a full handshake.
+        // shortcut: no PSK resumption; if the cost matters, use a custom
+        // `ClientSessionStore` whose `set_kx_hint` does nothing.
         config.resumption = Resumption::disabled();
         config.alpn_protocols = vec![ALPN_H2.to_vec()];
 

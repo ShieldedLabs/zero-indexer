@@ -158,13 +158,16 @@ struct NymState {
     /// nobody working on it at all, which no other field can express.
     driver_exited: std::sync::atomic::AtomicBool,
     /// The latest indexer TLS probe round: 0 = unknown, 1 = X25519MLKEM768,
-    /// 2 = a classical group. Written by the probe task in `main` only.
+    /// 2 = a classical group, 3 = the hop has no TLS. The probe task in `main`
+    /// writes 0 to 2; `main` writes 3 once when the hop has no TLS, and then no
+    /// probe runs.
     indexer_tls_probe_group: std::sync::atomic::AtomicU8,
 }
 
 const PROBE_GROUP_UNKNOWN: u8 = 0;
 const PROBE_GROUP_PQ: u8 = 1;
 const PROBE_GROUP_CLASSICAL: u8 = 2;
+const PROBE_GROUP_PLAINTEXT: u8 = 3;
 
 impl NymAddress {
     /// A handle with no address yet.
@@ -266,6 +269,13 @@ impl NymAddress {
             .store(encoded, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Mark the indexer hop as plaintext. A config fact, set once at startup.
+    pub fn set_indexer_tls_plaintext(&self) {
+        self.0
+            .indexer_tls_probe_group
+            .store(PROBE_GROUP_PLAINTEXT, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// The current address, if the mixnet client has connected at least once.
     ///
     /// A poisoned lock reads as `None`: the endpoint then reports "not yet
@@ -286,6 +296,7 @@ impl NymAddress {
         let probe_group = match self.0.indexer_tls_probe_group.load(Ordering::Relaxed) {
             PROBE_GROUP_PQ => serde_json::json!("X25519MLKEM768"),
             PROBE_GROUP_CLASSICAL => serde_json::json!("classical"),
+            PROBE_GROUP_PLAINTEXT => serde_json::json!("plaintext"),
             _ => serde_json::Value::Null,
         };
         serde_json::json!({
@@ -936,6 +947,10 @@ mod tests {
         assert_eq!(field(&status), serde_json::json!("classical"));
         status.set_indexer_tls_probe_group(None);
         assert_eq!(field(&status), serde_json::Value::Null);
+
+        let plaintext = NymAddress::unknown();
+        plaintext.set_indexer_tls_plaintext();
+        assert_eq!(field(&plaintext), serde_json::json!("plaintext"));
     }
 
     #[tokio::test]

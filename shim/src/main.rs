@@ -118,6 +118,8 @@ async fn main() -> Result<(), BoxError> {
             server_name,
             mixnet_status.clone(),
         ));
+    } else {
+        mixnet_status.set_backend_tls_plaintext();
     }
 
     let selection = config.hub_selection().map_err(|err| err.to_string())?;

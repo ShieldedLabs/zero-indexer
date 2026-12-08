@@ -433,10 +433,16 @@ check_tls_probe_group() {  # check_tls_probe_group LABEL URL FIELD
     '"classical"')
       fail "$1" "$CODE, $3=classical, ${SECS}s"
       note "the peer negotiated a classical key exchange group in the latest probe round; the probe log line names the address" ;;
+    '"plaintext"')
+      pass "$1" "$CODE, $3=plaintext, ${SECS}s"
+      note "the hop has no TLS, so the probe has no key exchange to check" ;;
     null)
       fail "$1" "$CODE, $3=null, ${SECS}s"
-      note "the latest probe round completed zero handshakes, or the hop has no TLS"
-      note "wait 3 minutes and run again; do not restart" ;;
+      case $1 in
+        hub:*) note "a probe handshake failed in the latest round, and none completed classical" ;;
+        *) note "the latest probe handshake failed" ;;
+      esac
+      note "wait 190 s and run again; do not restart" ;;
     *)
       fail "$1" "$CODE, $3=<absent>, ${SECS}s ${CURL_ERR}"
       note "the build is older than the TLS probe; body: $(excerpt "$BODY")" ;;

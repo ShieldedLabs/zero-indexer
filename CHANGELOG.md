@@ -21,7 +21,8 @@ changelog under `zero-indexer`.
   default.
 - New `/nym-status` fields: `indexer_tls_probe_group` (hub) and
   `backend_tls_probe_group` (shim). Each holds the key exchange group of the
-  latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`. A
+  latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`, or
+  `"plaintext"` when the hop has no TLS. A
   probe runs at startup, then at a random time from 60 s to 180 s after the
   last one.
 
