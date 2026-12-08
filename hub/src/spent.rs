@@ -119,6 +119,15 @@ fn held(nullifier: &[u8; 32]) -> Held {
     Held::from_le_bytes(prefix)
 }
 
+/// The bytes of a pinned nullifier file: each nullifier in the [`Held`] form,
+/// sorted ascending, with duplicates removed, 16 bytes each, with no header.
+pub fn encode_pinned(nullifiers: impl IntoIterator<Item = [u8; 32]>) -> Vec<u8> {
+    let mut held: Vec<Held> = nullifiers.into_iter().map(|nf| held(&nf)).collect();
+    held.sort_unstable();
+    held.dedup();
+    held.iter().flat_map(|value| value.to_le_bytes()).collect()
+}
+
 /// The first height whose Orchard proofs verify under the hub's key, and the
 /// start of the live read. The Sapling backfill reads the blocks below it.
 pub fn sync_from(network: Network) -> u32 {
@@ -872,6 +881,24 @@ mod tests {
             !set.any_revealed(&[nf(2)], 101),
             "the second indexer never reported it"
         );
+    }
+
+    #[test]
+    fn the_pinned_encoding_sorts_dedups_and_writes_the_held_form() {
+        let mut high = [0; 32];
+        high[15] = 1; // The most significant byte of the little-endian prefix.
+        let mut low = [0xff; 32];
+        low[15] = 0;
+        let bytes = encode_pinned([high, low, high]);
+        assert_eq!(bytes.len(), 32, "the duplicate is removed");
+        assert_eq!(bytes[..16], low[..16], "the smaller value is first");
+        assert_eq!(bytes[16..], high[..16], "each entry is the 16-byte prefix");
+        assert_eq!(
+            bytes,
+            encode_pinned([low, high]),
+            "each input order gives the same bytes"
+        );
+        assert!(encode_pinned([]).is_empty());
     }
 
     #[test]
