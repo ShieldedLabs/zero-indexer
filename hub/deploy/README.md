@@ -43,7 +43,7 @@ other.
   does.
 - Everything else (StageX bases, `SOURCE_DATE_EPOCH=1`, `codegen-units=1`,
   `crt-static`, `--build-id=none`, committed lockfile, no BuildKit cache mounts,
-  no TLS stack, no rocksdb, no `libzcash_script`) is identical to the shim.
+  rustls on `aws-lc-rs` for the indexer hop, no rocksdb, no `libzcash_script`) is identical to the shim.
 
 ## Determinism ingredients (re-baseline the hash when any change)
 

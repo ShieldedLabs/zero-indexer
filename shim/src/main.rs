@@ -13,11 +13,13 @@ use zero_indexer_shim::config::{Config, HubSelection};
 use zero_indexer_shim::hub::HubClient;
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::proxy::Backend;
-use zero_indexer_shim::tls::{BackendTls, ServerTls};
+use zero_indexer_shim::tls::{self, BackendTls, ServerTls};
 use zero_indexer_shim::BoxError;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    tls::install_crypto_provider()?;
+
     // `info` deliberately does NOT include the per-request `zis::proxy` line:
     // that line names the method each wallet called, which is a metadata source
     // this component exists to deny the operator, and it would live in a log
@@ -42,13 +44,14 @@ async fn main() -> Result<(), BoxError> {
         tls: backend_tls,
     };
 
-    let server_tls = config.tls_domain.as_deref().map(|domain| {
-        Arc::new(ServerTls::start(
-            domain,
-            config.tls_email.as_deref(),
-            config.tls_production,
-        ))
-    });
+    let server_tls = config
+        .tls_domain
+        .as_deref()
+        .map(|domain| {
+            ServerTls::start(domain, config.tls_email.as_deref(), config.tls_production)
+                .map(Arc::new)
+        })
+        .transpose()?;
 
     // Bind before serving so EADDRINUSE / EACCES is a startup failure the
     // operator sees, not a silent death inside a spawned task.
@@ -107,6 +110,17 @@ async fn main() -> Result<(), BoxError> {
              and a last-reply timestamp, which together can time migrations. Turn it off."
         );
         mixnet_status.enable_diag();
+    }
+
+    if let (Some(tls), Some(server_name)) = (backend.tls.clone(), config.backend_tls.clone()) {
+        tokio::spawn(probe_backend_tls(
+            tls,
+            backend.addr,
+            server_name,
+            mixnet_status.clone(),
+        ));
+    } else {
+        mixnet_status.set_backend_tls_plaintext();
     }
 
     let selection = config.hub_selection().map_err(|err| err.to_string())?;
@@ -250,6 +264,61 @@ async fn shutdown() {
     tokio::select! {
         _ = ctrl_c => {}
         _ = terminate => {}
+    }
+}
+
+/// Probe the backend's TLS key exchange group for the life of the process, and
+/// publish each round as `backend_tls_probe_group` on `/nym-status`.
+///
+/// Zero-oracle: the first round runs at once, and each later one after a
+/// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
+/// runs and no wallet event starts one. Logs the first round, then only when
+/// a round changes the stored value.
+async fn probe_backend_tls(
+    backend_tls: BackendTls,
+    addr: std::net::SocketAddr,
+    server_name: String,
+    status: zero_indexer_shim::nym::MixnetStatus,
+) {
+    use rand::Rng;
+
+    // `None` until the first round, so the first round always logs.
+    let mut stored: Option<Option<bool>> = None;
+    loop {
+        let result = backend_tls.probe(addr).await;
+        let state = tls::pq_state(result.as_ref().ok().copied());
+        status.set_backend_tls_probe_group(state);
+
+        if stored != Some(state) {
+            let dials = match &result {
+                Ok(group) => format!("{addr} {group:?}"),
+                Err(err) => format!("{addr} error: {err}"),
+            };
+            match state {
+                Some(true) => tracing::info!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: the handshake used X25519MLKEM768"
+                ),
+                Some(false) => tracing::warn!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: the backend chose a CLASSICAL key exchange group"
+                ),
+                None => tracing::warn!(
+                    hop = "shim to backend",
+                    server_name,
+                    dials,
+                    "backend TLS probe: zero handshakes completed"
+                ),
+            }
+            stored = Some(state);
+        }
+
+        let wait = std::time::Duration::from_millis(rand::thread_rng().gen_range(60_000..=180_000));
+        tokio::time::sleep(wait).await;
     }
 }
 

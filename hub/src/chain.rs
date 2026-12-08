@@ -268,6 +268,12 @@ impl ChainClient {
         &self.endpoints
     }
 
+    /// The TLS client every call uses, for the TLS probe task. `None` on a
+    /// plaintext chain.
+    pub fn tls(&self) -> Option<&Arc<IndexerTls>> {
+        self.tls.as_ref()
+    }
+
     /// One endpoint's best-chain height.
     pub async fn tip_height_of(&self, addr: SocketAddr) -> Result<u32, BoxError> {
         let info: LightdInfo = self.unary(addr, GET_LIGHTD_INFO, Empty {}).await?;
