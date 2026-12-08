@@ -9,7 +9,7 @@ Report vulnerabilities in `zero-indexer` through the Shielded Labs security disc
 3. Shielded Labs moves you into a private group with the relevant people. Disclose the details there.
 4. Shielded Labs then removes you from the waiting room.
 
-Keep vulnerability details out of public issues, pull requests and discussions.
+Keep vulnerability details out of public issues, pull requests and discussions until Shielded Labs agrees to disclosure.
 
 ## Scope
 
@@ -24,9 +24,10 @@ Out of scope:
 
 - Wallet-local concerns. In the [wallet app threat model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html), these belong to the wallet. Report them to the wallet's maintainers.
 - Third-party indexers, including the indexer behind a shim. Report these to their maintainers.
+- The other out-of-scope items in the [disclosure policy](./DISCLOSURE-POLICY.md#out-of-scope), for example volumetric denial of service.
 
-The threat model and the known limitations are in [`THREAT-MODEL.md`](./THREAT-MODEL.md).
+[`THREAT-MODEL.md`](./THREAT-MODEL.md) has the threat model and the known limitations.
 
 ## Embargo and response times
 
-The embargo length, response times, safe harbor, and trading blackout are in the [Shielded Labs security disclosure policy](./DISCLOSURE-POLICY.md) in this repository.
+The [Shielded Labs security disclosure policy](./DISCLOSURE-POLICY.md) has the embargo length, response times, safe harbor and trading blackout.

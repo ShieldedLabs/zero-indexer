@@ -1,115 +1,90 @@
 # Open questions: cross-party review agenda
 
-Working document, deliberately kept out of
-[`README.md`](./README.md). That is written for indexer operators and for Zcash
-technologists reviewing the architecture; this is an internal agenda of
-questions for named people at Caution.
-
-Where an item is settled, the answer belongs in [`README.md`](./README.md) and this file should
-lose the entry rather than keep both.
-
-The [shim and hub](README.md) designs are settled enough to build. What remains are cross-party items to close: platform unknowns for Caution (Anton), and a security-model checklist for Taylor and Zooko. Where the [architecture](README.md) or [trust](README.md) chapters own a mechanism, this chapter states the question and cross-links rather than restating it.
-
-**The gate moved.** The threat-model doc was once the dependency that had to land before code was written. The shim and hub now ship as attested enclaves ([roadmap](README.md)), so the question is no longer *may we build this* but *may we rely on these claims*. The list below is that second gate, read against running code.
+This file is an internal agenda. It has platform questions for Caution (Anton), design confirmations for Zooko and Nate, and a security-model checklist for Taylor and Zooko. When a question is settled, put the answer in the document that owns the subject, and remove the question from this file. [`THREAT-MODEL.md`](./THREAT-MODEL.md) owns what is protected. The [README](./README.md) owns the design and its status.
 
 ## Open questions for Caution (Anton)
 
-### 1. TLS termination (resolved)
+### 1. STEVE wire form over Nym
 
-The wallet's TLS terminates inside the shim enclave. The platform default terminated it parent-side, which would have broken operator-blindness for exactly the naive TLS wallets the shim exists to protect; Caution shipped in-enclave termination on 2026-08-05 and it is verified end to end (see [components](README.md)).
+STEVE is planned for the shim-to-hub channel only. Over Nym, each side's `nym-sdk` client sends fixed-size `SubmitV1` and `AckV1` frames as anonymous messages with reply SURBs. No TCP tunnel or h2 session runs over the mixnet.
 
-### 2. STEVE wire form over Nym
+**The question for Anton:** does a STEVE session wrap these fixed-size frames as records under the session key? Or must STEVE own the transport?
 
-[STEVE](README.md) is used only on the shim-to-hub channel. The transport question this section used to ask is now answered by the shipped code: there is no TCP tunnel and no h2 session over the mixnet. Each side's linked `nym-sdk` client sends fixed-size `SubmitV1` / `AckV1` frames as anonymous messages with reply SURBs (see [components](README.md)). What remains open is only whether STEVE wraps those frames, and how.
+### 2. STEVE: mutual or one-way?
 
-**The question for Anton:** does a STEVE session wrap our fixed-size frames as records under the session key, or does STEVE expect to own the transport itself?
+One-way STEVE is the default: the shim verifies the hub, extracts its key, and derives a session key. That is sufficient for privacy. Mutual STEVE raises the cost of abuse. But it couples every shim to attestation provisioning, and it makes it harder to add a new operator. One-way STEVE, rate limits and the hub's own checks already bound garbage.
 
-### 3. STEVE: mutual or one-way?
+**The question for Anton:** must the hub also verify the shim (mutual STEVE, to gate abuse)? Or must the hub accept from anyone, with rate limits (one-way)?
 
-STEVE is **one-way** by default: the shim verifies the hub, extracts its key, and derives a session key ([trust](README.md)). That is enough for privacy. Mutual STEVE would raise the abuse bar but couple every shim to attestation provisioning and complicate onboarding a new operator, and one-way plus rate-limiting plus the hub's own re-validation already bounds garbage.
+### 3. Egress by gateway identity
 
-**The question for Anton:** should the hub also verify the shim (mutual STEVE, to gate abuse), or accept from anyone with rate-limiting (one-way)?
+The hub serves its Nym address at `GET /nym-address`, and both sides take a gateway list. `request_gateway` takes the gateway's identity. A locked egress allowlist uses IP addresses. A mismatch between the two fails closed inside an enclave that has no console. The shim rotates through its gateways, so the allowlist must cover every gateway in the list.
 
-### 4. Mixnet transport in an attested enclave (resolved, with one residual)
+**The question for Anton:** can egress be allowlisted by gateway identity? If not, can a supported tool resolve a pinned gateway's address at deploy time? Then the allowlist and the pin stay in step.
 
-Both blockers this section used to name are closed, which is what let the transport deploy. Address publication: the hub serves its Nym address at `GET /nym-address`, and the identity now survives a client rebuild rather than being minted fresh each time. Gateway pinning: both sides accept a gateway list and the shim rotates through it on rebuild, which was the real lever, since the throughput constraint turned out to be gateway **backpressure** rather than any credential limit.
+### 4. Zero ingress and attestation delivery
 
-One operational residual, and it is a genuine platform question. `request_gateway` takes the gateway's **identity**, while a locked egress allowlist is written in terms of its **IP**. The two are different namespaces, a mismatch fails closed inside an enclave with no console to debug it from, and because the shim rotates, an allowlist has to cover every gateway it might rotate onto rather than one.
+At this time, `/attestation` is public on the shim and on the hub. The shim relays it to the platform's `bootproofd`. An [auditor](./AUDITING.md) fetches it over HTTPS. A hub with zero ingress listens on nothing public and is reachable only over Nym. Such a hub cannot also serve a public `/attestation` behind the platform's Caddy. Thus the platform must suppress its public `/attestation` and Caddy, or deliver the attestation inline over Nym, with or near the STEVE handshake. Inline delivery needs a defined path for auditors and for the shim's STEVE check.
 
-**The question for Anton:** can egress be allowlisted by gateway identity rather than by IP, or is there a supported way to resolve a pinned gateway's address at deploy time so the allowlist and the pin cannot drift apart?
+**The question for Anton:** can the platform suppress the public `/attestation` and Caddy for a service with zero ingress? If so, what is the supported way to deliver the attestation over Nym to the shim and to independent auditors?
 
-### 5. Zero-ingress and attestation delivery
+### 5. The Rust STEVE SDK timeline
 
-Today the `/attestation` endpoint is public on both shim and hub. On the shim it is now shim-served: the router claims the path and relays to the platform's `bootproofd` rather than forwarding it to the operator's indexer. That is what an [auditor](AUDITING.md) fetches over HTTPS to verify an endpoint. But a hub ideally wants to be **zero-ingress**: nothing listening on the public internet, reachable only over Nym, presenting no public attack surface and leaking nothing about its location. Those goals collide: a true zero-inbound service cannot also serve a public `/attestation` behind a platform Caddy. So either the platform suppresses its public `/attestation` and Caddy, or the attestation is **delivered inline over Nym** (as part of, or alongside, the STEVE handshake). If it moves to Nym, the auditor and the shim's own STEVE check need that alternate delivery path defined.
+STEVE has a JavaScript SDK. The Rust SDK is in development. The shim's hub-channel client and the hub's STEVE server both need the handshake in Rust. These are the options:
 
-**The question for Anton:** can the platform suppress the public `/attestation` and Caddy for a true zero-inbound service, and if so, what is the supported way to deliver the attestation (inline over Nym) to the shim and to independent auditors?
+- Wait for the Rust SDK.
+- Implement the handshake from its standard primitives.
+- Use RA-TLS for the attested channel if STEVE is not ready in time.
 
-### 6. The Rust STEVE SDK timeline
+**The question for Anton:** what is the Rust STEVE SDK timeline? Which of the three options do you recommend?
 
-STEVE's JS SDK ships today; the **Rust SDK is still in development** (see [trust](README.md)). Both endpoints we are building need the handshake in Rust: the shim's hub-channel client and the hub's STEVE server. Three paths:
+### 6. Keymaker quorum walkthrough
 
-- **Wait for the Rust SDK** and integrate it directly.
-- **Implement the handshake ourselves** from the standard primitives documented in [trust](README.md).
-- **An RA-TLS fallback** for the attested channel if STEVE itself is not ready in time.
+All shims encrypt to one shared hub key. An M-of-N keymaker quorum across the consortium organizations (Caution, Nym, Shielded Labs, ZF) keeps and restores that key. The quorum is designed and still to be built. The open item is operational: how the shared key gets to more than one attested hub instance, so that any hub can decrypt for failover. A second item is how the key comes back after a cold boot or an upgrade. A KMS seal to the PCRs does not survive an upgrade.
 
-**The question for Anton:** what is the Rust STEVE SDK timeline, and do you recommend we wait for it, implement the handshake directly now, or use an RA-TLS fallback?
+**The question for Anton:** how does the quorum give the shared hub key to N attested instances? How does the key come back after boots and upgrades?
 
-### 7. Keymaker quorum walkthrough
+### 7. Which PCR measures which layer
 
-The single shared hub key that all shims encrypt to, and that makes hub failover clean, is persisted and reconstituted by the **keymaker / locksmith M-of-N quorum** across the consortium orgs (Caution, Nym, Shielded Labs, ZF). The mechanism, and its separation from STEVE, is documented in [trust](README.md). The open item is operational, not conceptual: a concrete walkthrough of how the single shared key is **provisioned to multiple attested hub instances** (so any hub can decrypt for failover) and **reconstituted across cold boots and upgrades** on the managed platform, which beats KMS-seal-to-PCR precisely because it survives an upgrade.
+The hub and the shim are different binaries. They gave byte-identical PCR2 values, and their PCR0 and PCR1 values followed the application. This is an observation from two applications. It is not a confirmed mapping. Caution's Caddy server is outside `EXPECTED_SHA256`, and the PCR that measures it is unknown.
 
-**The question for Anton:** walk us through provisioning the shared hub key to N attested instances and reconstituting it across boots and upgrades via the quorum.
+**The question for Anton:** which layer does each PCR measure, and which PCR measures Caddy?
 
-### Companion questions for Zooko and Nate
+## Design confirmations for Zooko and Nate
 
-Design confirmations rather than platform unknowns; they live with the component that owns them, so they are cross-linked, not restated:
-
-- **Publish path:** the hub broadcasts through an **indexer's `CompactTxStreamer` over TLS** (not node JSON-RPC). Open: the fan-out breadth (one indexer versus several, or direct Zcash P2P `tx` to many peers for a larger relay set) and clearnet versus over Nym for the hub's own egress (see [components](README.md)).
-- **Batch density versus failover:** confirm primary-hub preference (converge for density, fail over only on outage) over spreading shims across hubs (see [trust](README.md)).
-- **Hub re-validation (resolved to telemetry-only):** the hub re-parses so a disagreement with the shim is visible, and never drops on that basis. Reasoning in [components](README.md).
-- **Flush cadence and safety margin:** confirm the sixty-block flush and the twelve-block mining margin against real wallet expiry windows aligned in ZIP 218 (see [the hub](README.md)).
-- **JSON-RPC front-ends:** the shim intercepts only gRPC `SendTransaction`, so a migration submitted through a JSON-RPC `sendrawtransaction` front-end would bypass classification and leak. Wallets use gRPC, so this is out of near-term scope; confirm no operator front-ends migrations via JSON-RPC (see [components](README.md)).
-
-### Hosting and funding
-
-A practical open item, separate from the technical unknowns: who hosts and funds the hubs at launch. Caution may cover a demo window; Shielded Labs may subsidize operators or run a donation drive; Nym (or Nym's Coastline) may run the hub component. Launch logistics, not a design blocker.
+- **Publish path.** The hub publishes each transaction to every configured indexer, through `CompactTxStreamer` `SendTransaction` over TLS. Open: must the hub also send direct Zcash P2P `tx` messages to many peers? Must the hub's own egress go over clearnet or over Nym?
+- **Flush cadence and margins.** Confirm the 60-block flush (`FLUSH_INTERVAL_BLOCKS`), the 12-block mining margin (`MINING_MARGIN`) and the 18-block delivery lag (`MAX_DELIVERY_LAG`). Check them against real wallet expiry values (`MIN_WALLET_EXPIRY`, 120 blocks), real mining latency and the measured mixnet round trip.
+- **JSON-RPC front ends.** The shim intercepts only gRPC `SendTransaction`. A migration sent through a JSON-RPC `sendrawtransaction` front end skips classification and leaks. Wallets use gRPC, so this is outside the near-term scope. Confirm that no operator sends migrations through JSON-RPC.
+- **Hosting and funding.** Who hosts and funds the hubs at launch? Caution can cover a demo window. Shielded Labs can subsidize operators or run a donation drive. Nym can run the hub component. This is launch logistics, and it does not block the design.
 
 ## For review by Taylor and Zooko
 
-The security-relevant claims that need expert review before we rely on them. A living checklist, not a finished argument, aimed at the **security model**; the platform questions above are Caution's.
+These security claims need expert review before we rely on them.
 
 ### The attested edge
 
-- **Verifiable no-IP-logging (protection 2).** Is the framing ("removes the passive, default leak, not a guarantee against an active operator") fair and correctly bounded? See [the problem](README.md).
-- **The network-layer residual.** On Nitro the parent host still sees the wallet's source IP at the TCP layer, so whoever runs it (Caution on a managed app, the operator in BYOC) can packet-capture and timing-correlate to re-link IP to query. Is that the correct and complete residual, or are there other cross-layer re-linking paths we are missing?
-- **Tamper-proof front-end.** We claim attestation plus Certificate Transparency lets a wallet or auditor verify it is talking to the real attested shim, not an impostor or a modified front-end. Does the CT check fully close cert substitution for the drop-in URL?
-- **~~Reproducible-attestation gap (PCR0/PCR1).~~ CLOSED 2026-08-17, and the earlier framing was backwards.** All three PCRs reproduce: hub-6 and shim-9 both verified `PASSED` from fresh public clones with the build cache cleared, including the TLS certificate binding. The old entry said the application's measurement was PCR2 and that PCR2 "carries the weight"; measured 2026-08-14 the opposite holds -- hub and shim, two entirely different binaries, produced byte-identical PCR2 (`21b9efbc...`) while PCR0/PCR1 tracked the application. PCR2 does not identify the code, so a PCR2-only acceptance would prove only that *some* Caution enclave is running. Require all three (OPERATORS.md).
-- **Which PCR index measures which layer (for Caution).** The above is an empirical observation from two applications, not a confirmed mapping. Worth one question to Caution so the trust documentation can state it rather than infer it.
+- **The threat model.** Are the protected and not-protected lists in [`THREAT-MODEL.md`](./THREAT-MODEL.md) correct and complete? On Nitro the parent host sees the wallet's source IP and can correlate timing. Are there other cross-layer paths that link an IP address to a query?
+- **Certificate substitution.** Attestation and Certificate Transparency let an auditor check that a domain serves the attested shim. Do the CT logs fully close certificate substitution for the drop-in URL? (See review finding M3.)
+- **TEE hardening.** The design assumes that the enclave resists state rollback and the observation of memory access patterns. Are both achievable on Nitro? What is the residual exposure if not?
 
 ### The migration path
 
-- **The honest residual.** The operator learns *that* a client migrated (the one request not forwarded to its lwd), not the amount. Is that the complete residual, and are shim-side batching and shim-to-hub cover traffic correctly rejected as mitigations?
-- **Anonymity set = the cross-operator batch.** At low migration volume a batch can be size 1 (no anonymity), and the 2026-08-11 mainnet run classified and published a real wallet-built migration but at batch size one, so it validated the mechanics and content privacy rather than the anonymity set. Is hub-generated cover traffic the right (and only) backstop, and what batch size is "enough"? See [trust](README.md).
-- **The classifier, and what the proof of concept settled.** `is_orchard_touching` is now a pure function over the vendored `zebra-chain` parser, and fail-safe for privacy is implemented rather than proposed: every body the shim cannot read cleanly routes to the migration arm, each case pinned by a test ([components](README.md) has the set). **Left open:** is that set complete, and does treating every unreadable body as a migration stay right now that diversion is destructive rather than a log line?
-- **The classifier predicate (resolved).** Presence only: `is_orchard_touching(tx) := tx.has_orchard_shielded_data()`, with the value balance logged as evidence and gating nothing. Zooko's ruling; the closed-pool argument, the superseded `> 0` predicate it replaced, and the measured cost of the widening are all in [components](README.md). The consequence to accept: the batched class is wider than *migrations*, so an Orchard deshield is delayed by a flush window too.
-- **Compressed `SendTransaction`: policy conflict.** A compressed body never reaches the parser and lands in the fail-safe arm; because compression is negotiated, the shim normalizes the indexer's advertised `grpc-accept-encoding` back to `identity` (see [components](README.md) for the lever this denies the operator). **Is normalizing right, or should the shim strip the header and refuse a compressed `SendTransaction` outright?** The cost of a fail-safe is only a delay: the hub still broadcasts a false-positive rather than rejecting it, since hub re-validation is telemetry-only (resolved above).
-- **The interception set: is the backend survey complete?** The shim intercepts on path alone and must stay a superset of every backend's routing predicate; a fail-open bug of exactly that shape was found in the PoC and fixed (see [components](README.md)). The known residual is percent-decoding: the shim compares the path as received, so a backend that decoded before matching would route a request the shim passes through. Neither tonic nor lightwalletd does, but the survey covers only the backends we checked.
-- **Expiry.** Is the flush budget ([components](README.md) has the arithmetic and the wallet expiry values) sound against real mining latency, and is the delivery-lag allowance right given the mixnet's measured round trip?
+- **Anonymity set.** The anonymity set is the cross-operator batch. At low volume a batch holds one transaction, so there is no anonymity. The 2026-08-11 mainnet run tested the mechanics and content privacy at a batch size of one. Is hub-generated cover traffic the correct backstop, and what batch size is sufficient?
+- **The fail-safe set.** With a hub, the shim diverts bytes it cannot parse. It refuses an unknown consensus branch, a retired format (V1 to V4) and an empty body. It fails closed on a body it cannot read cleanly, for example a compressed one. Is this set complete? Is it correct to divert unparseable bytes now that diversion holds them for a flush window?
+- **The interception set.** The shim intercepts on the gRPC path alone. Its set must contain every backend's routing predicate. One known residual is percent-decoding: the shim compares the path as received. A backend that decodes before it matches can route a request that the shim passes through. tonic and lightwalletd do not decode. The survey covers only the backends we checked.
 
 ### Trust and transport
 
-- **STEVE.** One-way, X25519 ECDH plus an Ed25519 signature, HKDF-SHA256, CBOR and AES-256-GCM. Is that understanding right? See [trust](README.md). (Mutual versus one-way is question 3 above.)
-- **The trust root.** V2 privacy trusts AWS and the hardware, not math. Is the TEE-now-PIR-later (defense-in-depth, distinct failure modes) posture the right long-term answer? See [trust](README.md) and [roadmap](README.md).
-- **Nym.** A 5-hop mixnet for the shim-to-hub path, with STEVE only shim-to-hub and wallet-to-shim being plain TLS terminating in the enclave. Any transport assumptions to challenge?
+- **STEVE.** Our understanding: one-way, X25519 ECDH with an Ed25519 signature, HKDF-SHA256, CBOR and AES-256-GCM. Is that correct? (Mutual or one-way is question 2.)
+- **The trust root.** Privacy at this time depends on AWS and the hardware. Is the plan of a TEE now and PIR later, with different failure modes, the correct long-term answer?
+- **Nym.** Nym carries the shim-to-hub hop through a 5-hop mixnet. The wallet-to-shim hop is plain TLS that ends in the enclave. Which transport assumptions need a challenge?
 
-### Detection design and the wallet requirement
+### Wallet requirements and accepted limits
 
-- **Wallet anchor/expiry alignment.** The protection requires ZIP-318-like wallets to choose identical anchors and expiry heights within a migration epoch; a latest-anchor wallet is re-linkable via the anchor (see [the problem](README.md)). Confirm with wallet authors, and align the hub's batch granularity to how wallets pick anchors and expiries.
-- **TEE hardening.** The design assumes the enclave resists state rollback (rewind/replay) and memory-access-pattern observation. Both are open hardening items: are they achievable on the target platform, and what is the residual exposure if not?
-- **The `zec.rocks` certificate.** Its existing TLS cert is valid through October, so the scheme is ineffective for that domain until then without a fresh domain or key revocation (and wallets that check revocation). Decide the domain / revocation path.
-- **Accepted non-defenses.** Active wallet-tagging (a false chain or hold-back forcing identifiable anchors) and the transaction-size side channel (a distinctive migration size re-links via TLS ciphertext length) are out of scope by design. Confirm these are acceptable, or scope mitigations.
-- **Operator-error alarms.** Losing TEE state or an accidental certificate renewal is indistinguishable from an attack and will be announced as one. Confirm operators accept this and can run carefully (auto-renewal disabled, enclave state guarded).
+- **Anchor and expiry alignment.** The protection needs wallets that choose identical anchors and expiry heights within a migration epoch, as in ZIP 318. The anchor of a wallet that uses the latest anchor links its transaction. Confirm this with wallet authors, and align the hub's batch granularity with how wallets pick anchors and expiries.
+- **Accepted limits.** Two attacks are out of scope by design: active wallet tagging (a false chain or a hold-back that forces an identifiable anchor), and the transaction-size side channel. Are these acceptable, or do they need mitigations?
+- **Operator errors.** A lost enclave state or an accidental certificate renewal looks the same as an attack, and gets reported as one. Confirm that operators accept this and can operate carefully, with auto-renewal off and the enclave state guarded.
 
 ### Coverage against the wallet threat model
 
-We claim zero-indexer targets the **server-side and network-metadata** concerns in Taylor's [wallet app threat model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html), specifically the surveilling-lightwalletd and compromised-lightwalletd adversaries, and not the wallet-app-local concerns (key and seed storage, memo integrity, dust resilience, wallet fingerprinting, supply chain), which the model itself lists as the wallet's to address. Is that boundary drawn correctly?
+zero-indexer targets the server-side and network-metadata concerns in Taylor's [wallet app threat model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html): the surveilling lightwalletd and the compromised lightwalletd. The wallet-local concerns stay with the wallet, as that model states: key and seed storage, memo integrity, dust resilience, wallet fingerprinting and the supply chain. Is that boundary correct?

@@ -1,139 +1,112 @@
-# Taylor Hornby review — status of all 42 findings
+# Taylor Hornby review: status of all 42 findings
 
-This tracker comes from the zero repository. Its commit hashes refer to zero.
+This file has one row for each high and medium finding in Taylor Hornby's review. Each row has the name of the finding file in the review deliverable `zeronym-22aa9851caf68-high-medium/`. The deliverable is outside this repository. The status is checked against `origin/main` at `4a31cea`. Commit hashes are in this repository.
 
-Tracking table. One row per finding, named by its file in the review deliverable
-`zeronym-22aa9851caf68-high-medium/`, which lives outside this repository.
-Assessed against `origin/main` @ `7edc373`, with `hub-7` / `shim-11` live in clearnet mode.
+## Columns
 
-### Column meanings
+- **Path**: `all` = any deployment, `nym` = the mixnet path only, `process` = documentation, CI or deploy tooling.
+- **Status**:
+  - `FIXED` (with commit).
+  - `MITIGATED` (with commit): the risk is smaller, and part of it remains.
+  - `CLEAR`: the fix is clear and not done.
+  - `DECIDE`: a person must decide.
+  - `MEASURE`: a number is necessary first.
+  - `EXTERNAL`: the fix is outside this repository.
+- **Test**: the harness that checks the fix.
+  - `cargo`: a plain `cargo test`.
+  - `cargo+f`: `cargo test --features mixnet-driver` only. A separate CI job runs it.
+  - `guard`: `guards.sh`, in CI.
+  - `unit`: no check yet. An easy unit test.
+  - `intg`: no check yet. An easy integration test on an existing harness.
+  - `hard`: no check yet. A test needs new infrastructure.
+  - `none`: no machine can test it.
+- **Owner**: who can close the finding.
 
-**Sev** — the containing folder: `high` or `medium`.
+`smoke.sh` needs a live deployed pair and never runs in CI. No finding depends on it.
 
-**Live** — can this fire in the deployment we are actually running?
-`yes` = affects the live clearnet pair · `nym` = mixnet path only, parked behind
-the vsock latency problem, blocks shipping Nym but is not live risk ·
-`process` = documentation, CI or deploy tooling rather than a running component.
+## Open (9)
 
-**Status** — `FIXED` (with commit) · `MITIGATED` (with commit; risk reduced at no
-cost elsewhere, part of it remains) · `PARTIAL` (bounded, mechanism survives) ·
-`CLEAR` (obvious fix, not yet done) · `DECIDE` (needs a person) ·
-`MEASURE` (needs a number first) · `EXTERNAL` (cannot be fixed in this repo).
+| #   | Finding | Path | Status | Test | Owner | Notes |
+|-----|---------|------|--------|------|-------|-------|
+| H2  | Core linkage survives: wallet leg unpadded, published tx self-timestamping | all | MEASURE | hard | wallet teams | Only the sender can pad. The shim adds no padding (`proxy.rs`, `intercept.rs`). Measure the batch size distribution before the severity is set or wallets are asked |
+| H4  | `GetTransaction` flood starves migration diversion | nym | DECIDE | intg | us | 61 Sphinx packets for each unauthenticated request of about 100 bytes. One ingress design with H7 and M17 |
+| H7  | SURB-starved lookup replies grow the SDK buffer without bound, then OOM | nym | DECIDE | hard | us | A 64-byte request makes the hub buffer a 64 KiB reply that it can never send |
+| M3  | TLS binding verified once by hand, if ever | all | DECIDE | hard | us | A certificate substitution can stay undetected with no time limit. No tool checks the binding again after the audit |
+| M16 | Hub Nym identity has no trust anchor | nym | DECIDE | hard | us | The address is the key, fetched over WebPKI on operator DNS |
+| M17 | Nym lookup flood starves `GetTransaction` fleet-wide | nym | DECIDE | intg | us | Part of the H4 ingress design |
+| M23 | Nym submit acks are never read, so every hub refusal is invisible | nym | DECIDE | intg | us | The clearnet path reads the hub's verdict (`HubClient::submit` in `shim/src/hub.rs`). The Nym path answers the wallet at dispatch (`submit` in `shim/src/nym.rs`) |
+| M28 | Shim has neither retransmission bound the hub has | nym | CLEAR | hard | us | The hub has `ZIH_ACK_WAIT_ADDITION_MS`. The shim has no equivalent |
+| M32 | Widening the flush window cannot raise the delivered anonymity set | all | MEASURE | none | us | A separate finding from the batch-of-one residual: the named remedies do not deliver. The second half is open: `achieved_batch_size` counts `AlreadyKnown` (`hub/src/batcher.rs`) |
 
-**Test** — which harness actually exercises it. Four of them run, and they do
-not overlap:
+## Mitigated (12)
 
-- `cargo` — a plain `cargo test`. **336 tests** (hub 147, shim 189).
-- `cargo+f` — only under `--features mixnet-driver`. **8 further tests** the
-  plain run never compiles (hub 152, shim 192 with it). A separate CI job runs
-  these, because a plain `cargo test` silently skips them.
-- `guard` — `guards.sh`, 12 assertions over documents and config, in CI.
-- `smoke` — `smoke.sh`, needs a live deployed pair. **Never runs in CI.**
+| #   | Finding | Path | Status | Test | Owner | What remains |
+|-----|---------|------|--------|------|-------|--------------|
+| H1  | `caution verify` reproduces from a repo the operator nominates | all | MITIGATED `a72364d` | guard | Caution + us | AUDITING.md step 3 re-assembles from this repository and diffs. Taylor calls that step "the whole fix". `caution verify` itself has no change |
+| H6  | Hub queue unauthenticated fill destroys migrations silently | all | MITIGATED `64cfd8f` | cargo | us | An Orchard submission must carry valid proofs, in a lane of its own. Anyone can still fill the transparent and unverified lanes (`hub/tests/junk_flood.rs`). An entry carries no submitter identifier, so a quota for each submitter is not possible |
+| H8  | Junk `SendTransaction` flood consumes the shim's whole mixnet egress | nym | MITIGATED `a72364d` | cargo | us | The shim refuses a zero-length transaction before it costs a frame. The broader junk flood stays open |
+| H10 | Shim submits to every hub, so an operator appends their own | nym | MITIGATED `a72364d` | unit | us | The shim names each hub in a startup warning when more than one is set. Sending to all hubs is the rule. PCR0 and PCR1 measure the config, so an appended hub changes a measurement |
+| M1  | Constant tip offset is a tunable expiry-keyed admission filter | all | MITIGATED `1dab855` | cargo | us | On mainnet, a compiled anchor and the clock bound the tip. A steady lead of about 16 blocks remains (`hub/src/batcher.rs` module doc, item b) |
+| M2  | Attested enclave console reopenable; `debug.ssh_keys` ungated | all | MITIGATED `a72364d` / EXTERNAL | guard | Caution | Both assemblers exit 2 on `--ssh-key` without `--debug`. The gate of `debug.ssh_keys` on `debug.enabled` is Caution's |
+| M15 | Automatic fresh identity permanently invalidates every shim | nym | MITIGATED `a72364d` | unit | us | `address_generation` on `/nym-status` changes only on a real change, with an error log. The fresh-identity fallback stays |
+| M19 | Unbounded tip advance drives the flush clock | all | MITIGATED `1dab855` | cargo | us | On mainnet the tracker drops a height outside the band and a climb faster than the chain. One operator who answers for every endpoint keeps the levers in the `hub/src/batcher.rs` module doc |
+| M20 | Tip overshoot latches the hub permanently stale | all | MITIGATED `1a6f731`, `1dab855` | cargo | us | Only a new high counts as an advance, and the band bounds an overshoot. An in-band height at boot holds until the chain catches up (item e) |
+| M22 | Indexer chooses which batch members reach the chain | all | MITIGATED `a72364d`, `7855ccb` | unit | us | An alarm fires on a split verdict from one endpoint. A burn needs every endpoint to agree. One operator who answers for every endpoint still chooses |
+| M24 | Operator-controlled DNS permits a layer-4 relay | all | MITIGATED `a72364d` | guard | us | AUDITING.md step 5 resolves the domain against the Caution-managed target. An auditor sees the relay at audit time only |
+| M29 | Every shim teardown path destroys acknowledged submits | nym | MITIGATED `a72364d` | hard | us | Stop, rebuild and death log counts of what they abandon. The SDK has no drain before disconnect, so the loss stays |
 
-And the routes not yet taken: `unit` = easy pure-logic test, `intg` = easy
-integration test with a harness that already exists, `hard` = needs new
-infrastructure, `none` = not mechanically testable.
+## Fixed (21)
 
-Four tests are `#[ignore]`d and all four are deliberate: three write fixtures,
-one needs a reachable indexer (`ZIH_TEST_INDEXER`). None is a skipped assertion.
+| #   | Finding | Path | Status | Test |
+|-----|---------|------|--------|------|
+| H3  | `deploy.sh` defaults to debug, turning attestation off | process | FIXED `18a45d6` | guard |
+| H5  | Hub HTTP lookup path has no concurrency bound (now 64 in flight, then 503) | all | FIXED `7045868` | cargo |
+| H9  | `log_verdict` logs migration value balance at INFO | all | FIXED `95707da` | cargo |
+| M4  | Auditor recipe omits two checks, names a defence the platform does not use | process | FIXED `718fa6f` | guard |
+| M5  | Unknown consensus branch id diverts all shielded traffic (a shim with a hub now refuses it) | all | FIXED `20a5429` | cargo |
+| M6  | `deploy.sh` tells operators to expect PCR0/1 failure, accept PCR2 alone | process | FIXED `f56da34` | guard |
+| M7  | Egress allowlist discarded by the platform; unrestricted outbound | all | FIXED by Caution's 2026-10-20 release, manifests in `00ad5ae` | guard |
+| M8  | Hub README says the attestation binds the binary to `EXPECTED_SHA256` | process | FIXED `718fa6f` | guard |
+| M9  | Unbounded indexer response body (now 4 MiB) | all | FIXED `dbab45f` | cargo |
+| M10 | Zaino node rejections are never verdicts | all | FIXED `787a465` | cargo |
+| M11 | Flush destroys a migration on one unverifiable verdict (a burn now needs every endpoint) | all | FIXED `7855ccb` | cargo |
+| M12 | Indexer TLS optional in code, required in every document (`--allow-plaintext-indexer`) | all | FIXED `7045868` | cargo |
+| M13 | Liveness probe reads its own send backlog as gateway silence | nym | FIXED `0f45ac9` | cargo+f |
+| M14 | Lookup fall-through hands every wallet's txid to the operator's indexer | all | FIXED `c5c429b` | guard |
+| M18 | Reorg branch resets `last_advance`, masking a stale tip | all | FIXED `8282211` | cargo |
+| M21 | Unauthenticated pre-publication transaction disclosure (a queue hit now has an empty body) | all | FIXED `3f3af40` | cargo |
+| M25 | Publish verdict strings are zcashd's vocabulary only (default now `Retryable`) | all | FIXED `94c20b1` | cargo |
+| M26 | Reproduce gate has never run on a commit that published a hash | process | FIXED: both reproduce workflows run on push | guard |
+| M27 | Shim config has no fail-closed mode (`--require-diversion`) | all | FIXED `7045868` | cargo |
+| M30 | Shim proxy has unbounded inbound concurrency (now 256 connections) | all | FIXED `7045868` | cargo |
+| M31 | README amount overclaim | process | FIXED `718fa6f` | guard |
 
-**Owner** — who can actually close it.
+Caution enforces the M7 egress rules with iptables on the parent host, outside the attestation, so a malicious parent host can change them. Attested TLS needs TCP 443 to every address, so on 443 only the code contains the traffic.
 
----
-
-## High (10)
-
-| #   | Finding                                                                    | Sev  | Live    | Status                  | Test  | Owner        | Notes                                                                                                                                                                                                       |
-|-----|----------------------------------------------------------------------------|------|---------|-------------------------|-------|--------------|-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| H1  | `caution verify` reproduces from a repo the operator nominates             | high | yes     | **MITIGATED** `48cd321` | guard | Caution + us | The auditor procedure now says to re-assemble from OUR repo and diff against the tree caution verify cloned -- which Taylor calls 'the whole fix'                                                           |
-| H2  | Core linkage survives: wallet leg unpadded, published tx self-timestamping | high | yes     | MEASURE                 | hard  | wallet teams | **The shim cannot fix this** — padding must happen at the sender. Verified today: no padding in `proxy.rs`/`intercept.rs`. Measure the batch size distribution before deciding severity or asking wallets   |
-| H3  | `deploy.sh` defaults to debug, turning attestation off                     | high | process | **FIXED** `a6c35d0`     | guard | us           | Defaults to attested; guarded by guards.sh                                                                                                                                                                  |
-| H4  | `GetTransaction` flood starves migration diversion                         | high | nym     | DECIDE                  | intg  | us           | 61 sphinx packets per unauthenticated ~100-byte request. Part of the one ingress design (see H6)                                                                                                            |
-| H5  | Hub HTTP lookup path has no concurrency bound                              | high | yes     | **FIXED** `e37e2a7`     | cargo | us           | 64 in flight, 503 rather than queueing -- the mixnet sibling's own stated rule. Two tests: refusal when full, and that the bound reaches lookups only                                                       |
-| H6  | Hub queue unauthenticated fill destroys migrations silently                | high | yes     | DECIDE                  | intg  | us           | The bind: an entry must never carry a submitter identifier, "which is also the identifier a per-submitter quota would need"                                                                                 |
-| H7  | SURB-starved lookup replies grow the SDK buffer without bound → OOM        | high | nym     | DECIDE                  | hard  | us           | 64-byte request makes the hub buffer 64 KiB it can never send, forever                                                                                                                                      |
-| H8  | Junk `SendTransaction` flood consumes the shim's whole mixnet egress       | high | nym     | **MITIGATED** `48cd321` | cargo | us           | A zero-length transaction is refused before it costs a frame -- Taylor's 'at minimum'. The broader junk-flood amplifier is unaddressed                                                                      |
-| H9  | `log_verdict` logs migration value balance at INFO                         | high | yes     | **FIXED** `72df7a7`     | cargo | us           | `classify_logging.rs` asserts the fields are absent                                                                                                                                                         |
-| H10 | Shim submits to every hub, so an operator appends their own                | high | nym     | **MITIGATED** `48cd321` | unit  | us           | Warns at startup when >1 hub is configured, naming each. Sending to all is the rule; the mitigation is that it is no longer quiet. Config is measured into PCR0/1, so an appended hub changes a measurement |
-
-## Medium (32)
-
-| #   | Finding                                                                    | Sev    | Live    | Status                                       | Test    | Owner   | Notes                                                                                                                                                                                                                                |
-|-----|----------------------------------------------------------------------------|--------|---------|----------------------------------------------|---------|---------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| M1  | Constant tip offset is a tunable expiry-keyed admission filter             | medium | yes     | DECIDE                                       | unit    | us      | Moves with the TipTracker decision (M19/M20)                                                                                                                                                                                         |
-| M2  | Attested enclave console reopenable; `debug.ssh_keys` ungated              | medium | yes     | **MITIGATED** `48cd321` / EXTERNAL (root)    | guard   | Caution | Both assemble scripts now exit 2 on --ssh-key without --debug, which closes the deploy path -- Taylor's 'three-line change'. Gating debug.ssh_keys on debug.enabled is still Caution's                                               |
-| M3  | TLS binding verified once by hand, if ever                                 | medium | yes     | DECIDE                                       | hard    | us      | Unbounded undetected window for certificate substitution. Natural home for `pcrs.sh`, still untracked                                                                                                                                |
-| M4  | Auditor recipe omits two checks, names a defence the platform does not use | medium | process | **FIXED** `a023129`                          | guard   | us      | Rewritten around the checks that exist. Guarded by guards.sh                                                                                                                                                                         |
-| M5  | Unknown consensus branch id diverts all shielded traffic                   | medium | yes     | **MITIGATED** `48cd321`                      | cargo   | us      | An unrecognised branch is now told apart from garbage and reported once per process. Two tests pin zebra's wording. Fail-open vs fail-closed still undecided                                                                         |
-| M6  | `deploy.sh` tells operators to expect PCR0/1 failure, accept PCR2 alone    | medium | process | **FIXED** `064e0f3`                          | guard   | us      | Guarded by guards.sh, which distinguishes asserting the advice from quoting it while correcting it                                                                                                                                   |
-| M7  | Egress allowlist discarded by the platform; unrestricted outbound          | medium | yes     | **FIXED** by Caution's 2026-10-20 platform release (`8a3e193`) | guard | Caution | Caution enforces each egress rule with iptables on the parent host, outside the attestation, so a malicious host can change them. Attested TLS needs the parent DNS relay and TCP 443 to every address, so containment on 443 is the code's; guards.sh M7 checks both manifests |
-| M8  | Hub README says the attestation binds the binary to `EXPECTED_SHA256`      | medium | process | **FIXED** `a023129`                          | guard   | us      | Eleven passages rewritten. guards.sh checks a published table against EXPECTED_SHA256 -- the drift that actually shipped                                                                                                             |
-| M9  | Unbounded indexer response body                                            | medium | yes     | **FIXED** `b68fc59`                          | cargo   | us      | `Limited` at 4 MiB, matching the shim's idiom on the mirror-image hop                                                                                                                                                                |
-| M10 | Zaino node rejections are never verdicts                                   | medium | yes     | PARTIAL                                      | unit    | us      | `MAX_REQUEUE_ATTEMPTS = 8` bounds it; a `Rejected` is still unobtainable. Needs a verdict source                                                                                                                                     |
-| M11 | Flush destroys a migration on one unverifiable verdict                     | medium | yes     | PARTIAL                                      | unit    | us      | `best_of` added; a hostile `Rejected` still beats every `Retryable` and drops the last copy                                                                                                                                          |
-| M12 | Indexer TLS optional in code, required in every document                   | medium | yes     | **FIXED** `e37e2a7`                          | cargo   | us      | Startup aborts; `--allow-plaintext-indexer` is the explicit escape, measured into PCR0/1. Tests cover unset, empty and whitespace                                                                                                    |
-| M13 | Liveness probe reads its own send backlog as gateway silence               | medium | nym     | **FIXED** `3d7121b`                          | cargo+f | us      | Three regression tests                                                                                                                                                                                                               |
-| M14 | Lookup fall-through hands every wallet's txid to the operator's indexer    | medium | yes     | **FIXED** `e169794`                          | guard   | us      | deploy.env.example no longer points BACKEND and INDEXERS at one host; the placeholder is TEST-NET-3 so it cannot be copied into production unnoticed                                                                                 |
-| M15 | Automatic fresh identity permanently invalidates every shim                | medium | nym     | **MITIGATED** `48cd321`                      | unit    | us      | address_generation on /nym-status, bumped only on a real change, with an error!. The fresh-identity fallback still happens                                                                                                           |
-| M16 | Hub Nym identity has no trust anchor                                       | medium | nym     | DECIDE                                       | hard    | us      | The address *is* the key, fetched over WebPKI on operator DNS                                                                                                                                                                        |
-| M17 | Nym lookup flood starves `GetTransaction` fleet-wide                       | medium | nym     | DECIDE                                       | intg    | us      | Part of the one ingress design (H6)                                                                                                                                                                                                  |
-| M18 | Reorg branch resets `last_advance`, masking a stale tip                    | medium | yes     | **FIXED** `c7440b5`                          | cargo   | us      | Regression test added, with a test-only clock seam                                                                                                                                                                                   |
-| M19 | Unbounded tip advance drives the flush clock                               | medium | yes     | DECIDE                                       | unit    | us      | Root of M1/M19/M20/M22                                                                                                                                                                                                               |
-| M20 | Tip overshoot latches the hub permanently stale                            | medium | yes     | DECIDE                                       | unit    | us      | "every subsequent truthful observation is discarded as an implausible regression". **The trap**: `REVIEW.md` #8's max-over-nodes is where the unbounded advance comes from                                                           |
-| M21 | Unauthenticated pre-publication transaction disclosure                     | medium | yes     | **FIXED** `45e408f`                          | cargo   | us      | Queue hits answer found/height-0 with an EMPTY body, both transports. Existence disclosure remains open deliberately -- closing it costs a wallet 'pending' vs 'never seen'. Three tests, plus smoke.sh proving via height not bytes |
-| M22 | Indexer chooses which batch members reach the chain                        | medium | yes     | **MITIGATED** `48cd321`                      | unit    | us      | Alarms on achieved>=1 && requeued>=1 from a SINGLE endpoint, which an outage cannot produce. Detection only; the indexer still chooses                                                                                               |
-| M23 | Nym submit acks are never read, so every hub refusal is invisible          | medium | nym     | DECIDE                                       | intg    | us      | **Clearnet reads a real verdict** (`hub.rs:128`, `:202`); this is the mixnet path only                                                                                                                                               |
-| M24 | Operator-controlled DNS permits a layer-4 relay                            | medium | yes     | **MITIGATED** `48cd321`                      | guard   | us      | The auditor procedure now includes resolving the domain against the Caution-managed target -- one dig, and it makes a layer-4 relay observable                                                                                       |
-| M25 | Publish verdict strings are zcashd's vocabulary only                       | medium | yes     | **FIXED** `8fb91b9`                          | cargo   | us      | Default inverted to `Retryable`, test pins it                                                                                                                                                                                        |
-| M26 | Reproduce gate has never run on a commit that published a hash             | medium | process | **FIXED** `cec619c`                          | guard   | us      | Both gates run on push; guarded by guards.sh                                                                                                                                                                                         |
-| M27 | Shim config has no fail-closed mode                                        | medium | yes     | **FIXED** `e37e2a7`                          | cargo   | us      | `--require-diversion` refuses to start forward-only. Four tests, including that the flag takes an explicit true/false rather than mere env presence                                                                                  |
-| M28 | Shim has neither retransmission bound the hub has                          | medium | nym     | CLEAR                                        | hard    | us      | Measured and "fixed **on the hub only**"                                                                                                                                                                                             |
-| M29 | Every shim teardown path destroys acknowledged submits                     | medium | nym     | **MITIGATED** `48cd321`                      | hard    | us      | Stop/Rebuild/Died now report what they abandon, counts only. The loss is unavoidable (no drain-then-disconnect in the SDK); the silence was not                                                                                      |
-| M30 | Shim proxy has unbounded inbound concurrency                               | medium | yes     | **FIXED** `e37e2a7`                          | cargo   | us      | 256 in flight, permit held for the connection's life so an idle socket costs a slot. Tests cover refusal at the limit and permit release                                                                                             |
-| M31 | README amount overclaim                                                    | medium | process | **FIXED** `a023129`                          | guard   | us      | Says the operator can recover the txid AND its value; guarded by guards.sh                                                                                                                                                           |
-| M32 | Widening the flush window cannot raise the delivered anonymity set         | medium | yes     | MEASURE                                      | none    | us      | Explicitly **not** a re-report of the k=1 residual: it says the named remedies do not deliver. Second half (`achieved_batch_size` over-count) blocked on the `AlreadyKnown` semantics question                                       |
-
----
+After the M21 fix, anyone can still learn if a txid is in a hub's queue. This disclosure stays on purpose: a wallet uses the answer to tell "pending" from "never seen". [`THREAT-MODEL.md`](./THREAT-MODEL.md) lists it.
 
 ## Roll-up
 
-| Status                           | High | Medium | Total  |
-|----------------------------------|------|--------|--------|
-| FIXED                            | 3    | 15     | **18** |
-| MITIGATED (partial, no tradeoff) | 3    | 6      | **9**  |
-| PARTIAL                          | 0    | 2      | 2      |
-| CLEAR (obvious fix, pending)     | 0    | 1      | 1      |
-| DECIDE                           | 3    | 7      | 10     |
-| MEASURE                          | 1    | 1      | 2      |
+| Status    | High | Medium | Total |
+|-----------|------|--------|-------|
+| FIXED     | 3    | 18     | 21    |
+| MITIGATED | 4    | 8      | 12    |
+| CLEAR     | 0    | 1      | 1     |
+| DECIDE    | 2    | 4      | 6     |
+| MEASURE   | 1    | 1      | 2     |
 
-By transport: **25 live**, **11 mixnet-only** (parked), **6 process**.
+By path: 25 `all`, 11 `nym`, 6 `process`.
 
-By test route, what CI would actually catch on a bad push:
+| Test route | Findings | Runs in CI |
+|------------|----------|------------|
+| `cargo`    | 17       | yes |
+| `cargo+f`  | 1        | yes, separate job |
+| `guard`    | 11       | yes |
+| `unit`     | 3        | no |
+| `intg`     | 3        | no |
+| `hard`     | 6        | no |
+| `none`     | 1        | never |
 
-| Route                    | Findings | Runs in CI?       |
-|--------------------------|----------|-------------------|
-| `cargo`                  | 11       | yes               |
-| `cargo+f`                | 1        | yes, separate job |
-| `guard`                  | 11       | yes               |
-| **covered subtotal**     | **23**   |                   |
-| `unit` (easy, unwritten) | 8        | no                |
-| `intg` (easy, unwritten) | 4        | no                |
-| `hard`                   | 6        | no                |
-| `none`                   | 1        | never             |
+29 of the 42 findings have a check that runs in CI. All 29 are fixed or mitigated.
 
-**23 of 42 are covered by something that runs automatically.** Nothing relies on
-`smoke.sh`, which is the right outcome: it needs a live pair, so a finding whose
-only coverage was there would be untested on every push.
-
-## What the table makes obvious
-
-- **18 of the 42 are waiting on a decision, not on effort.** Four of them
-  (M1, M19, M20, M22) collapse into the single TipTracker choice.
-- **Five findings (H4, H6, H7, H8, M17) are one design**, not five fixes.
-- **Six findings are one document** — the verification chain (H1, M2, M3, M4,
-  M8, M24) — and three are already corrected.
-- **A quarter of the work is not live.** Eleven mixnet-only findings block
-  shipping Nym and nothing else.
-- **Seven cheap guard tests** would lock down the class of drift that has already
-  shipped twice: the hash table disagreeing with `EXPECTED_SHA256`, and stale PCR
-  advice surviving a documentation sweep because it lived in a `.sh` file.
+H4, H7 and M17 are one design: a bound on unauthenticated mixnet ingress.
