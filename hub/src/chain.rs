@@ -54,15 +54,26 @@ use crate::BoxError;
 /// can push a migration past its expiry height.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// How many of a flush's transactions may be in flight at once.
+/// How many of a flush's transactions may be in flight at once to one endpoint.
 ///
-/// Each in-flight transaction dials every endpoint, so the real descriptor cost
-/// is this times the endpoint count. Bounded because the queue's entry cap
+/// Each endpoint has a window of its own, so the real descriptor cost is this
+/// times the endpoint count. Bounded because the queue's entry cap
 /// (`queue::MAX_QUEUE_ENTRIES`) is an order of magnitude larger, and dialling
 /// that many sockets simultaneously fails as fd exhaustion rather than as a
 /// slow flush. See `broadcast_batch` for why bounding this does not weaken the
 /// simultaneity the anonymity set depends on.
-const MAX_PUBLISHES_IN_FLIGHT: usize = 64;
+///
+/// The value is 8 below the indexer's receive pool. Zinder v0.33.2 receives 32
+/// unary requests at once (`DEFAULT_GRPC_RECEIVE_SLOTS`), and each call here is
+/// a connection of its own, so Zinder counts it as a client of its own. At a
+/// full pool, a request from a new client evicts an older one with
+/// `UNAVAILABLE`. The flush reads that as `Retryable` and puts the entry back
+/// for the next flush, apart from its batch, and the entry uses one of its
+/// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
+/// 112-member batch that way, and 32 lost none. The 8 free slots are for the
+/// requests that share the pool during a flush: the hub's own `GetTransaction`
+/// lookups and other wallets.
+const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -306,22 +317,7 @@ impl ChainClient {
         // endpoints with a 10 s per-call ceiling; done in sequence, one hung
         // endpoint pushes the total past a block interval, which would
         // reintroduce the very ordering the shuffle exists to remove.
-        let calls = self.endpoints.iter().map(|addr| {
-            let raw = RawTransaction {
-                data: tx_bytes.to_vec().into(),
-                height: 0,
-            };
-            async move {
-                match self
-                    .unary::<_, SendResponse>(*addr, SEND_TRANSACTION, raw)
-                    .await
-                {
-                    Ok(resp) => classify_send_response(&resp),
-                    Err(err) => classify_publish_failure(&err),
-                }
-            }
-        });
-
+        let calls = self.endpoints.iter().map(|addr| self.send(*addr, tx_bytes));
         best_of(join_all(calls).await)
     }
 
@@ -344,20 +340,56 @@ impl ChainClient {
     /// against a healthy indexer -- against a whole queue at its entry cap, still
     /// far inside one block interval, let alone the flush interval.
     ///
+    /// Each endpoint moves through the batch in a window of its own. A shared
+    /// window moves on only when every endpoint has answered its calls, so one
+    /// hung endpoint holds each window for the full `RPC_TIMEOUT`: a 112-member
+    /// batch reaches the healthy endpoints over 5 such steps, about 40 s, which
+    /// spreads the batch across blocks. With a window per endpoint, a hung
+    /// endpoint delays only its own calls. The verdicts still wait for every
+    /// endpoint, because `best_of` folds one verdict per endpoint.
+    ///
     /// `buffered`, not `buffer_unordered`: the verdicts are positional and the
     /// caller zips them against the batch by index.
     pub async fn broadcast_batch(&self, txs: &[Vec<u8>]) -> Vec<Publish> {
         // Collected into a `Vec` before streaming, not mapped lazily. A lazy
-        // `iter().map(|tx| self.broadcast(tx))` makes the stream's item type
+        // `iter().map(|tx| self.send(addr, tx))` makes the stream's item type
         // borrow `self` under a higher-ranked lifetime, and the resulting future
         // fails `tokio::spawn`'s `Send` bound ("implementation of `Send` is not
         // general enough") at the CALLER, several layers away. Collecting first
         // pins one concrete lifetime and keeps the error where it belongs.
-        let calls: Vec<_> = txs.iter().map(|tx| self.broadcast(tx)).collect();
-        futures_util::stream::iter(calls)
-            .buffered(MAX_PUBLISHES_IN_FLIGHT)
-            .collect::<Vec<_>>()
+        let windows: Vec<_> = self
+            .endpoints
+            .iter()
+            .map(|addr| {
+                let calls: Vec<_> = txs.iter().map(|tx| self.send(*addr, tx)).collect();
+                futures_util::stream::iter(calls)
+                    .buffered(MAX_PUBLISHES_IN_FLIGHT)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let mut per_endpoint: Vec<_> = join_all(windows)
             .await
+            .into_iter()
+            .map(Vec::into_iter)
+            .collect();
+        txs.iter()
+            .map(|_| best_of(per_endpoint.iter_mut().filter_map(Iterator::next).collect()))
+            .collect()
+    }
+
+    /// One endpoint's verdict on one raw transaction.
+    async fn send(&self, addr: SocketAddr, tx_bytes: &[u8]) -> Publish {
+        let raw = RawTransaction {
+            data: tx_bytes.to_vec().into(),
+            height: 0,
+        };
+        match self
+            .unary::<_, SendResponse>(addr, SEND_TRANSACTION, raw)
+            .await
+        {
+            Ok(resp) => classify_send_response(&resp),
+            Err(err) => classify_publish_failure(&err),
+        }
     }
 
     /// Fetch one transaction by the wallet's `TxFilter.hash` bytes.
@@ -717,8 +749,8 @@ const UNRECOGNISED_NODE_RESPONSE: &str = "unrecognised node response";
 
 /// Fold one verdict per configured endpoint into the verdict for the transaction.
 ///
-/// `broadcast` passes one verdict per endpoint. A failed call is [`Publish::Retryable`].
-/// There is no absent slot.
+/// `broadcast` and `broadcast_batch` pass one verdict per endpoint. A failed call
+/// is [`Publish::Retryable`]. There is no absent slot.
 ///
 /// Any [`Publish::Accepted`] wins. Otherwise any [`Publish::AlreadyKnown`] wins.
 /// Otherwise a burn is every verdict [`Publish::AlreadyMined`] or
