@@ -470,7 +470,7 @@ async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
 /// 1. a submitted migration round-trips to an accepted ack, the wallet-facing
 ///    txid is computed locally, and the hub's queue holds the bytes;
 /// 2. a lookup for that txid is answered found at the mempool sentinel with
-///    the exact bytes (the queue path; the indexer is unreachable on purpose);
+///    an empty body (the queue path; the indexer is unreachable on purpose);
 /// 3. a lookup for an unknown hash fails CLOSED (the indexer cannot be
 ///    reached), never a NotFound the wallet would read as "it is gone".
 async fn cmd_e2e(network: &Path) -> Result<()> {
