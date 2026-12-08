@@ -6,6 +6,7 @@
 //! share the queue and the tip, and nothing else.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -18,10 +19,13 @@ use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::{self, Hub};
 use zero_indexer_hub::spent;
 use zero_indexer_hub::tip_guard;
+use zero_indexer_hub::tls;
 use zero_indexer_hub::BoxError;
 
 #[tokio::main]
 async fn main() -> Result<(), BoxError> {
+    tls::install_crypto_provider()?;
+
     tracing_subscriber::fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -123,6 +127,12 @@ async fn main() -> Result<(), BoxError> {
     // one.
     let nym_address = server::NymAddress::unknown();
 
+    if chain.tls().is_some() {
+        tokio::spawn(probe_indexer_tls(chain.clone(), nym_address.clone()));
+    } else {
+        nym_address.set_indexer_tls_plaintext();
+    }
+
     // Shutdown is ORDERED, not merely broadcast. Everything that stops must stop
     // in one sequence: admission closes, then the cadence publishes what it
     // holds, then the process leaves. `shutdown_signal()` on its own gives every
@@ -220,6 +230,85 @@ async fn main() -> Result<(), BoxError> {
             result
         }
         result = &mut cadence => result.map_err(BoxError::from).and(Ok(())),
+    }
+}
+
+/// Probe every indexer's TLS key exchange group for the life of the process,
+/// and publish each round as `indexer_tls_probe_group` on `/nym-status`.
+///
+/// Zero-oracle: the first round runs at once, and each later one after a
+/// uniform random 60 s to 180 s, so the clock and the RNG choose when a round
+/// runs and no wallet event starts one. Logs the first round, then only when
+/// the outcome of an address changes. The value is classical when any
+/// completed handshake is classical, else `None` when any handshake fails.
+async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddress) {
+    use futures_util::future::join_all;
+    use rand::Rng;
+
+    let Some(indexer_tls) = chain.tls() else {
+        return;
+    };
+    // `None` until the first round, so the first round always logs. Holds each
+    // address with its group, or `None` for a failed handshake; error text varies
+    // between rounds, so it stays out of the comparison.
+    let mut stored: Option<Vec<(std::net::SocketAddr, Option<rustls::NamedGroup>)>> = None;
+    loop {
+        let endpoints = chain.endpoints();
+        let results = join_all(endpoints.iter().map(|addr| indexer_tls.probe(*addr))).await;
+        let state = tls::pq_state(
+            results
+                .iter()
+                .filter_map(|result| result.as_ref().ok().copied()),
+        );
+        // A failed handshake is an unknown group: claim X25519MLKEM768 only when
+        // every indexer completed with it.
+        let state = match state {
+            Some(true) if results.iter().any(Result::is_err) => None,
+            state => state,
+        };
+        nym_address.set_indexer_tls_probe_group(state);
+
+        let outcomes: Vec<_> = endpoints
+            .iter()
+            .zip(&results)
+            .map(|(addr, result)| (*addr, result.as_ref().ok().copied()))
+            .collect();
+        if stored.as_ref() != Some(&outcomes) {
+            let dials = endpoints
+                .iter()
+                .zip(&results)
+                .map(|(addr, result)| match result {
+                    Ok(group) => format!("{addr} {group:?}"),
+                    Err(err) => format!("{addr} error: {err}"),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let server_name = indexer_tls.authority();
+            match state {
+                Some(true) => tracing::info!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: every handshake used X25519MLKEM768"
+                ),
+                Some(false) => tracing::warn!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: an indexer chose a CLASSICAL key exchange group"
+                ),
+                None => tracing::warn!(
+                    hop = "hub to indexers",
+                    server_name,
+                    dials,
+                    "indexer TLS probe: a handshake failed, so the group is unknown"
+                ),
+            }
+            stored = Some(outcomes);
+        }
+
+        let wait = Duration::from_millis(rand::rng().random_range(60_000..=180_000));
+        tokio::time::sleep(wait).await;
     }
 }
 

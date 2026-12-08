@@ -33,7 +33,7 @@
 //! the measured numbers next to the frames they were measured for.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::time::Duration;
 
 use rand::RngCore;
@@ -118,8 +118,16 @@ pub const LOOKUP_REPLY_SURBS: u32 = 60;
 /// here is a property of the CLIENT LIFECYCLE — which turns over on gateway churn
 /// and network events, not on whether a user sent anything — and the cover-traffic
 /// stream runs continuously either way, so none of it is a divert oracle.
+///
+/// The TLS field is the latest result of a probe of an operator-configured
+/// peer, on a random timer that no wallet event starts.
 #[derive(Clone, Default)]
 pub struct MixnetStatus(std::sync::Arc<MixnetStatusInner>);
+
+const PROBE_GROUP_UNKNOWN: u8 = 0;
+const PROBE_GROUP_PQ: u8 = 1;
+const PROBE_GROUP_CLASSICAL: u8 = 2;
+const PROBE_GROUP_PLAINTEXT: u8 = 3;
 
 /// Wall-clock seconds since the epoch, saturating to 0 if the clock is before
 /// it. Only used by the temporary diagnostic block.
@@ -142,6 +150,9 @@ struct MixnetStatusInner {
     /// Consecutive failed rebuilds. Non-zero means we are currently down and
     /// retrying, which is the state that silently swallows migrations.
     consecutive_failures: AtomicU64,
+    /// The latest backend TLS probe round: 0 = unknown, 1 = X25519MLKEM768,
+    /// 2 = a classical group. Written by the probe task in `main` only.
+    backend_tls_probe_group: AtomicU8,
 
     // ---- INBOUND LIVENESS COUNTERS: PERMANENT, NOT the diagnostic block ---
     //
@@ -202,15 +213,42 @@ impl MixnetStatus {
         self.0.consecutive_failures.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Store the latest backend TLS probe round, as `tls::pq_state` gives it.
+    pub fn set_backend_tls_probe_group(&self, v: Option<bool>) {
+        let encoded = match v {
+            None => PROBE_GROUP_UNKNOWN,
+            Some(true) => PROBE_GROUP_PQ,
+            Some(false) => PROBE_GROUP_CLASSICAL,
+        };
+        self.0
+            .backend_tls_probe_group
+            .store(encoded, Ordering::Relaxed);
+    }
+
+    /// Mark the backend hop as plaintext. A config fact, set once at startup;
+    /// no probe runs on a plaintext hop, so nothing overwrites it.
+    pub fn set_backend_tls_plaintext(&self) {
+        self.0
+            .backend_tls_probe_group
+            .store(PROBE_GROUP_PLAINTEXT, Ordering::Relaxed);
+    }
+
     /// The status as the JSON the endpoint serves. Hand-rolled rather than
-    /// pulling in serde_json for four scalars.
+    /// pulling in serde_json for five scalars.
     pub fn to_json(&self) -> String {
+        let probe_group = match self.0.backend_tls_probe_group.load(Ordering::Relaxed) {
+            PROBE_GROUP_PQ => "\"X25519MLKEM768\"",
+            PROBE_GROUP_CLASSICAL => "\"classical\"",
+            PROBE_GROUP_PLAINTEXT => "\"plaintext\"",
+            _ => "null",
+        };
         format!(
-            "{{\"diversion_configured\":{},\"mixnet_connected\":{},\"client_deaths\":{},\"consecutive_rebuild_failures\":{}}}",
+            "{{\"diversion_configured\":{},\"mixnet_connected\":{},\"client_deaths\":{},\"consecutive_rebuild_failures\":{},\"backend_tls_probe_group\":{}}}",
             self.0.configured.load(Ordering::Relaxed),
             self.0.connected.load(Ordering::Relaxed),
             self.0.deaths.load(Ordering::Relaxed),
             self.0.consecutive_failures.load(Ordering::Relaxed),
+            probe_group,
         )
     }
 
@@ -1168,6 +1206,39 @@ mod throughput_budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_backend_tls_probe_group_holds_the_latest_round() {
+        let status = MixnetStatus::default();
+        let before = status.to_json();
+        assert!(
+            before.contains("\"backend_tls_probe_group\":null"),
+            "{before}"
+        );
+
+        status.set_backend_tls_probe_group(Some(true));
+        let pq = status.to_json();
+        assert_eq!(
+            pq,
+            before.replace(
+                "\"backend_tls_probe_group\":null",
+                "\"backend_tls_probe_group\":\"X25519MLKEM768\""
+            ),
+            "the setter changes its own field only"
+        );
+        status.set_backend_tls_probe_group(Some(false));
+        assert!(status
+            .to_json()
+            .contains("\"backend_tls_probe_group\":\"classical\""));
+        status.set_backend_tls_probe_group(None);
+        assert_eq!(status.to_json(), before);
+
+        let plaintext = MixnetStatus::default();
+        plaintext.set_backend_tls_plaintext();
+        assert!(plaintext
+            .to_json()
+            .contains("\"backend_tls_probe_group\":\"plaintext\""));
+    }
 
     /// The abandoned-waiter sweep, tested directly because the map is private
     /// state inside [`run_transport`]: an integration test can only observe

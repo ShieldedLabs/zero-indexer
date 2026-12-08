@@ -331,7 +331,7 @@ anonymity-set size.
 
 ```
 curl https://<hub-domain>/nym-status
-{"mixnet_connected":true,"address_published":true,"client_deaths":0,"consecutive_rebuild_failures":0}
+{"mixnet_connected":true,"address_published":true,"client_deaths":0,"consecutive_rebuild_failures":0,"indexer_tls_probe_group":"X25519MLKEM768"}
 ```
 
 **`/nym-address` and `/healthz` cannot tell you this, by design.** The address is
@@ -351,6 +351,7 @@ what identified the deployed hub rather than the network.
 | `address_published` | `false` after startup — the client has never connected |
 | `client_deaths` | climbing: gateway churn |
 | `consecutive_rebuild_failures` | growing — it is down and not recovering; at 60 it takes a NEW identity and every shim needs re-pointing |
+| `indexer_tls_probe_group` | `"X25519MLKEM768"`: every indexer probe in the latest round completed with the hybrid group. `"classical"`: at least one completed handshake chose a classical group. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: a probe handshake failed in the latest round, and none completed classical. `"plaintext"`: the hop has no TLS (`ZIH_INDEXER_TLS` unset), so no probe runs |
 
 Poll `mixnet_connected`. It is the single field that says whether the system is
 carrying migrations. Poll `/healthz` beside it: a hub with a stale tip refuses
@@ -641,7 +642,7 @@ expensive and rare.
 | env var | meaning | you point it at |
 |---|---|---|
 | `ZIH_LISTEN` | listen address inside the enclave | `0.0.0.0:8083` (the port Caution's proxy forwards to) |
-| `ZIH_INDEXERS` | comma-separated literal `IPv4:port` list to broadcast and look up through | indexers whose operator differs from each diverting shim's backend operator; every batch member goes to all of them |
+| `ZIH_INDEXERS` | comma-separated literal `IPv4:port` list to broadcast and look up through | indexers whose operator differs from each diverting shim's backend operator; every batch member goes to all of them. Before you add an address, run `openssl s_client -tls1_3 -groups X25519MLKEM768 -connect <addr> -servername <ZIH_INDEXER_TLS>` with OpenSSL 3.5 or later. Older OpenSSL and LibreSSL reject the group name before they connect. Success prints `Negotiated TLS1.3 group: X25519MLKEM768`. A TLS 1.2-only address fails every handshake. |
 | `ZIH_INDEXER_TLS` | DNS name the indexer certificates must carry | **required in practice** — without it the hop is plaintext |
 | `ZIH_NETWORK` | the network the indexers serve: `mainnet`, `testnet` or `regtest` | **required**; `mainnet` bounds every tip the indexers report (see "Tip guard") |
 | `ZIH_NYM` | receive submissions over the mixnet | `true` |
