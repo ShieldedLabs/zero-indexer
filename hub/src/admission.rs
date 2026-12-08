@@ -125,6 +125,10 @@ pub struct Inspected {
     /// what [`crate::spent`] checks against the chain. Empty when the
     /// transaction has no Orchard bundle.
     pub orchard_nullifiers: Vec<[u8; 32]>,
+    /// The Ironwood bundle's nullifiers, for a [`Lane::Proven`] candidate
+    /// only. The queue indexes them. Empty when the transaction has no
+    /// Ironwood bundle.
+    pub ironwood_nullifiers: Vec<[u8; 32]>,
     /// The Sapling bundle's spend nullifiers, for a [`Lane::Proven`] candidate
     /// only. Empty when the transaction has no Sapling spend.
     pub sapling_nullifiers: Vec<[u8; 32]>,
@@ -207,6 +211,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         lane: Lane::Unverified,
         bundle_keys: Vec::new(),
         orchard_nullifiers: Vec::new(),
+        ironwood_nullifiers: Vec::new(),
         sapling_nullifiers: Vec::new(),
         spends: Vec::new(),
         transparent_outputs: 0,
@@ -245,6 +250,12 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .collect();
             inspected.orchard_nullifiers = pending
                 .orchard
+                .iter()
+                .flat_map(|bundle| bundle.actions().iter())
+                .map(|action| action.nullifier().to_bytes())
+                .collect();
+            inspected.ironwood_nullifiers = pending
+                .ironwood
                 .iter()
                 .flat_map(|bundle| bundle.actions().iter())
                 .map(|action| action.nullifier().to_bytes())
@@ -499,6 +510,22 @@ pub(crate) mod tests {
         assert_eq!(expected.len(), 1);
         assert_eq!(inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers, expected);
         assert!(inspect(PROVEN_A).sapling_nullifiers.is_empty());
+    }
+
+    #[test]
+    fn the_ironwood_nullifiers_are_read_from_the_ironwood_bundle() {
+        // Each action carries a nullifier, also an action with a dummy spend.
+        for bytes in [IRONWOOD_TO_SAPLING, SAPLING_TO_IRONWOOD, PROVEN_A] {
+            let tx = Transaction::zcash_deserialize(bytes).unwrap();
+            let expected: Vec<[u8; 32]> = tx.ironwood_nullifiers().map(|nf| nf.into()).collect();
+            assert_eq!(expected.len(), 2);
+            let inspected = inspect(bytes);
+            assert_eq!(inspected.ironwood_nullifiers, expected);
+            assert!(expected
+                .iter()
+                .all(|nf| !inspected.orchard_nullifiers.contains(nf)));
+        }
+        assert!(inspect(SAPLING_TO_SAPLING).ironwood_nullifiers.is_empty());
     }
 
     #[test]

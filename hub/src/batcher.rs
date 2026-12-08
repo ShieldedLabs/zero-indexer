@@ -2197,6 +2197,7 @@ mod tests {
                 received_height: TIP - 5,
                 lane: Lane::Unverified,
                 bundle_keys: Vec::new(),
+                nullifiers: Vec::new(),
                 transparent_outputs: 0,
                 has_child: false,
                 spends: Vec::new(),
