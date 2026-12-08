@@ -14,13 +14,13 @@
 //! The set is read on the hub's own clock, never per submission, so it tells an
 //! indexer nothing about what arrives (the same rule REVIEW.md sets against
 //! `testmempoolaccept`). Each indexer is read on its own, through
-//! `GetBlockRangeNullifiers` filtered to Orchard, from NU6.3 activation (no
+//! `GetBlockRangeNullifiers` filtered to Sapling and Orchard, from NU6.3 activation (no
 //! older proof verifies under the hub's key) to that indexer's tip, about 15 s
 //! of reads on mainnet, inside the 5-minute tip warm-up. Then every
 //! [`SYNC_INTERVAL`] it re-reads from [`RESYNC_DEPTH`] blocks back, so a reorg
 //! inside the tip tracker's allowance replaces what it saw. Each indexer runs
 //! on its own task, and reads no higher than the tracked tip plus
-//! [`RESYNC_DEPTH`]. The live read asks for the Sapling and Orchard pools.
+//! [`RESYNC_DEPTH`].
 //!
 //! **Sapling backfill.** The Sapling verifying keys are unchanged since Sapling
 //! activation, so a mined Sapling bundle from any year, re-signed into a new
@@ -82,8 +82,9 @@ const FIRST_TIP_POLL: Duration = Duration::from_secs(1);
 /// inside the chain client's 4 MiB body limit. 10 000 blocks there came to
 /// 4.9 MB, over it.
 ///
-/// A failed call halves its indexer's chunk, down to one block (at most 2,440
-/// actions, under 100 KB), and each read that succeeds doubles it again up to
+/// A failed call halves its indexer's chunk, down to one block (at most about
+/// 5,700 Sapling spends or 2,440 Orchard actions, a few hundred KB), and each
+/// read that succeeds doubles it again up to
 /// this size.
 pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 
@@ -314,7 +315,7 @@ impl NullifierCheck {
     }
 }
 
-/// The Orchard nullifiers every indexer has seen revealed.
+/// The Orchard and Sapling nullifiers every indexer has seen revealed.
 pub struct ChainNullifiers {
     /// One per endpoint, in [`ChainClient::endpoints`] order.
     views: Vec<Mutex<View>>,

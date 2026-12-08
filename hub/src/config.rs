@@ -1,8 +1,8 @@
 //! Command-line and environment configuration.
 //!
-//! Small on purpose: an address to accept submissions on, and the indexers to
-//! broadcast through. Everything the batching design would add (flush cadence,
-//! expiry margins) belongs to a layer that does not exist yet.
+//! Small on purpose: an address to accept submissions on, the indexers to
+//! broadcast through, the network, and the ingress switches. The flush cadence
+//! and expiry margins are compiled constants in `batcher`, not configuration.
 
 use std::net::SocketAddr;
 
@@ -29,7 +29,7 @@ pub struct Config {
     /// An indexer's `CompactTxStreamer` address, `IPv4:port`. Repeatable, and at
     /// least one is required.
     ///
-    /// A LITERAL address: the enclave has no DNS egress, so a hostname does not
+    /// A LITERAL address: the hub resolves no names, so a hostname does not
     /// degrade, it fails to parse and the enclave never starts. The certificate
     /// is verified against `--indexer-tls` instead, so a hijacked address cannot
     /// present a valid certificate for the name.
@@ -67,7 +67,7 @@ pub struct Config {
     /// must stay that way in any real deployment.
     ///
     /// Without `--indexer-tls` the hub speaks cleartext h2c to the indexer, so
-    /// the enclave's parent host reads every flushed batch minutes before it is
+    /// the enclave's parent host reads every flushed batch moments before it is
     /// public -- which is the whole exposure the hub exists to remove. That case
     /// used to fail OPEN behind a `warn!` the operator of an attested enclave
     /// cannot even read, there being no console (Hornby review, 2026-08-19).

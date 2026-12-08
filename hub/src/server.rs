@@ -2,7 +2,7 @@
 //!
 //! A submission is **admitted, not broadcast**. It joins the queue and is
 //! published at the next cadence boundary together with everything else admitted
-//! in that window (see [`crate::batcher`]). The acknowledgement carries the txid
+//! in that window (see [`crate::batcher`]). The HTTP acknowledgement carries the txid
 //! the hub computes from the bytes, so the wallet gets the txid it expects
 //! immediately even though publication is minutes away.
 //!
@@ -11,8 +11,9 @@
 //! * **A parse failure is never a refusal (#5).** A transaction the hub cannot
 //!   parse is precisely one the shim deliberately diverted because it could not
 //!   read it either, so it is queued, in the small unverified lane. Amended
-//!   2026-10-28: a submission that touches Orchard must carry Halo2 proofs that
-//!   verify ([`crate::admission`]), so junk costs its sender a proof. Everything
+//!   2026-10-28: a submission that touches Orchard or Sapling must carry Halo2
+//!   or Groth16 proofs that verify ([`crate::admission`]), so junk costs its
+//!   sender a proof. Everything
 //!   that needs chain state stays with `sendrawtransaction` at the node.
 //! * **Never log a txid or a transaction body (#157).** In an enclave the log
 //!   reaches the parent host, and the txid is the one fact this system exists to
@@ -394,6 +395,12 @@ impl Hub {
         }
     }
 
+    /// One of [`MAX_HTTP_ADMISSIONS`], held by an HTTP submission until it is
+    /// answered, or `None` when every one is held.
+    pub fn http_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.http_slots.clone().try_acquire_owned().ok()
+    }
+
     /// Admit one migration's bytes into the batch, or refuse it. This is the
     /// transport-independent core of the serving path: the stale-tip gate, the
     /// queue admission, and the counts-only logging, with no HTTP and no framing
@@ -406,12 +413,6 @@ impl Hub {
     /// the caller renders in its own wire shape, `Rejected` among them when a
     /// proof fails. It must never be answered by handing the migration to the
     /// operator.
-    /// One of [`MAX_HTTP_ADMISSIONS`], held by an HTTP submission until it is
-    /// answered, or `None` when every one is held.
-    pub fn http_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.http_slots.clone().try_acquire_owned().ok()
-    }
-
     pub async fn admit(&self, tx_bytes: &[u8]) -> Result<Option<String>, Refusal> {
         // A stale tip means neither the flush schedule nor the expiry check can
         // be trusted, so admission stops. Fail-closed: the shim holds and
@@ -570,8 +571,9 @@ const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100
 /// drops it, and admission refuses `TipStale` (external report, @ouicate).
 ///
 /// 256 matches the shim's bound. It leaves the outbound side its own room under
-/// a 1024 soft limit: each in-flight publish and lookup dials every endpoint, so
-/// three endpoints need about 3 x (64 + 64 + 64) = 576 descriptors.
+/// a 1024 soft limit: each endpoint takes up to `MAX_PUBLISHES_IN_FLIGHT` (24)
+/// publish dials, and each in-flight lookup, HTTP or mixnet, dials every
+/// endpoint, so three endpoints need about 3 x (24 + 64 + 64) = 456 descriptors.
 ///
 /// A connection over the limit is closed at once. Parking it would rebuild the
 /// same pile one layer up, and a refused shim retries. The mixnet listener sits

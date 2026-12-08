@@ -18,7 +18,7 @@
 //! [`crate::server::Hub::lookup`], the exact calls the HTTP serving path uses,
 //! so the two ingress paths cannot drift. Everything REVIEW.md binds on those
 //! calls binds here too: an unparseable transaction is queued and published,
-//! never refused (#5), while an Orchard one must carry proofs that verify; only
+//! never refused (#5), while an Orchard or Sapling one must carry proofs that verify; only
 //! counts, reasons, and dispositions are logged, never a txid, a queried hash,
 //! or a body (#157).
 //!
@@ -142,7 +142,7 @@ impl Reply {
 /// Serve requests until the inbound channel closes.
 ///
 /// Each admission runs on its own task. [`build_ack`] has no I/O in it, but it
-/// may verify Halo2 proofs, which takes milliseconds of CPU, so admitting
+/// may verify Halo2 or Groth16 proofs, which takes milliseconds of CPU, so admitting
 /// inline would let one submission delay the next and every lookup behind it.
 /// At most [`MAX_CONCURRENT_ADMISSIONS`] tasks run, at most one per sender tag,
 /// so one sender cannot hold every slot. The rest wait in [`Turns`], and the
@@ -152,7 +152,7 @@ impl Reply {
 /// 64 KiB lookup replies would emit minutes late to no one.
 ///
 /// A lookup is the arm that can afford to wait: it may dial the operator's
-/// indexer with a 10 s budget on each of connect, request and body, and its reply is a full 64 KiB frame that the
+/// indexer under one 10 s budget for the whole call, and its reply is a full 64 KiB frame that the
 /// driver emits at the mixnet's throttled rate. Each runs on its own task so a
 /// slow indexer cannot head-of-line block the next admission, and each takes a
 /// slot from [`MAX_CONCURRENT_LOOKUPS`] BEFORE it is spawned and holds it until
@@ -441,8 +441,8 @@ async fn build_lookup_reply(
         return Some(error_reply(nonce));
     }
     // `Hub::lookup` is the only work in this module that leaves the process,
-    // dialling the operator's indexer fresh on a queue miss, with three 10 s
-    // budgets in it. It is the reason the arm is bounded at all.
+    // dialling the operator's indexer fresh on a queue miss, under a 10 s
+    // budget per call. It is the reason the arm is bounded at all.
     let reply = match hub.lookup(&hash).await {
         LookupOutcome::Found { data, height } => LookupReply::Found { height, tx: data },
         LookupOutcome::NotFound => LookupReply::NotFound,
@@ -462,9 +462,9 @@ async fn build_lookup_reply(
     }
     match wire::encode_lookup_reply(&nonce, &reply) {
         Ok(frame) => Some(frame),
-        // The reply budget is nine bytes under the submit cap, so an indexer
-        // can return a transaction that fits nowhere in a reply frame. Fail
-        // closed rather than truncate.
+        // An indexer can return a transaction larger than a reply frame
+        // holds (a mined transaction can be ~2 MB). Fail closed rather than
+        // truncate.
         Err(err) => {
             tracing::warn!(reason = %err, "lookup reply could not be framed");
             Some(error_reply(nonce))
@@ -597,8 +597,8 @@ mod tests {
         // ~73 s of hub-age is dead on arrival; the constant must sit under that
         // with margin, and the arithmetic in its doc comment is what this pins.
         assert!(REPLY_DEADLINE <= Duration::from_secs(70));
-        // But not so tight that a healthy lookup on a slow indexer (three 10 s
-        // budgets) is thrown away.
+        // But not so tight that a healthy lookup on a slow indexer (a 10 s
+        // budget per call) is thrown away.
         assert!(REPLY_DEADLINE >= Duration::from_secs(30));
     }
 }
