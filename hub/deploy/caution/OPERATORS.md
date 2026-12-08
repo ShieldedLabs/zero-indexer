@@ -1,134 +1,126 @@
 # Running the zero-indexer-hub (operator guide)
 
-> **Status, 2026-08-17.** The live pair is **hub-6 + shim-9, in clearnet mode**
-> (`--http-submit`; the shim reaches the hub over HTTPS, not the mixnet). It is
-> attested, publicly verifiable, and fast: lookups 1.6–2.5 s, a diverted
-> migration retrievable from the hub's queue in ~1 s. Nym mode is built, tested,
-> and works end to end — but every hub run inside a Nitro enclave answers a
-> lookup in 30–90 s, and a debug console traced that to the enclave's networking
-> (a `socat` TAP-over-vsock relay that adds latency per frame; the nym-sdk's rate
-> controller correctly throttles to ~8 packets/s in response). Caution confirmed
-> the diagnosis and v2 enclaves with directly attached NICs are their fix. Until
-> then: clearnet. See "Clearnet mode" below for exactly what that keeps and gives
-> up. This block is the thing to update when Nym comes back.
+> **Mode at this time: clearnet.** Deploy the hub with `--http-submit`, so that
+> shims send to it over HTTPS. A lookup then takes 1.6 to 2.5 s. Nym mode is
+> built and tested, but inside a Nitro enclave a Nym-mode hub answers a lookup
+> in 30 to 90 s. See "Clearnet mode" below. Update this block when Nym mode
+> comes back.
 
-The hub is where diverted migrations land. Shims divert Orchard-touching and
-Sapling-touching `SendTransaction`s to it: over the **Nym mixnet** in Nym
-mode, or over HTTPS in clearnet mode; the hub holds them in a short-lived queue, then broadcasts them
-to the Zcash network through indexers you configure.
+The hub receives diverted migrations. Shims divert Orchard-touching and
+Sapling-touching `SendTransaction` calls to it, over the **Nym mixnet** or over
+HTTPS. The hub holds them in a short-lived queue. Then it broadcasts them to the
+Zcash network through the indexers that you configure.
 
-**Read this first: of the two components, this is the one that sees plaintext.**
-The shim's enclave hides migrations *from the indexer operator*. The hub is where
-that content arrives in the clear. It is therefore the component whose
-attestation matters most — an unattested hub proves nothing that running the
-binary on a laptop would not, while being trusted with exactly the data the
-system exists to protect.
+**Read this first: the hub is the component that sees plaintext.** The shim's
+enclave hides migrations from the indexer operator, and the hub receives them in
+the clear. Thus the hub's attestation matters most. An unattested hub proves no
+more than the same binary on a laptop.
 
-**One hub, today.** The current DEPLOYMENT runs a single hub, which is why there
-is no hub directory and a single address baked into every shim.
+**One hub, today.** The deployment runs one hub, so there is no hub directory,
+and each shim has one hub address.
 
-**But the target model is REPLICATION, not failover** (Taylor Hornby's rule,
-2026-08-17, recorded in `PRODUCTION.md`). Multiple hubs are fine for availability
-provided every hub receives IDENTICAL information: every shim submits every
-migration to EVERY hub, unconditionally. Zcash handles two hubs broadcasting the
-same batch fine. Lookups may pick a hub at random and retry elsewhere, because
-every hub can answer.
-
-What must never be built is STATEFUL ROUTING -- any scheme where a shim chooses
-its hub based on which one looks healthy. `REVIEW.md` #6 reached this
-independently and states the sharper version of the attack: preferring a primary
-creates an ISOLATION ORACLE, because a brief, targeted outage of the primary
-during one migration's retry isolates THAT migration. Taylor's rule states the
-broader one: an attacker who can make Hub1 look down to Shim1 and Hub2 look down
-to Shim2 has partitioned the anonymity set, without touching either hub. Both
-land on the same instruction -- submit to all hubs, always, never conditioned on
-health. That is why the section below is titled as
-the single-hub degraded case rather than as a failover design: failover is the
-wrong shape, not merely an unbuilt one.
+**The target model for more hubs is replication.** Each shim sends each
+migration to every hub, always. Two hubs that broadcast the same batch cause no
+problem on the network, and a lookup can go to any hub. Do not build stateful
+routing, that is, a shim that selects a hub by its health. A preferred primary
+is an isolation oracle (`hub/REVIEW.md` #6): a short outage of the primary during
+one migration's retry isolates that migration. Thus the recovery section below
+is a single-hub procedure, and failover is the wrong design.
 
 ## What the hub does, precisely
 
-- **Receives** submissions over its own Nym mixnet client. It cannot reply to a
-  sender who exposed their address instead of sending anonymously, and drops such
-  messages rather than queueing them.
-- **Queues** them in RAM, bounded by an explicit byte budget (64 MiB), which is
-  what bounds this enclave's memory against someone who simply keeps submitting,
-  and by 1024 entries split into three lanes: 896 for transactions whose proofs
-  verified, 112 for transparent-only spends, 16 for what it cannot verify.
-  Each note gets at most one verified entry at this hub. The hub refuses a
-  second verified transaction that spends a note it holds or relays, until the
-  first leaves the queue or a burn releases it.
-- **Reads the Orchard and Sapling nullifiers** each indexer reports mined
-  (`GetBlockRangeNullifiers`). The live read covers NU6.3 activation to the
-  tip: about 15 s from cold on mainnet for Orchard alone (measured
-  2026-11-23), then every 30 seconds. Admission does not wait for it. The check
-  is on when at least two views are current and not full, or the single view
-  is, when only one indexer is configured. A full view and a view that is not
-  current abstain. The log says `nullifier set synced` when it is on, and
-  `nullifier check is off` with `reason=quorum` when copies pass.
-- **Backfills the Sapling nullifiers** once per indexer, from Sapling
-  activation up to NU6.3, on its own task. A Sapling proof from any year still
-  verifies, so this history is necessary. The backfill runs again after each
-  restart, and a reorg cannot change it. Its mainnet time is still to be
-  measured. The log says `Sapling backfill complete for this indexer` for each
-  indexer.
+- **Receives** submissions: in Nym mode through its own mixnet client, and in
+  clearnet mode at `POST /`. It drops a Nym message that has no anonymous reply
+  path, because it cannot reply to it.
+- **Queues** them in RAM. A byte budget of 64 MiB bounds the enclave's memory.
+  The queue also holds at most 1024 entries, in three lanes: 896 for
+  transactions whose proofs verified, 112 for transparent-only spends, and 16
+  for transactions that the hub cannot verify.
+- **Holds one verified entry per note.** The hub refuses a second verified
+  candidate that spends a note that a verified entry holds. The first entry
+  holds the note until it leaves the queue and its flight ends, or until a
+  burn releases it. The hub checks only a candidate whose proofs it verifies.
+- **Reads the Orchard and Sapling nullifiers** that each indexer reports mined
+  (`GetBlockRangeNullifiers`), from NU6.3 activation to the tip, then every
+  30 seconds. On mainnet the first read takes about 15 s for Orchard alone.
+  Admission does not wait for it. The check is on when two or more views are
+  current and not full. With one indexer, its single view is sufficient. The
+  log shows `nullifier set synced`, or `nullifier check is off` with
+  `reason=quorum`.
+- **Backfills the Sapling nullifiers** once per indexer and after each
+  restart, from Sapling activation up to NU6.3. A Sapling proof from any year
+  still verifies, so this history is necessary. Its mainnet duration is not
+  measured yet. The log shows `Sapling backfill complete for this indexer`.
 - **Fails closed for Sapling.** A Sapling candidate gets a proven slot only when
-  at least two views (or the single view) are current and have the complete
-  backfill. Until then it goes to the unverified lane. The log says `Sapling
-  check is on` and `Sapling check is off` with `reason=quorum` at each change.
+  two or more views (or the single view) are current and have the complete
+  backfill. Until then it goes to the unverified lane. The log shows `Sapling
+  check is on` or `Sapling check is off` with `reason=quorum`.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
-  units. The hub keeps a reserve of 50 for other traffic, so a flush carries at
-  most 280: 216 for the proven and transparent lanes, and 64 for the
-  unverified lane. A transaction counts against its lane's budget from
-  admission until the flush that relays it ends.
-- **Flushes** the batch on a cadence, broadcasting every member to **every**
-  configured indexer — a migration that entered only one mempool is one outage
-  away from never being mined.
-- **Holds off** after each relay. The next flush waits until the cadence
-  height is `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks past the tip that the
-  hub read at the start of that relay. A started or restarted hub holds off
-  22 blocks from the tip that made it ready, before its first flush. The wait
-  uses the cadence clock, which runs ahead of the chain while the tip is
-  stale. Admission and requeue judge expiry at the end of the hold when it is
-  later than the next boundary.
-- **Answers lookups** so a wallet can see its own just-diverted transaction
-  before it is mined.
+  units. The hub keeps a reserve of 50, so a flush carries at most 280: 216 for
+  the proven and transparent lanes, and 64 for the unverified lane. A
+  transaction counts against its lane's budget from admission until the end of
+  the flush that relays it.
+- **Flushes** the batch every 60 blocks, to **every** configured indexer. A
+  migration in only one mempool is one outage away from never being mined.
+- **Holds off** after each relay. The next flush waits until the cadence height
+  is `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks past the tip that the hub
+  read at the start of that relay. A started hub also holds off 22 blocks from
+  the tip that made it ready. The wait uses the cadence clock. This clock runs
+  ahead of the chain while the tip is stale. When the hold ends after the next
+  boundary, admission and requeue judge expiry at the end of the hold.
+- **Answers lookups**, so that a wallet can see its diverted transaction before
+  it is mined.
 
-It checks what a junk submission must pay for, and leaves the rest to the
-network. A submission that touches Orchard must carry Halo2 proofs that verify,
-and one that touches Sapling must carry Groth16 proofs that verify. Both need
-signatures that verify when they have no transparent inputs, so each junk entry
-costs its sender a proof (about 2.6 core-seconds for the smallest Halo2 bundle).
-A copy of a mined Orchard or Sapling transaction is refused while its check is
-on, and so is a proof this hub
-already published to a verdict. Anchors, fees and mempool double spends need
-chain state the enclave does not hold: the hub broadcasts what passes and lets
-the network decide. It also queues and broadcasts transactions it could not
-parse, by design, in their own small lane.
+The hub checks what a junk submission must pay for. A submission that touches
+Orchard must carry Halo2 proofs that verify, and one that touches Sapling must
+carry Groth16 proofs that verify. Both must carry signatures that verify when
+they have no transparent inputs. Thus each junk entry costs its sender a proof:
+about 2.6 core-seconds for the smallest Halo2 bundle. While its check is on, the
+hub refuses a copy of a mined Orchard or Sapling transaction. It also refuses a
+proof that it already published to a verdict. Anchors, fees and mempool double
+spends need chain state that the enclave does not hold, so the network decides
+them. The hub also queues and broadcasts bytes that it cannot parse, in their
+own small lane.
 
-The queue is deliberately **not persisted**. An enclave is diskless, and
-persisting it would mean writing plaintext migrations somewhere the host could
-read them — the one thing this component exists to prevent. A restart drops the
-queue; see "Known failure modes".
+**Refusal reasons.** Over HTTP, a refusal is a JSON reply with
+`"disposition": "rejected"` and one of these `reason` values:
+
+| `reason` | Cause |
+|---|---|
+| `expiry_too_tight` | The transaction expires too soon for the flush that publishes it. |
+| `too_large` | The transaction is larger than the 64 KiB frame. |
+| `queue_full` | A lane, the byte budget, the entry cap or the lane's flush budget is full, or no proof-verification or HTTP admission slot is free. |
+| `tip_stale` | The hub does not trust its chain tip (see "Tip guard"). |
+| `draining` | The hub is shutting down. |
+| `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, the chain already holds the transaction, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
+
+Over Nym, `draining` and `rejected` go on the wire as `queue_full`
+(`hub/src/wire.rs`). A Nym shim does not wait for the answer, so no refusal
+reaches a wallet.
+
+The queue is **not persisted**. An enclave has no disk, and a persisted queue
+puts plaintext migrations where the host can read them. A restart drops the
+queue (see "Known failure modes").
 
 ## Prerequisites
 
-Same platform prerequisites as the shim (`shim/deploy/caution/OPERATORS.md`): a
-Caution account with a FIDO2 authenticator, the `caution` CLI, a push key, and a
-DNS name you control. Additionally:
+The platform prerequisites are the same as for the shim
+([`shim/deploy/caution/OPERATORS.md`](../../../shim/deploy/caution/OPERATORS.md)):
+a Caution account with a FIDO2 authenticator, the `caution` CLI, a push key, and
+a DNS name that you control. Also:
 
-- **Indexers to broadcast through**, each as a literal `IPv4:port` speaking gRPC
-  over TLS, plus the DNS name their certificates carry.
-- **Capacity and credit.** Fully-managed deploys refuse below a credit minimum,
-  and the enforced figure has disagreed with the dashboard's stated one. It fails
-  *before* building, so nothing is wasted, but budget for it.
+- **Indexers to broadcast through**, each as a literal `IPv4:port` that speaks
+  gRPC over TLS 1.3, and the DNS name on their certificates.
+- **Credit.** Caution refuses a fully managed deploy below a credit minimum,
+  and the enforced figure can differ from the dashboard. The check runs before
+  the build.
 
 ## Deploy
 
-Create the public repo for the assembled tree first (see "Verify"). Then pick
-the mode. **As of 2026-08-17 the deployed pair uses clearnet mode.**
+First, create the public repository for the assembled tree (see "Verify").
+Then select the mode.
 
-**Clearnet mode** (current):
+**Clearnet mode** (the mode at this time):
 
 ```bash
 sh hub/deploy/caution/assemble-caution.sh \
@@ -141,13 +133,13 @@ sh hub/deploy/caution/assemble-caution.sh \
   --http-submit
 ```
 
-`--http-submit` opens `POST /` for shims to submit over HTTPS. There is no
-mixnet client, no `--nym-egress`, and `/nym-status` will (correctly) report
-`mixnet_connected: false`. Shims are assembled with `--hub <ip>:443 --hub-tls
-<hub-domain>` — the hub's IP is only known after deploy, so the hub goes first.
+`--http-submit` opens `POST /` for shims. There is no mixnet client, and
+`/nym-status` correctly reports `mixnet_connected: false`. Assemble each shim
+with `--hub <ip>:443 --hub-tls <hub-domain>`. You know the hub's IP only after
+its deploy, so deploy the hub first.
 
-**Nym mode** (built and tested; re-enable when the enclave network path
-supports it — see the status block at the top):
+**Nym mode** (built and tested; use it again when the enclave network path
+supports it):
 
 ```bash
 sh hub/deploy/caution/assemble-caution.sh \
@@ -158,47 +150,46 @@ sh hub/deploy/caution/assemble-caution.sh \
   --tls-domain  <hub-domain> \
   --app-source  https://github.com/ShieldedLabs/zero-hub \
   --nym --ack-wait-ms 15000 \
-  --nym-egress  92.39.63.14/32:443:tcp \
-  --nym-egress  172.104.178.252/32:443:tcp \
+  --nym-egress  <validator.nymtech.net IP>/32:443:tcp \
+  --nym-egress  <cdn1.media-platform.net IP>/32:443:tcp \
   --nym-egress  0.0.0.0/0:9000:tcp
 ```
 
-Or drive either mode with `deploy.sh` and a `deploy.env` (see
-`deploy.env.example`), which also publishes the app-source and polls the hub's
-address for you.
+When you assemble, get the IPs with `dig +short validator.nymtech.net` and
+`dig +short cdn1.media-platform.net`. Add one rule for each address. You can
+also run either mode with the root `deploy.sh` and a `deploy.env` (see
+`deploy.env.example`). The script also publishes the app source, and for a Nym
+hub it reads the hub's address.
 
-Notes that apply to both:
+Notes for both modes:
 
-- `--indexers` are literal IPv4 addresses. The hub resolves **no DNS** for
-  them (the DNS relay rule is for the in-enclave Caddy's certificate), so a
-  poisoned answer has nothing to poison.
-- **Each diverting shim's `--backend` operator must differ from the operator of
-  the `--indexers`.** On a queue miss the hub looks the txid up there,
-  so a hub pointed at a shim's own backend hands that backend every such txid.
-  Compare operators, beyond IPs and names: one operator can serve two addresses
-  under two names.
-- **`--indexer-tls` is not optional in practice.** Without it the broadcast hop
-  is plaintext and the enclave's parent host reads every batch in the clear
-  moments before it is public — which would undo most of the reason this runs in
-  an enclave.
-- The two `443` egress rules in Nym mode are **two of the SDK's three built-in
-  nym-api endpoints** (`validator.nymtech.net`, `cdn1.media-platform.net`). The
-  SDK shuffles them and an enclave allowlist DROPS blocked packets, so each
-  blocked attempt costs a 30 s timeout; with only one allowed, ~2/3 of client
-  builds started on a dead endpoint. The third (Fastly) is deliberately excluded:
-  shared CDN edges. Both IPs are DNS snapshots — re-derive on every redeploy.
-- `--nym-gateway <identity>` pins the entry gateway. It **works** (verified
-  against four public gateways, 2026-08-14) and the hub's address embeds its
-  gateway, so pinning keeps the address stable across rebuilds. It needs a
-  matching `--nym-egress <gateway-ip>/32` rule; a mismatch fails closed with no
-  console. Gateway choice is NOT a throughput lever (measured).
-- `--ack-wait-ms 15000` raises the SDK's ack-wait before retransmission. It is
-  harmless and slightly helpful; it is NOT the fix for enclave slowness (the
-  enclave hub never retransmits — the debug console showed zero).
-- **Never pass `--debug` on a hub wallets point at.** Debug mode disables
-  attestation. Use a debug hub only for diagnosis.
+- `--indexers` takes literal IPv4 addresses. The hub resolves **no DNS** for
+  them, so there is no answer to poison. The manifest's DNS relay rule is for
+  the in-enclave Caddy's certificate.
+- **Use indexers from an operator other than each diverting shim's `--backend`
+  operator.** On a queue miss, the hub looks up the txid on its
+  indexers. A hub that uses a shim's own backend thus gives that backend each
+  such txid. Compare operators: one operator can serve two addresses under two
+  names.
+- **`--indexer-tls` is mandatory.** The assembler refuses to run without it.
+  Without TLS, the enclave's parent host reads each batch just before it is
+  public.
+- The two `443` rules in Nym mode are two of the three nym-api endpoints in the
+  SDK. The SDK shuffles them, and the enclave drops packets to a blocked
+  address, so each blocked attempt costs a 30 s timeout. Do not add the third
+  endpoint, a Fastly front door with shared CDN addresses. The IPs are DNS
+  snapshots: get them again for each redeploy.
+- `--nym-gateway <identity>` pins the entry gateway. The hub's address contains
+  its gateway, so a pin keeps the address the same across rebuilds. It must
+  have a matching `--nym-egress <gateway-ip>/32` rule. A mismatch fails closed,
+  with no console. A pin does not increase throughput.
+- `--ack-wait-ms 15000` increases the SDK's wait for an ack before a
+  retransmit. Use it on an enclave hub. It removes most duplicate reply
+  fragments. It does not fix the slow enclave path.
+- **Never use `--debug` on a hub that wallets use.** Debug mode turns off
+  attestation.
 
-Then, from the directory it creates:
+Then, from the directory that the assembler makes:
 
 ```bash
 caution login --qr --username <name>
@@ -207,8 +198,10 @@ caution apps create           # prints the app id
 git push caution main         # builds, boots, health-checks (~20 min cold)
 ```
 
-DNS ordering, the ACME race, and the certificate budget behave exactly as
-described in the shim guide — read that section; it applies here unchanged.
+The DNS order, the ACME race and the certificate budget are the same as for the
+shim: read the shim guide,
+[`shim/deploy/caution/OPERATORS.md`](../../../shim/deploy/caution/OPERATORS.md).
+Record each production certificate in [`RESTARTS.md`](RESTARTS.md).
 
 ## Verify
 
@@ -216,153 +209,98 @@ described in the shim guide — read that section; it applies here unchanged.
 caution verify --attestation-url https://<hub-domain>/attestation
 ```
 
-Pass `--attestation-url` explicitly: a fully-managed app writes no
-`.caution/deployment.json`, so verify has nothing to infer from, and the error it
-prints suggests `caution init`, which would wrongly provision an AWS stack.
+Give `--attestation-url` explicitly. Without it, verify can suggest `caution
+init`, which provisions an AWS stack. Do not run `caution init`. Expect `✓
+Attestation verification PASSED`, with all three PCRs reproduced and the TLS
+certificate binding verified.
 
-Expect `✓ Attestation verification PASSED` with all three PCRs reproducing and
-the TLS certificate binding verified.
-
-**Do it the way an outsider would, or it proves less than you think.** `caution
-verify` builds from the directory you run it in. Run from your own assembled
-tree it proves "the enclave matches my laptop", which is only as trustworthy as
-your laptop. The claim that matters is that a **fresh clone of the public repo**
-reproduces the live enclave:
+**Verify as an outsider does.** `caution verify` builds from the directory that
+you run it in. From your own assembled tree, a PASS shows only that the enclave
+matches your laptop. Verify from a **fresh clone of the public repository**:
 
 ```bash
 git clone https://github.com/ShieldedLabs/zero-hub && cd zero-hub
 caution verify --attestation-url https://<hub-domain>/attestation
 ```
 
-That requires the public repo's `main` to be at the EXACT assembled commit the
-enclave was built from — the manifest names it, and verify rebuilds "at the
-manifest commit". Each assemble is a fresh git history, so the push is a
-force-push, and it must land BEFORE the enclave push: a verifier who arrives in
-the gap gets a PCR mismatch indistinguishable from a compromised enclave. This
-step was skipped by hand once (2026-08-17) and caught only by checking; put it in
-the same script as the enclave push, or use `deploy.sh`, which does it.
+The manifest pins the branch and the commit, and verify rebuilds at that
+commit. Thus push the exact assembled commit to `main` of the `--app-source`
+repository, and tag it, because a branch tip moves. Caution's git remote is
+push-only, so this repository is an auditor's only route to what you deployed.
+The first assemble into a new directory makes a new git history, so that first
+push must be a force-push. A re-assemble into the same directory keeps `.git`,
+so the next push is a fast-forward.
 
-A PASS proves the enclave runs the tree in `zero-hub`. Steps 3 to 5 of the
+While the public tree and the enclave differ, a verifier gets a PCR mismatch
+that looks the same as a compromised enclave. For a new app, publish before the
+enclave push. For a redeploy, the old enclave stays live during the build, so
+each order leaves a gap: keep it short. `deploy.sh` pushes `main` and a
+`deploy-<app-id>` tag after the enclave push.
+
+A PASS shows that the enclave runs the tree in `zero-hub`. Steps 3 to 5 of the
 [auditor procedure](../../../AUDITING.md) tie that tree to
 `ShieldedLabs/zero-indexer`, check its parameters, and check the network path.
 
-**Measured, 2026-08-17, from fresh public clones with the build cache cleared:**
-hub-6 (`zero-hub` @ `a1e703a8`) and shim-9 (`zero-shim` @ `cc70e9af`) both
-`PASSED` — all three PCRs and the TLS binding — against the live enclaves. Both
-halves of the deployed pair are independently verifiable. Note PCR2 was
-identical across every build all week (`21b9efbc…`) while PCR0/1 tracked the
-application: PCR2 does not identify the code, which is why all three are
-required.
-
-**Require all three PCRs. Do not accept a PCR2 match alone.** Advice circulated,
-while PCR0/1 were failing for an unrelated reason, that "PCR2 is the application
-layer and the check that matters". That is wrong on this platform: measured
-2026-08-14, the attested hub and the attested shim — two entirely different
-binaries — produced **byte-identical PCR2** (`21b9efbc…`), while PCR0/PCR1
-differed per application (`218d1f64…` hub, `accb679a…` shim). PCR2 does not
-distinguish the application, so an attestation accepted on PCR2 alone would prove
-only that *some* Caution enclave is running, not that it is running the reviewed
-hub — which for the component holding plaintext migrations is the whole point.
-(Empirical observation; not confirmed with Caution which layer each index
-measures.)
-
-**Re-verified independently 2026-08-18, straight from the signed attestations of
-two live apps** (`POST /attestation` with a nonce, COSE payload decoded, no
-`caution verify` in the loop), and it turned up two things this section did not
-record:
-
-| PCR | shim-10 | hub-6 | Reading |
-|---|---|---|---|
-| 0 | `ed131501…` | `608621de…` | differs per application |
-| 1 | `ed131501…` | `608621de…` | differs per application, **and equals PCR0** |
-| 2 | `21b9efbc…` | `21b9efbc…` | **identical** — the shared base, does not identify code |
-| 3 | `6eab08ea…` | `597eaa50…` | differs, but this is the **IAM role** under standard Nitro |
-| 4 | `af50754c…` | `8c59e320…` | differs, but this is the **instance ID** — changes every redeploy |
-
-1. **PCR0 and PCR1 are byte-identical within each enclave.** So "all three PCRs"
-   is really ONE distinct code-binding value, reported twice, plus a constant.
-   The guidance to require all three stays correct — it includes the values that
-   do track the application — but it should not be read as three independent
-   confirmations, and nobody should quote it as such to an auditor.
-2. **PCR3 and PCR4 differ too, and must NOT be read as code measurements.** Under
-   AWS's documented layout they are the parent instance's IAM role and instance
-   ID. PCR4 in particular changes on every redeploy, so it can never belong in a
-   reproducible expectation.
-
-Note also that AWS documents PCR2 as *the application* measurement. We observe
-the exact opposite, and PCR1 (documented as kernel + bootstrap, and therefore
-expected to be IDENTICAL across two enclaves on one platform) instead tracks the
-application. Caution's EIF layout is therefore not the standard one, which makes
-the question below worth asking rather than assuming.
-
-The 2026-08-14 PCR2 value (`21b9efbc…`) reproduced exactly on 2026-08-18 across a
-redeploy, which is what a stable base layer should do.
-
-Publish the assembled tree to the `--app-source` repo — `main`, plus a tag on the
-deployed commit, since the manifest pins branch **and** commit and a branch tip
-moves. Caution's own git remote is push-only, so this published repo is the only
-route an auditor has to what you deployed. `deploy.sh` does this
-automatically on an attested deploy.
+**Check all three PCRs. Do not accept a PCR2 match alone.** A live hub and a
+live shim gave the same PCR2 (`21b9efbc…`) in their signed attestations. Thus
+PCR2 does not identify code. PCR0 and PCR1 change with the
+application, and within one enclave they are equal: one code value, given two
+times. Do not tell an auditor that the three PCRs are three independent
+confirmations. PCR3 and PCR4 differ too, but under the standard Nitro layout
+they are the parent's IAM role and instance ID. PCR4 changes on each redeploy,
+so never put PCR3 or PCR4 in a reproducible expectation.
 
 ## Handing your address to shims
 
-The hub's Nym address is what every shim is built against. Read it with:
+Each Nym-mode shim is built against the hub's Nym address. Read it with:
 
 ```bash
 curl https://<hub-domain>/nym-address
 ```
 
-That endpoint exists because an attested enclave has **no SSH**: without it the
-address could be read *or* the binary proved, never both. It returns `503` with an
-explicit message until the mixnet client has connected, so an empty answer is
-never mistaken for a valid address.
+An attested enclave has **no SSH**, so this endpoint is how you read the
+address without a debug build. It returns `503` with an explicit message until
+the mixnet client connects, so an empty answer is never a valid address. Send
+the address to each shim operator, who puts it in the shim with `--hub-nym`.
+There is no discovery mechanism: the handoff is a human message.
 
-Hand that string to each shim operator; they bake it in with `--hub-nym`. There is
-no discovery mechanism — the handoff is a human message, which is a deliberate
-simplification of the one-hub design.
-
-`/healthz` answers `200 ok` while the hub trusts its chain tip, and `503 tip
-stale` while it would refuse a send as `tip_stale`: from a start until the tip
-warm-up ends, and once no node has reported a new block for 5 minutes. Nothing
-exposes queue depth, batch size, or counts: those would be an oracle for the
-anonymity-set size.
+`/healthz` answers `200 ok` while the hub trusts its chain tip. It answers `503
+tip stale` while the hub refuses a send as `tip_stale`: from a start until the
+tip warm-up ends, and when no indexer has reported a new block for 5 minutes.
+No endpoint shows the queue depth, the batch size or counts. Those values are an
+oracle for the size of the anonymity set.
 
 ### Is the hub actually reachable? Check `/nym-status`, not the other two
 
 ```
 curl https://<hub-domain>/nym-status
-{"mixnet_connected":true,"address_published":true,"client_deaths":0,"consecutive_rebuild_failures":0,"indexer_tls_probe_group":"X25519MLKEM768"}
+{"mixnet_connected":true,"address_published":true,"client_deaths":0,"consecutive_rebuild_failures":0,"driver_running":true,"address_generation":1,"indexer_tls_probe_group":"X25519MLKEM768"}
 ```
 
-**`/nym-address` and `/healthz` cannot tell you this, by design.** The address is
-deliberately KEPT when the mixnet client dies — shims are baked against it, and it
-comes back on rebuild — so `/nym-address` answers 200 whether or not the hub can
-currently receive anything, and `/healthz` follows the chain tip, not the mixnet
-client.
-
-That combination is not hypothetical. On 2026-08-14 an attested hub answered both
-with 200 for hours while carrying no mixnet traffic at all; a shim and hub run
-locally against the same public mixnet round-tripped a lookup in 5.6 s, which is
-what identified the deployed hub rather than the network.
+`/nym-address` and `/healthz` cannot show mixnet reception. The hub keeps its
+address when the mixnet client stops, because shims use that address and a
+rebuild reuses it. Thus `/nym-address` answers 200 while the hub receives
+nothing, and `/healthz` follows the chain tip only. An attested hub has answered
+200 on both for hours with no mixnet traffic.
 
 | field | alert when |
 |---|---|
-| `mixnet_connected` | `false` — **the hub is receiving nothing**; every shim's diverts are failing closed |
-| `address_published` | `false` after startup — the client has never connected |
+| `mixnet_connected` | `false`: **the hub receives nothing**, and every shim's diverts fail closed |
+| `address_published` | `false` after startup: the client has never connected |
 | `client_deaths` | climbing: gateway churn |
-| `consecutive_rebuild_failures` | growing — it is down and not recovering; at 60 it takes a NEW identity and every shim needs re-pointing |
-| `indexer_tls_probe_group` | `"X25519MLKEM768"`: every indexer probe in the latest round completed with the hybrid group. `"classical"`: at least one completed handshake chose a classical group. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: a probe handshake failed in the latest round, and none completed classical. `"plaintext"`: the hop has no TLS (`ZIH_INDEXER_TLS` unset), so no probe runs |
+| `consecutive_rebuild_failures` | growing: the client is down and does not recover. At 60 failed rebuilds, or 5 short-lived clients in a row, the hub takes a NEW identity, and every shim must get the new address |
+| `driver_running` | `false`: no task tries to reconnect the client. Restart the hub |
+| `address_generation` | above `1`: the address changed, and every shim with the old address is wrong |
+| `indexer_tls_probe_group` | `"X25519MLKEM768"`: every indexer probe in the latest round completed with the hybrid group. `"classical"`: one or more completed handshakes chose a classical group. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: a probe handshake failed in the latest round, and none completed classical. `"plaintext"`: the hop has no TLS (`ZIH_INDEXER_TLS` unset), so no probe runs |
 
-Poll `mixnet_connected`. It is the single field that says whether the system is
-carrying migrations. Poll `/healthz` beside it: a hub with a stale tip refuses
-every migration it is carried.
+Poll `mixnet_connected`: it shows if the system carries migrations. Poll
+`/healthz` with it, because a hub with a stale tip refuses every migration.
 
 ## Clearnet mode: a documented, temporary step down (2026-08-17)
 
-The hub can run WITHOUT its mixnet client, accepting submissions over clearnet
-HTTPS at `POST /` (`--http-submit` on assemble → `ZIH_HTTP_SUBMIT=true`). As of
-2026-08-17 the deployed pair (hub-6, shim-9) runs this way. Know exactly what it
-keeps and what it gives up, because it is easy to mistake for "no privacy":
+The hub can run with no mixnet client and accept submissions over HTTPS at
+`POST /` (`--http-submit` on assemble sets `ZIH_HTTP_SUBMIT=true`). This mode
+keeps most of the privacy:
 
 | Property | Nym mode | Clearnet mode |
 |---|---|---|
@@ -370,282 +308,257 @@ keeps and what it gives up, because it is easy to mistake for "no privacy":
 | Operator's indexer never sees the migration | ✅ | ✅ |
 | Hub attested; publicly reproducible from `zero-hub` | ✅ | ✅ |
 | Hub sees migration plaintext (it always must; it broadcasts) | ✅ | ✅ |
-| Wallet lookups | 30–90 s from an enclave | sub-second |
-| **Shim ↔ hub link unlinkable** | ✅ | ❌ **the hub sees which shim sent each migration, and when** |
-| **Each divert hidden on the shim host's egress** | ✅ cover traffic | ❌ **a fresh connection and one 64 KiB frame per divert** |
+| Wallet lookups | 30 to 90 s from an enclave | 1.6 to 2.5 s |
+| **Shim to hub link unlinkable** | ✅ | ❌ **the hub sees which shim sent each migration, and when** |
+| **Each divert hidden on the shim host's egress** | ✅ cover traffic | ❌ **a new connection and one 64 KiB frame per divert** |
 
-The last two rows are the mixnet's specific contribution. With one shim and one
-hub the shim-to-hub link is trivially known regardless, so today that loss is
-near zero; it grows with the fleet, which is exactly when Nym must return. The
-egress row matters against the shim's cloud provider and the network path to
-the hub. The shim's operator learns each divert from its own indexer in either
-mode, and at batch size one that names the transaction (shim `OPERATORS.md`,
-"What this does and does not hide").
+The last two rows are the mixnet's contribution. With one shim and one hub, the
+shim-to-hub link is known in both modes, so that loss is small at this time. It
+grows with the fleet. The egress row applies against the shim's cloud provider
+and the network path to the hub. In both modes, the shim's operator learns each
+divert from its own indexer, and at batch size one that identifies the
+transaction (shim
+[`OPERATORS.md`](../../../shim/deploy/caution/OPERATORS.md), "What this does and
+does not hide").
 
-**Why:** every hub inside a Nitro enclave answered lookups in 30–90 s, and a
-debug console showed the cause directly — the nym-sdk's send-rate controller
-throttles the enclave hub to ~8 packets/s because its buffer to the gateway
-websocket fills with cover traffic alone, where a laptop hub sits at 50/s. Not
-our code, config, CPU, gateway, or the mixnet (each measured); it is the rate the
-enclave's egress path drains one TCP socket, and it is being raised with Caution
-(`CAUTION_QUESTIONS.md`).
+**Cause.** A debug console showed that the nym-sdk rate controller limits an
+enclave hub to about 8 packets/s. Cover traffic alone fills its buffer to the
+gateway. A hub on a laptop runs at 50 packets/s. The limit is the rate
+at which the enclave's egress path drains one TCP socket. Caution confirmed the
+diagnosis, and their v2 enclaves with directly attached network interfaces are
+the fix.
 
-**Re-enable path:** assemble the hub with `--nym` (and the egress rules) instead
-of `--http-submit`; assemble shims with `--hub-nym <address>` instead of
-`--hub <ip:port> --hub-tls <name>`. Nothing else changes; both binaries already
-contain both paths.
+**To go back to Nym mode,** assemble the hub with `--nym` and its egress rules,
+and without `--http-submit`. Assemble each shim with `--hub-nym <address>`, and
+without `--hub` and `--hub-tls`. Both binaries already contain both paths.
 
 ## Tip guard: who can move the hub's chain tip
 
-The hub schedules every flush and judges every expiry against one number: the
-chain tip its indexers report. It takes the highest answer, so one lagging
-indexer cannot slow the flush clock. The highest answer also wins when it is a
-lie. So on mainnet (`ZIH_NETWORK=mainnet`) the hub judges each answer first:
+The hub schedules every flush and judges every expiry against the chain tip
+that its indexers report. It takes the highest answer, so one lagging indexer
+cannot slow the flush clock. The highest answer also wins when it is a lie.
+Thus on mainnet (`ZIH_NETWORK=mainnet`) the hub judges each answer first:
 
-- **Band.** An answer must sit between a compiled anchor height and a
-  ceiling of that anchor plus one block per 25 s plus slack. The slack is 200
-  blocks at the anchor and grows with time (about 2,900 blocks 60 days later).
-  The ceiling refuses absurd heights. The floor stays at the anchor, so a long
-  mainnet halt keeps the real tip in the band.
-- **Rate.** A new high must be a climb the chain could make from every high the
-  hub accepted in the last 24 hours, and from its boot height. Each window
-  allows the Poisson mean plus five standard deviations: 9 blocks in 30 s, 101
-  in 25 minutes.
-- **Warm-up.** After boot the hub follows each new high without the rate
-  check, and refuses submissions with `tip_stale`. The warm-up lasts at least
-  5 minutes and ends at the first new high after that which passes the rate
-  check. A new high that fails it starts the anchor again, so an indexer that
-  is behind or still syncing at boot is followed until it reaches the tip.
-  `tip warm-up complete; admission open` in the log marks the end.
+- **Band.** An answer must be between a compiled anchor height and a ceiling:
+  the anchor plus one block per 25 s, plus slack. The slack is 200 blocks at the
+  anchor and grows with time (about 2,900 blocks 60 days later). The floor
+  stays at the anchor, so the real tip stays in the band after a long halt.
+- **Rate.** The chain must be able to reach a new high from the boot height,
+  and from each high accepted in the last 24 hours. The limit for each window is
+  the Poisson mean plus five standard deviations: 9 blocks in 30 s, 101 in 25
+  minutes.
+- **Warm-up.** After boot, the hub follows each new high without the rate check,
+  and refuses submissions with `tip_stale`. The warm-up lasts at least 5
+  minutes. It ends at the first later new high that passes the rate check. A new
+  high that fails the check starts the anchor again. Thus the hub follows a
+  syncing indexer until it reaches the tip. The log line
+  `tip warm-up complete; admission open` marks the end.
 - **Liveness.** Only a new high counts as the chain advancing. A tip that holds
-  still or oscillates goes stale after 5 minutes: admission closes, and the
+  still or oscillates goes stale after 5 minutes. Admission then closes, and the
   flush cadence free-runs on the 25 s clock.
 
-Testnet and regtest run unguarded, because their blocks follow a different
-rate.
+Testnet and regtest run unguarded, because their blocks follow a different rate.
 
-**What an indexer operator can still do.** If every indexer you configure
-belongs to one operator, that operator keeps a bounded lever:
+**What an indexer operator can still do.** If one operator runs every indexer
+that you configure, that operator has a bounded lever:
 
 1. Shift flush timing within the plausible rate: about twice the flush rate in
    a burst, 9% faster over a day.
 2. Hold a steady lead of about 16 blocks. The hub then refuses tight expiries
    for as long as the lead lasts.
-3. Hold the tip still, or keep it jumping during the warm-up. Admission
-   closes.
+3. Hold the tip still, or make it jump during the warm-up. Admission closes.
 4. Report low heights slowly enough to keep the hub live while the real chain
    runs ahead. Queued migrations can then expire.
-5. At boot, report any height in the band. It sticks until the real chain
+5. At boot, report any height in the band. It stays until the real chain
    catches up.
 
 In Nym mode a refusal reaches neither the shim nor the wallet, so 2 and 3 are
-silent losses. Indexers from several operators close 3 and 4, because the
-highest answer is then an honest one. 1, 2 and 5 need only the highest answer;
-closing them takes a majority rule across independent operators, which is
-future work.
+silent losses. Indexers from different operators close 3 and 4, because the
+highest answer is then honest. To close 1, 2 and 5, a majority rule across
+independent operators is necessary. That rule is future work.
 
-One honest event also trips the guard:
+One honest event also trips the guard. After the warm-up, if an indexer lags the
+chain by L blocks and then catches up at once, the hub refuses submissions for
+about (L/5)² blocks.
 
-- If, after the warm-up, an indexer lags the chain by L blocks and then
-  catches up at once, the hub refuses submissions for about (L/5)² blocks.
-
-The band trusts the enclave's wall clock, and the rate windows trust its
-monotonic clock. On mainnet the hub refuses to start with a clock that reads
-before the anchor.
+The band uses the enclave's wall clock, and the rate windows use its monotonic
+clock. On mainnet the hub refuses to start with a clock that reads
+earlier than the anchor.
 
 ## Known failure modes
 
-**1. A restart changes your address and silently breaks every shim.** The identity
-lives in RAM. A client *reconnect* keeps it (fixed deliberately, because the SDK
-reconnects often), but a **process restart** mints a new one. Every shim keeps
-sending to the old address and keeps answering its wallets with success, so each
-migration is silently lost until that shim is re-pointed. After 60 consecutive
-failed rebuilds the hub also deliberately takes a fresh identity to get back onto
-the mixnet at all, logging loudly.
+**1. A restart changes your address and silently breaks every shim.** The
+identity is in RAM. A client *reconnect* keeps it. A **process restart** makes a
+new one. Each shim continues to send to the old address and to tell its wallets
+that the send succeeded, so each such migration is lost. The hub also takes a
+new identity after 60 failed rebuilds or 5 short-lived clients in a row, and
+logs `NYM ADDRESS CHANGED`.
 
-- **Detect:** poll `/nym-address` and alert on change.
-- **Recover:** send the new address to every shim operator; each re-assembles and
-  redeploys. Plan for this being slow, and prefer not restarting the hub.
+- **Detect:** alert when `/nym-address` or `address_generation` changes.
+- **Recover:** send the new address to every shim operator. Each one
+  re-assembles and redeploys. This is slow, so restart the hub only when
+  necessary.
 
-**2. A restart drops queued migrations that wallets were already told succeeded.**
-Shims answer the wallet as soon as a migration is dispatched onto the mixnet, and
-your queue is RAM-only until the next flush. A restart in that window loses those
-migrations with no error reaching anyone. Inherent to the diskless design.
-Consequence to communicate: **wallets must resend when a transaction never
-confirms.** Resends are safe — the queue deduplicates on payload hash.
+**2. A restart drops queued migrations that wallets show as sent.**
+A Nym shim tells the wallet that the send succeeded when it gives the migration
+to the mixnet. Your queue is in RAM until the next flush, and a restart in that
+window loses those migrations with no error. Tell wallets: **send a transaction
+again when it does not confirm.** A resend is safe, because the queue removes
+duplicates by payload hash.
 
-**3. Mixnet bandwidth exhaustion.** Nym's free tier meters volume and your client
-emits continuous cover traffic. When it runs out, reception stops. No ticketbook
-(paid credential) mechanism is wired up yet.
+**3. Mixnet bandwidth exhaustion.** Nym's free tier meters volume, and your
+client sends continuous cover traffic. When the volume runs out, reception
+stops. The hub has no ticketbook (paid credential) support yet.
 
 **4. Anyone can fill your queue's free lanes, and the proven lane for a proof per entry.**
-Submission is open to all. Three doors reach the queue: the mixnet address you
-publish at `/nym-address`, clearnet `POST /` when `ZIH_HTTP_SUBMIT=true`, and the wallet port
-of every shim, which diverts unparseable bytes on purpose. The queue holds 64 MiB
-or 1024 entries (`MAX_QUEUE_ENTRIES`), split into three lanes:
+Three doors reach the queue: the mixnet address at `/nym-address`, clearnet
+`POST /` when `ZIH_HTTP_SUBMIT=true`, and the wallet port of every shim. A shim
+diverts unparseable bytes on purpose. The queue holds 64 MiB or 1024 entries
+(`MAX_QUEUE_ENTRIES`), in three lanes:
 
 - **Proven** (896 entries): Orchard and Sapling transactions with no
-  transparent inputs whose proofs and signatures verify. A transaction whose
-  only shielded bundle is Sapling needs one or more Sapling spends. Honest
-  migrations land here. Each junk entry costs its sender a real proof, about
-  2.6 core-seconds for Halo2, so a sustained fill costs about 1 to 2 cores. The hub refuses a copy of a transaction every
-  indexer reports mined, and a proof it already published to a verdict.
-- **Transparent** (112 entries): transparent-only spends, such as a TEX
+  transparent inputs, whose proofs and signatures verify. A transaction whose
+  only shielded bundle is Sapling must have one or more Sapling spends. Honest
+  migrations go here. Each junk entry costs a real proof, about 2.6
+  core-seconds for Halo2. The flush budget fills before the entry cap: proofs
+  with a total cost of 216 units close the lane for one window. The hub refuses
+  a copy of a transaction that every current view reports mined, and a proof
+  that it already published to a verdict.
+- **Transparent** (112 entries): transparent-only spends, for example a TEX
   payment's second leg whose parent the queue does not hold. Free to fill.
-- **Unverified** (16 entries): unparseable bytes, a circuit era this build has
-  no key for, an Orchard or Sapling transaction with transparent inputs,
-  Sapling outputs with no spend and no Halo2 bundle, and a Sapling transaction
-  while the Sapling check is off. Free to fill.
+- **Unverified** (16 entries), free to fill. It takes:
+  - unparseable bytes, and a circuit era that this build has no key for;
+  - an Orchard or Sapling transaction with transparent inputs;
+  - Sapling outputs with no spend and no Halo2 bundle;
+  - a Sapling transaction while the Sapling check is off.
 
-A full lane refuses its own submissions `queue_full`, and the other lanes stay
-open. `queue_full` also means that the lane's flush budget is spent (see "What
-the hub does, precisely"). A transaction whose cost is above its lane's budget
-gets `queue_full` on every try, also into an empty queue. A transaction with a
-cost of 281 to 330 can go in a block, and this hub does not take it. While a
-lane is full:
+A full lane refuses its own submissions with `queue_full`, and the other lanes
+stay open. `queue_full` also means that the lane's flush budget is spent. A
+transaction with a cost above its lane's budget gets `queue_full` on every try,
+also into an empty queue. Thus a proven or transparent transaction with a cost
+of 217 to 330 can go in a block, but this hub does not take it. While a lane is
+full:
 
 - A clearnet shim tells its wallet (`error_code -1`).
-- Over the mixnet the wallet was already told success, so the transaction is
-  lost silently. A ZIP 318 migration expires 30 to 60 days out, and the wallet
-  keeps its notes locked until then.
+- Over the mixnet, the transaction is lost silently. A ZIP 318 migration
+  expires 30 to 60 days later, and the wallet keeps its notes locked until then.
 
 How long a burst lasts depends on the junk:
 
 - **Unparseable junk** leaves at the flush that publishes it. Your indexers
-  reject each entry once, and admission opens again. To hold the lane shut, a
-  sender must repeat the burst every window.
+  reject each entry once. To keep the lane closed, a sender must send the burst
+  again each window.
 - **Forged parseable junk** in the transparent or unverified lane stays longer.
-  The node answers with a verification error, which the hub reads as
-  `Retryable`, so each entry goes back on the queue. An entry with no expiry
+  The hub reads each node error that is not on its permanent list as
+  `Retryable`, and puts the entry back. An entry with no expiry
   (`nExpiryHeight == 0`) or a far expiry leaves only when its attempts pass
   `MAX_REQUEUE_ATTEMPTS` (8). That is nine publications, so one burst holds the
   lane for up to nine flush windows, about 225 minutes.
-- **Proven-lane junk** proves against the sender's own tree, so the node
-  refuses its anchor. The hub burns those proofs and drops the entry at that
-  flush. Behind an indexer that relays the refusal as retryable, the entry
-  stays up to nine flush windows, as forged parseable junk does.
+- **Proven-lane junk** proves against the sender's own tree, so the node refuses
+  its anchor. At the first unanimous anchor refusal, the hub marks the proofs
+  and puts the entry back. At the next flush with a fresh tip, it burns the
+  proofs and drops the entry. Behind an indexer that relays the refusal as
+  retryable, the entry stays up to nine flush windows.
 
 - **Detect:** `submission refused at admission` with `reason=queue_full`, and a
   `flush published` line with `flush_size` near a lane's size and
   `achieved_batch_size` near zero.
-- **Recover:** wait it out. The next flush clears unparseable junk and burned
-  proven-lane junk. Forged parseable junk clears at the flush where
-  `dropped_exhausted` is near its lane's size; until then each `flush published`
-  line shows `requeued` near that size. That flush also logs `gave up on
-  migrations that could not be placed; they exist nowhere else`. Read its
-  `reason` field, a sample failure from that flush: a verification error means
-  the junk is leaving, and a transport failure means an outage dropped honest
-  migrations. A small count is still lost migrations.
+- **Recover:** wait. The next flush clears unparseable junk, and the flush after
+  it clears proven-lane junk. Forged parseable junk clears at the flush where
+  `dropped_exhausted` is near its lane's size. Until then, each `flush
+  published` line shows `requeued` near that size. That flush also logs `gave
+  up on migrations that could not be placed; they exist nowhere else`. Read its
+  `reason` field, a sample failure from that flush. A verification error means
+  that the junk is leaving. A transport failure means that an outage dropped
+  honest migrations. A small count is still lost migrations.
 
 ## If the hub goes down: the single-hub recovery runbook
 
-**Not a failover design, and deliberately not one.** With one hub deployed there
-is nothing to fail over TO, so this is a recovery procedure. When a second hub
-exists it must be REPLICATED to, not failed over to (see "One hub, today" above):
-shims submit to every hub always, so losing one costs redundancy, not service,
-and no shim ever decides which hub to use.
+With one hub, there is no hub to fail over to, and there is **no standby at
+this time**. Recovery is manual and involves more than one party, so read this
+section before you need it.
 
-There is **no standby today**. Recovery is a manual, multi-party operation, and it
-is worth reading before you need it rather than during.
+**What breaks.** A *process restart* (a crash, a redeploy or an enclave
+replacement) gives a **new Nym address** (failure mode 1). Submits to the old
+address are lost silently. Lookups fail closed (`UNAVAILABLE`), and this is the
+visible symptom. A client *reconnect* keeps the address: it has stayed the same
+for about 13 hours across gateway churn.
 
-**What breaks, and how it looks.** The hub's identity lives in RAM, so a *process
-restart* — crash, redeploy, enclave replacement — comes back with a **new Nym
-address**, while every shim is baked with the old one. Then:
-
-- **Submits are silently lost.** A shim answers its wallet the moment a migration
-  is handed to the mixnet; a frame addressed to an address nobody is listening at
-  is simply undeliverable, and no error reaches anyone.
-- **Lookups fail closed** (`UNAVAILABLE`), which is the visible symptom.
-
-A client *reconnect* is different and safe: the address survives it deliberately,
-and that has been observed holding for ~13 hours across gateway churn.
-
-**Detect it:** poll `/nym-status` for `mixnet_connected`, and watch `/nym-address`
-for a *changed* value. Do not infer health from `/nym-address` returning 200 — it
-answers with the last address published even after the client is gone, which is
-precisely how a dead hub went unnoticed for hours on 2026-08-14.
+**Detect it:** poll `/nym-status` for `mixnet_connected` and
+`address_generation`. A 200 from `/nym-address` does not show health, because
+it gives the last published address after the client has stopped.
 
 **Recover:**
 
-1. Redeploy the hub (destroy → create → CNAME → push; managed apps are
-   immutable, so the app id and CNAME both change). **~25 min**, measured twice:
-   the push alone is 20–23 min, of which **15–17 min is the builder downloading
-   dependencies** — remote, and nothing local speeds it up. Note the CNAME step
-   sits in the middle and blocks, so if DNS is someone else's job, wake them
-   first.
-2. Confirm `mixnet_connected: true` — do not skip this; a hub can boot, serve TLS,
-   and answer `/healthz` while receiving nothing.
+1. Redeploy the hub. Re-assemble into the same directory and run `git push
+   caution main`. If Caution refuses the push, destroy the app, run `caution
+   apps create`, point the CNAME at the new app id, and push. A redeploy takes
+   about 25 minutes, mostly the builder's dependency download. If another
+   person controls DNS, tell them before you start.
+2. Make sure that `/nym-status` shows `mixnet_connected: true`. A hub can boot,
+   serve TLS and answer `/healthz` while it receives nothing.
 3. Read the new address from `/nym-address`.
-4. **Send it to every shim operator.** There is no discovery mechanism; the
-   handoff is a human message.
-5. Each shim operator re-assembles with the new `--hub-nym` and redeploys
-   (**~25 min each**, and their app id and CNAME change too). These can run in
-   parallel across operators; nothing serialises them once they have the address.
+4. **Send it to every shim operator.** There is no discovery mechanism.
+5. Each shim operator re-assembles with the new `--hub-nym` and redeploys,
+   about 25 minutes each. The operators can do this at the same time.
 
-Budget **well over an hour** end to end, during which migrations are failing.
-`caution verify` is a further ~7 min but does NOT belong on the critical path —
-restore service first, verify after.
+Expect **more than an hour** from start to end, while migrations fail. Run
+`caution verify` (about 7 minutes) after service is back.
 
-**Why it cannot currently be better, and which half of that is real.** A standby
-cannot be pre-baked into shims because a diskless hub has no address until it
-runs. Nor can the identity be supplied by config to keep the address stable: that
-would put the hub's Nym private key where the host operator can read it, and
-anyone holding it can impersonate the hub and **receive migrations**. Both of
-those still hold.
+**Why recovery is slow.** A diskless hub has no address until it runs, so shims
+cannot have a standby's address in advance. A configured identity puts the
+hub's Nym private key where the host operator can read it, and anyone with that
+key can **receive migrations**. A running standby that also broadcasts is
+acceptable under the replication rule. Its cost is a second enclave that holds
+plaintext.
 
-What no longer holds is the objection that a running standby is *hot*, "so both
-hubs broadcast and the batch splits across two moments". Under the replication
-rule that is the intended state, not a defect. Two hubs each holding every
-migration each publish a full-size batch; the transaction appears twice, which
-on-chain is a known txid and harmless. The cost is a second enclave holding
-plaintext and one migration appearing in two batches at two moments -- accepted
-deliberately, because the alternative that avoids it is health-based hub
-selection, and that hands an attacker the ability to partition the anonymity set.
-
-**What would fix it** (not built): shims fetch the current hub SET at runtime from
-a published endpoint, accepting it only if signed by a key baked into their
-audited config. That keeps the property the baking exists for -- an operator
-cannot silently repoint a shim at a hub they control -- while reducing recovery to
-a poll interval.
-
-Note the unit is the SET, not an address. Every shim must converge on the SAME
-set: two shims running different hub sets partitions the anonymity set exactly as
-health-based selection would, just more slowly. So the signed document has to be
-the whole membership list with a version, and a shim must refuse to act on a set
-older than one it has already seen. Until that exists, treat hub restarts as
-expensive and rare.
+**A possible fix** (not built): shims get the hub SET at runtime, signed by a
+key in their audited configuration. Two shims with different sets partition the
+anonymity set. Thus the signed document must be the full membership list with a
+version. A shim must refuse a set older than one that it has seen. Until
+this exists, keep hub restarts rare.
 
 ## Operating rules
 
-- **Never `--debug`.** It disables attestation.
-- **Never raise `RUST_LOG` to debug** on a deployed enclave. The hub logs only
-  counts and dispositions, never a txid or transaction body, precisely because in
-  an enclave the log reaches the parent host. Raising the level would leak exactly
-  what this component protects.
-- **`ZIH_HTTP_SUBMIT` stays off.** The clearnet `POST /` submit path is disabled
-  by default; with the mixnet carrying submissions nothing legitimate posts there,
-  while the enclave accepts inbound from anywhere. Disabled, it returns the same
-  `404` as any unknown path, so a scanner cannot tell it exists. The flag also
-  gates the clearnet lookup path, `POST /transaction`, which tells anyone whether
-  a txid sits in the queue. A clearnet pair needs both, so it turns the flag on.
-- **Stop grace period**: set it to at least 15 minutes. On shutdown, a hub
-  that holds migrations waits for the holdoff before its final flush: up to 22
-  block times (about 550 s at 25 s), plus a flight in progress (up to about
-  160 s for 1024 entries). Slow blocks make the wait longer. A SIGKILL during
-  the wait loses the queue, as a crash does.
-- **Certificates**: diskless means every restart is a fresh ACME order, against 5
-  production issuances per name per week. Iterate on throwaway names.
-- **Watch Certificate Transparency** for your hub domain.
+- **Never `--debug`.** It turns off attestation.
+- **Never set `RUST_LOG` to debug** on a deployed enclave. The hub logs only
+  counts and dispositions, never a txid or a transaction body, because the log
+  goes to the parent host.
+- **Turn `ZIH_HTTP_SUBMIT` on only for a clearnet pair.** The flag opens
+  `POST /` for submissions and `POST /transaction` for lookups. The lookup path tells
+  anyone if a txid is in the queue. When the flag is off, both paths return the
+  same `404` as an unknown path.
+- **Stop grace period**: set it to at least 18 minutes. On shutdown, a hub that
+  holds migrations waits for the holdoff, then does a final flush.
+  - The holdoff is up to 22 block times from the start of the last relay: about
+    550 s at 25 s per block. A flush in progress runs inside this time. The hub
+    checks the tip every 30 s.
+  - The final flush sends each indexer 24 entries at a time
+    (`MAX_PUBLISHES_IN_FLIGHT`), with a 10 s limit for each call. Against a hung
+    indexer, it takes up to 10 s per 24 entries: about 430 s at the 1024-entry
+    cap. The flush budget keeps a real flush well below that cap, because each
+    verified transaction uses one or more of the 216 units.
+
+  Thus the worst case at the cap is about 1,010 s, nearly 17 minutes, and a
+  15-minute grace period is too short for it. Slow blocks make the holdoff
+  longer. A SIGKILL during the wait loses the queue, as a crash does.
+- **Certificates**: each restart is a new ACME order, against 5 production
+  issuances per name per week. Use throwaway names while you iterate. Record
+  each issuance in [`RESTARTS.md`](RESTARTS.md).
+- **Watch Certificate Transparency** for your hub domain. `RESTARTS.md` has the
+  query.
 
 ## Config reference
 
 | env var | meaning | you point it at |
 |---|---|---|
-| `ZIH_LISTEN` | listen address inside the enclave | `0.0.0.0:8083` (the port Caution's proxy forwards to) |
+| `ZIH_LISTEN` | listen address inside the enclave (default `0.0.0.0:8090`) | `0.0.0.0:8083` (the port Caution's proxy forwards to) |
 | `ZIH_INDEXERS` | comma-separated literal `IPv4:port` list to broadcast and look up through | indexers whose operator differs from each diverting shim's backend operator; every batch member goes to all of them. Before you add an address, run `openssl s_client -tls1_3 -groups X25519MLKEM768 -connect <addr> -servername <ZIH_INDEXER_TLS>` with OpenSSL 3.5 or later. Older OpenSSL and LibreSSL reject the group name before they connect. Success prints `Negotiated TLS1.3 group: X25519MLKEM768`. A TLS 1.2-only address fails every handshake. |
-| `ZIH_INDEXER_TLS` | DNS name the indexer certificates must carry | **required in practice** — without it the hop is plaintext |
-| `ZIH_NETWORK` | the network the indexers serve: `mainnet`, `testnet` or `regtest` | **required**; `mainnet` bounds every tip the indexers report (see "Tip guard") |
-| `ZIH_NYM` | receive submissions over the mixnet | `true` |
-| `ZIH_NYM_GATEWAY` | pin the entry gateway by IDENTITY key (single value; the address must stay stable) | **leave unset for now** — untested against public Nym |
-| `ZIH_HTTP_SUBMIT` | accept clearnet `POST /` submissions and `POST /transaction` lookups | **leave off** (default `false`) unless the pair runs clearnet |
+| `ZIH_INDEXER_TLS` | DNS name the indexer certificates must carry | **mandatory**: without it the hub refuses to start, unless `ZIH_ALLOW_PLAINTEXT_INDEXER=true` |
+| `ZIH_ALLOW_PLAINTEXT_INDEXER` | start with a plaintext hop to the indexers | leave off (default `false`); local tests only |
+| `ZIH_NETWORK` | the network the indexers serve: `mainnet`, `testnet` or `regtest` | **mandatory**; `mainnet` bounds every tip the indexers report (see "Tip guard") |
+| `ZIH_NYM` | receive submissions over the mixnet | `true` in Nym mode |
+| `ZIH_NYM_GATEWAY` | pin the entry gateway by IDENTITY key (one value, so the address stays stable) | optional; must match a `--nym-egress` rule for the gateway's IP |
+| `ZIH_ACK_WAIT_ADDITION_MS` | added wait for an ack before a retransmit (`--ack-wait-ms`) | `15000` on an enclave hub; unset locally |
+| `ZIH_HTTP_SUBMIT` | accept clearnet `POST /` submissions and `POST /transaction` lookups | `true` only for a clearnet pair (default `false`) |
 | `RUST_LOG` | log level | leave at the default `info`; never `debug` on a deployed enclave |
