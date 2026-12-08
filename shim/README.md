@@ -96,6 +96,16 @@ through. There is no Ironwood arm in the predicate and none should be added
 Ironwood balance points). The transparent-only arm keeps this boundary: a
 transaction with an Ironwood bundle is never transparent-only.
 
+**The Sapling arm.** A transaction that carries Sapling data (one or more
+Sapling spends or outputs) is diverted, by presence, in the same form as the
+Orchard arm (`is_sapling_touching`, `has_sapling_shielded_data()`). Sapling is a
+legacy pool, and a Sapling spend identifies the sender in the same way as an
+Orchard spend. The hub verifies the Groth16 proofs of a Sapling bundle, so a
+Sapling transaction gets a proven slot in a batch. The arm keeps the Ironwood
+boundary: an Ironwood-only transaction has no Sapling data and passes through. A
+V4 Sapling transaction gets the retired-format refusal, the same as every V1 to
+V4 transaction that would divert.
+
 **The transparent-only arm.** A ZIP 320 (TEX) payment from shielded funds is two
 transactions. The first spends the wallet's notes into a single-use transparent
 output. The second spends that output to the TEX address and has transparent
@@ -348,7 +358,7 @@ realistic pass-through: real mainnet transparent bytes with no Orchard bundle.
 (Those bytes are a coinbase, because that is the mainnet transaction committed in
 this crate. A coinbase input spends nothing, so the transparent-only arm passes
 it too. An ordinary transparent payment spends a prevout and is diverted by that
-arm; a Sapling payment passes.)
+arm; a Sapling payment is diverted by the Sapling arm.)
 
 (The demo turns `zis::proxy=debug` on explicitly. The shipped binary does not.)
 
@@ -510,16 +520,17 @@ keeping legible rather than deleting.**
   movement to be slow, and a false positive is a wasted diversion where a false
   negative is a privacy leak.
 
-Three cases exhaust the space, and the axes are the action count and the
-transparent-only shape, not the balance:
+Four cases exhaust the space, and the axes are the action count, the Sapling
+counts and the transparent-only shape, not the balance:
 
-| `orchard_actions` | `transparent_only` | Verdict | `orchard_vb` (evidence only) |
-| --- | --- | --- | --- |
-| `> 0` | `false` | `Migration` | Any value. `> 0` is an exit, `== 0` is the net-zero shuffle the widening added, `< 0` is consensus-invalid post-NU6.3 and kept only as a directionality probe in the tests. All three divert. |
-| `== 0` | `true` | `Migration` | Always `0`: transparent parts only, spending a prevout. The second leg of a TEX payment. |
-| `== 0` | `false` | `PassThrough` | Always `0`: no Orchard bundle, so nothing to report. Sapling and Ironwood transactions land here, with or without transparent parts, and so does a coinbase. |
+| `orchard_actions` | Sapling spends + outputs | `transparent_only` | Verdict | `orchard_vb` (evidence only) |
+| --- | --- | --- | --- | --- |
+| `> 0` | any | `false` | `Migration` | Any value. `> 0` is an exit, `== 0` is the net-zero shuffle the widening added, `< 0` is consensus-invalid post-NU6.3 and kept only as a directionality probe in the tests. All three divert. |
+| `== 0` | `> 0` | `false` | `Migration` | Always `0`. The Sapling arm. |
+| `== 0` | `== 0` | `true` | `Migration` | Always `0`: transparent parts only, spending a prevout. The second leg of a TEX payment. |
+| `== 0` | `== 0` | `false` | `PassThrough` | Always `0`: no Orchard bundle, so nothing to report. Ironwood and Sprout transactions land here, with or without transparent parts, and so does a coinbase. |
 
 So the batched set is not "migrations" in the literal sense. It is every
 transaction that touches Orchard, which post-NU6.3 is legacy-fund activity
-whatever its balance and whatever its destination, plus every transparent-only
-spend.
+whatever its balance and whatever its destination, every transaction that
+touches Sapling, plus every transparent-only spend.

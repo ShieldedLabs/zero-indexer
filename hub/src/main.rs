@@ -100,14 +100,19 @@ async fn main() -> Result<(), BoxError> {
 
     // The Halo2 verifying key, built before any listener opens so no submission
     // pays for it. Deterministic, under a second on the enclave's four cores.
+    // The Sapling keys load from embedded bytes next to it.
     let started = std::time::Instant::now();
     tokio::task::spawn_blocking(|| {
         std::sync::LazyLock::force(&admission::VERIFYING_KEY);
+        std::sync::LazyLock::force(&admission::SAPLING_VERIFYING_KEYS);
     })
     .await?;
+    if let Err(err) = &*admission::SAPLING_VERIFYING_KEYS {
+        return Err(format!("the embedded Sapling verifying keys do not load: {err}").into());
+    }
     tracing::info!(
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "built the Halo2 verifying key"
+        "built the Halo2 verifying key and loaded the Sapling verifying keys"
     );
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;

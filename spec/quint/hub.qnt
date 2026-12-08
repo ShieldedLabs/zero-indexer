@@ -113,8 +113,9 @@ module hub {
 
   type HubInput =
     // A submission, together with whether every indexer's current nullifier
-    // view reports its Orchard nullifiers mined (`ChainNullifiers::any_revealed`).
-    // `any_revealed` judges the views at `observedTip`.
+    // view reports its Orchard or Sapling nullifiers mined
+    // (`ChainNullifiers::any_revealed`, `ChainNullifiers::any_sapling_revealed`).
+    // Both judge the views at `observedTip`.
     | SubmitHInput({ nonce: Nonce, payload: Payload, revealed: bool })
     // A lookup, together with what the hub's indexer would answer, as its
     // client returns it (`hubReads`). The answer is used only when the queue
