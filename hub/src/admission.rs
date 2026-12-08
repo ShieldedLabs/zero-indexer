@@ -1,5 +1,6 @@
 //! What the hub learns about a submission from its bytes alone, and the one
-//! check that makes a junk submission cost its sender something: a Halo2 proof.
+//! check that makes a junk submission cost its sender something: a Halo2 or
+//! Groth16 proof.
 //!
 //! Admission used to read the bytes for telemetry only (REVIEW #5), so junk was
 //! free: 1024 payloads of 64 bytes filled the queue's entry cap for a whole

@@ -129,8 +129,9 @@ refusal if it is different):
 - a stale tip (`tip_stale`, finding 8);
 - a hub that drains for shutdown (`draining`; `queue_full` on the wire);
 - a failed proof or signature, a proof that this hub already published to a
-  verdict, or a nullifier that the chain already revealed (`rejected`;
-  `queue_full` on the wire).
+  verdict, a nullifier that the chain already revealed, or a verified
+  candidate that spends a note a verified entry holds, resident or in flight
+  (`rejected`; `queue_full` on the wire).
 
 The nullifier check reads the indexers on the hub's own clock
 (`src/spent.rs`), never per submission. It refuses an Orchard or Sapling
