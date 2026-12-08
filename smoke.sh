@@ -434,8 +434,17 @@ check_tls_probe_group() {  # check_tls_probe_group LABEL URL FIELD
       fail "$1" "$CODE, $3=classical, ${SECS}s"
       note "the peer negotiated a classical key exchange group in the latest probe round; the probe log line names the address" ;;
     '"plaintext"')
-      pass "$1" "$CODE, $3=plaintext, ${SECS}s"
-      note "the hop has no TLS, so the probe has no key exchange to check" ;;
+      # A local http:// demo has no TLS by design. Over https:// it is a deploy
+      # that forgot ZIH_INDEXER_TLS or ZIS_BACKEND_TLS.
+      case $1 in hub:*) _target=$HUB ;; *) _target=$SHIM ;; esac
+      case $_target in
+        http://*)
+          pass "$1" "$CODE, $3=plaintext, ${SECS}s"
+          note "local http:// target: the hop has no TLS, so the probe has no key exchange to check" ;;
+        *)
+          fail "$1" "$CODE, $3=plaintext, ${SECS}s"
+          note "the hop has no TLS; set ZIH_INDEXER_TLS (hub) or ZIS_BACKEND_TLS (shim)" ;;
+      esac ;;
     null)
       fail "$1" "$CODE, $3=null, ${SECS}s"
       case $1 in
