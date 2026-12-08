@@ -89,6 +89,10 @@ const GET_BLOCK_RANGE_NULLIFIERS: &str =
 /// refused before it can grow the nullifier set.
 const MAX_ORCHARD_ACTIONS_PER_BLOCK: usize = 4096;
 
+/// Sapling spends one block can hold: a 2 MB block over the ~350 bytes of one
+/// V5 spend is about 5 700. A reply past this is refused, for the same reason.
+const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
+
 /// Ceiling on an indexer response body, unary or streamed. The three unary
 /// calls this client makes are `GetLightdInfo`, a `SendResponse`, and a
 /// `RawTransaction` -- a mined transaction is at most ~2 MB and the other two
@@ -224,10 +228,6 @@ impl ChainClient {
         })
     }
 
-    pub fn node_count(&self) -> usize {
-        self.endpoints.len()
-    }
-
     /// Every endpoint's best-chain height, one per endpoint that answered. An
     /// error only when none did.
     ///
@@ -276,19 +276,19 @@ impl ChainClient {
         })
     }
 
-    /// The Orchard nullifiers of blocks `start..=end` as one endpoint reports
-    /// them, one entry per block it returned, in height order.
+    /// The nullifiers of `pools` in blocks `start..=end` as one endpoint
+    /// reports them, one entry per block it returned, in height order.
     ///
-    /// Orchard only: a transaction admitted to the proven lane carries an
-    /// Orchard bundle, so its Orchard nullifiers alone say whether the chain
-    /// already has it. The request filters to the Orchard pool; a server that
-    /// ignores the filter still returns the Orchard actions, and the rest is
-    /// skipped.
-    pub async fn orchard_nullifiers(
+    /// `pools` holds `Sapling`, `Orchard` or both: the pools whose nullifiers
+    /// say whether the chain already has a proven-lane transaction. The request
+    /// filters to them; a server that ignores the filter still returns them,
+    /// and the rest is skipped. Ironwood nullifiers are never read.
+    pub async fn nullifiers(
         &self,
         addr: SocketAddr,
         start: u32,
         end: u32,
+        pools: &[PoolType],
     ) -> Result<Vec<(u32, Vec<[u8; 32]>)>, BoxError> {
         let range = BlockRange {
             start: Some(BlockId {
@@ -299,10 +299,10 @@ impl ChainClient {
                 height: u64::from(end),
                 hash: Vec::new(),
             }),
-            pool_types: vec![PoolType::Orchard as i32],
+            pool_types: pools.iter().map(|pool| *pool as i32).collect(),
         };
         let body = self.call(addr, GET_BLOCK_RANGE_NULLIFIERS, range).await?;
-        orchard_nullifiers_of(&unframe_all::<CompactBlock>(&body)?, start, end)
+        nullifiers_of(&unframe_all::<CompactBlock>(&body)?, start, end, pools)
     }
 
     /// Publish one raw transaction to every configured endpoint.
@@ -523,9 +523,7 @@ where
         let _ = conn.await;
     });
 
-    let response = tokio::time::timeout(RPC_TIMEOUT, sender.send_request(request))
-        .await
-        .map_err(|_| -> BoxError { "gRPC call timed out".into() })??;
+    let response = sender.send_request(request).await?;
 
     // A gRPC error can arrive in the HEADERS (a trailers-only response) or in
     // the trailers after the body. Capture the header form before consuming the
@@ -541,13 +539,10 @@ where
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_owned());
 
-    let collected = tokio::time::timeout(
-        RPC_TIMEOUT,
-        Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES).collect(),
-    )
-    .await
-    .map_err(|_| -> BoxError { "reading the gRPC response timed out".into() })?
-    .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
+    let collected = Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES)
+        .collect()
+        .await
+        .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
     let trailers = collected.trailers().cloned();
     let body = collected.to_bytes();
 
@@ -625,18 +620,22 @@ fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError
     Ok(messages)
 }
 
-/// The Orchard nullifiers of `blocks`, checked against the range they answer.
+/// The nullifiers of `pools` in `blocks`, checked against the range they
+/// answer: Sapling spend nullifiers first, then Orchard action nullifiers.
 ///
 /// Refused whole unless it holds exactly one block per height of `start..=end`,
-/// in order, each with 32-byte nullifiers and at most the actions a block can
-/// hold. lightwalletd and zaino send every block of the range, empty ones too,
+/// in order, each with 32-byte nullifiers and at most the spends and actions a
+/// block can hold. lightwalletd and zaino send every block of the range, empty ones too,
 /// and fail a range above their tip. Recording part of an answer would be
 /// guessing, and a later read resumes above `end`.
-fn orchard_nullifiers_of(
+fn nullifiers_of(
     blocks: &[CompactBlock],
     start: u32,
     end: u32,
+    pools: &[PoolType],
 ) -> Result<Vec<(u32, Vec<[u8; 32]>)>, BoxError> {
+    let sapling = pools.contains(&PoolType::Sapling);
+    let orchard = pools.contains(&PoolType::Orchard);
     let mut out: Vec<(u32, Vec<[u8; 32]>)> = Vec::with_capacity(blocks.len());
     for block in blocks {
         let height = u32::try_from(block.height)
@@ -653,15 +652,31 @@ fn orchard_nullifiers_of(
         if height != expected {
             return Err(format!("indexer returned block {height} where {expected} was due").into());
         }
-        let actions = block.vtx.iter().flat_map(|tx| &tx.actions);
+        let spends = block
+            .vtx
+            .iter()
+            .flat_map(|tx| &tx.spends)
+            .filter(|_| sapling);
+        if spends.clone().count() > MAX_SAPLING_SPENDS_PER_BLOCK {
+            return Err(format!("indexer returned too many Sapling spends at {height}").into());
+        }
+        let actions = block
+            .vtx
+            .iter()
+            .flat_map(|tx| &tx.actions)
+            .filter(|_| orchard);
         if actions.clone().count() > MAX_ORCHARD_ACTIONS_PER_BLOCK {
             return Err(format!("indexer returned too many Orchard actions at {height}").into());
         }
-        let nullifiers = actions
-            .map(|action| {
+        let nullifiers = spends
+            .map(|spend| {
+                <[u8; 32]>::try_from(spend.nf.as_slice())
+                    .map_err(|_| -> BoxError { "a Sapling nullifier is not 32 bytes".into() })
+            })
+            .chain(actions.map(|action| {
                 <[u8; 32]>::try_from(action.nullifier.as_slice())
                     .map_err(|_| -> BoxError { "an Orchard nullifier is not 32 bytes".into() })
-            })
+            }))
             .collect::<Result<Vec<_>, _>>()?;
         out.push((height, nullifiers));
     }
@@ -778,7 +793,7 @@ fn best_of(outcomes: Vec<Publish>) -> Publish {
 /// refuses its content. So is an INTERNAL carrying zaino's `Malformed`
 /// rejection, its relay of the node's deserialization failure (see
 /// [`classify_send_response`]). Everything else, a refused or reset connection,
-/// a TLS failure, any of the three timeouts, UNAVAILABLE, DEADLINE_EXCEEDED,
+/// a TLS failure, the call timeout, UNAVAILABLE, DEADLINE_EXCEEDED,
 /// RESOURCE_EXHAUSTED, an unframeable reply, is a failure to obtain a verdict,
 /// and is classed retryable on purpose even where it might be permanent (an
 /// UNIMPLEMENTED or UNAUTHENTICATED endpoint): re-offering an entry costs one
@@ -1431,9 +1446,11 @@ mod tests {
     #[test]
     fn a_failure_to_reach_a_verdict_is_retryable() {
         // The shapes `unary` produces when nothing judged the transaction: the
-        // three timeouts and a raw I/O error carry no gRPC status at all, and
+        // call timeout and a raw I/O error carry no gRPC status at all, and
         // UNAVAILABLE / DEADLINE_EXCEEDED are the transport-flavoured statuses.
-        let plain: BoxError = "connect to 127.0.0.1:9 timed out".into();
+        let plain: BoxError =
+            format!("/x/SendTransaction to 127.0.0.1:9 exceeded the {RPC_TIMEOUT:?} call budget")
+                .into();
         assert!(matches!(
             classify_publish_failure(&plain),
             Publish::Retryable { .. }
@@ -1553,8 +1570,15 @@ mod tests {
         assert!(unframe::<SendResponse>(&[1, 0, 0, 0, 0]).is_err());
     }
 
-    fn block(height: u64, orchard: &[[u8; 32]], ironwood: &[[u8; 32]]) -> CompactBlock {
-        use zero_indexer_proto::compact_formats::{CompactOrchardAction, CompactTx};
+    fn block(
+        height: u64,
+        spends: &[[u8; 32]],
+        orchard: &[[u8; 32]],
+        ironwood: &[[u8; 32]],
+    ) -> CompactBlock {
+        use zero_indexer_proto::compact_formats::{
+            CompactOrchardAction, CompactSaplingSpend, CompactTx,
+        };
         let actions = |nullifiers: &[[u8; 32]]| {
             nullifiers
                 .iter()
@@ -1567,6 +1591,10 @@ mod tests {
         CompactBlock {
             height,
             vtx: vec![CompactTx {
+                spends: spends
+                    .iter()
+                    .map(|nf| CompactSaplingSpend { nf: nf.to_vec() })
+                    .collect(),
                 actions: actions(orchard),
                 ironwood_actions: actions(ironwood),
                 ..Default::default()
@@ -1579,7 +1607,7 @@ mod tests {
     fn a_streamed_reply_unframes_every_message_in_order() {
         let mut body = Vec::new();
         for height in [7, 8, 9] {
-            body.extend_from_slice(&frame(&block(height, &[], &[])));
+            body.extend_from_slice(&frame(&block(height, &[], &[], &[])));
         }
         let blocks = unframe_all::<CompactBlock>(&body).unwrap();
         assert_eq!(
@@ -1595,36 +1623,56 @@ mod tests {
     }
 
     #[test]
-    fn only_orchard_nullifiers_are_read() {
+    fn the_requested_pools_are_read() {
         let blocks = [
-            block(10, &[[1; 32]], &[[2; 32]]),
-            block(11, &[], &[[3; 32]]),
+            block(10, &[[4; 32]], &[[1; 32]], &[[2; 32]]),
+            block(11, &[], &[], &[[3; 32]]),
         ];
         assert_eq!(
-            orchard_nullifiers_of(&blocks, 10, 11).unwrap(),
+            nullifiers_of(&blocks, 10, 11, &[PoolType::Sapling, PoolType::Orchard]).unwrap(),
+            vec![(10, vec![[4; 32], [1; 32]]), (11, vec![])]
+        );
+        assert_eq!(
+            nullifiers_of(&blocks, 10, 11, &[PoolType::Sapling]).unwrap(),
+            vec![(10, vec![[4; 32]]), (11, vec![])]
+        );
+        assert_eq!(
+            nullifiers_of(&blocks, 10, 11, &[PoolType::Orchard]).unwrap(),
             vec![(10, vec![[1; 32]]), (11, vec![])]
         );
     }
 
     #[test]
+    fn a_sapling_flood_or_a_short_sapling_nullifier_is_refused() {
+        let pools = [PoolType::Sapling];
+        let flood = vec![[1; 32]; MAX_SAPLING_SPENDS_PER_BLOCK + 1];
+        assert!(nullifiers_of(&[block(10, &flood, &[], &[])], 10, 10, &pools).is_err());
+        let mut short = block(10, &[[1; 32]], &[], &[]);
+        short.vtx[0].spends[0].nf.pop();
+        assert!(nullifiers_of(&[short], 10, 10, &pools).is_err());
+    }
+
+    #[test]
     fn a_reply_that_does_not_answer_the_range_is_refused_whole() {
-        let outside = [block(9, &[[1; 32]], &[])];
-        assert!(orchard_nullifiers_of(&outside, 10, 11).is_err());
-        let backwards = [block(11, &[], &[]), block(10, &[], &[])];
-        assert!(orchard_nullifiers_of(&backwards, 10, 11).is_err());
-        let mut short = block(10, &[[1; 32]], &[]);
+        let outside = [block(9, &[], &[[1; 32]], &[])];
+        assert!(nullifiers_of(&outside, 10, 11, &[PoolType::Orchard]).is_err());
+        let backwards = [block(11, &[], &[], &[]), block(10, &[], &[], &[])];
+        assert!(nullifiers_of(&backwards, 10, 11, &[PoolType::Orchard]).is_err());
+        let mut short = block(10, &[], &[[1; 32]], &[]);
         short.vtx[0].actions[0].nullifier.pop();
-        assert!(orchard_nullifiers_of(&[short], 10, 10).is_err());
+        assert!(nullifiers_of(&[short], 10, 10, &[PoolType::Orchard]).is_err());
         let flood = vec![[1; 32]; MAX_ORCHARD_ACTIONS_PER_BLOCK + 1];
-        assert!(orchard_nullifiers_of(&[block(10, &flood, &[])], 10, 10).is_err());
+        assert!(
+            nullifiers_of(&[block(10, &[], &flood, &[])], 10, 10, &[PoolType::Orchard]).is_err()
+        );
     }
 
     #[test]
     fn a_reply_must_cover_every_height_of_the_range() {
-        let stops_early = [block(10, &[], &[])];
-        assert!(orchard_nullifiers_of(&stops_early, 10, 11).is_err());
-        let gap = [block(10, &[], &[]), block(12, &[], &[])];
-        assert!(orchard_nullifiers_of(&gap, 10, 12).is_err());
-        assert!(orchard_nullifiers_of(&[], 10, 10).is_err());
+        let stops_early = [block(10, &[], &[], &[])];
+        assert!(nullifiers_of(&stops_early, 10, 11, &[PoolType::Orchard]).is_err());
+        let gap = [block(10, &[], &[], &[]), block(12, &[], &[], &[])];
+        assert!(nullifiers_of(&gap, 10, 12, &[PoolType::Orchard]).is_err());
+        assert!(nullifiers_of(&[], 10, 10, &[PoolType::Orchard]).is_err());
     }
 }

@@ -430,16 +430,14 @@ async fn attestation_is_still_relayed_to_bootproofd_when_the_relay_is_on() {
     .await;
 
     let mut sender = connect_h2(shim).await;
-    let reply = grpc_call(
-        &mut sender,
-        shim,
-        CAUTION_ATTESTATION,
-        Full::new(Bytes::new()).boxed(),
-    )
-    .await;
+    let reply = plain_request(&mut sender, shim, "POST", CAUTION_ATTESTATION).await;
 
-    assert_ne!(reply.status, 12, "/attestation must not be rejected");
-    assert_eq!(reply.status, 14, "the relay was attempted and failed");
+    assert_eq!(
+        header(&reply.headers, "grpc-status"),
+        None,
+        "/attestation must not be rejected"
+    );
+    assert_eq!(reply.status, 502, "the relay was attempted and failed");
     assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 

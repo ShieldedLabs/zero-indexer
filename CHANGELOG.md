@@ -8,7 +8,37 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Fixed
+
+- Hub and shim deploys get their TLS certificate again. Caution enforces each
+  egress rule since its 2026-10-20 release, with no implicit DNS or ACME
+  exception, and both manifests allowed only the indexer. A v0.1.1 hub
+  therefore booted with no certificate, and every handshake failed. Both
+  manifests now allow the parent DNS relay (`10.0.100.1:53`, UDP and TCP) and
+  TCP 443 to every address for the certificate authority. Containment on 443
+  is a property of the code, and the manifests and docs say so. Operators
+  who assembled with v0.1.1 must re-assemble and redeploy.
+
+## v0.1.1 - 2026-12-04
+
 ### Changed
+
+- The shim diverts every transaction that carries Sapling data, the same as
+  one with Orchard actions. A V4 Sapling transaction gets the retired-format
+  refusal (ZIP 2003). Ship this shim with a hub from the same release.
+- The hub verifies Sapling Groth16 proofs and signatures in the proven lane,
+  next to the Halo2 path. A transaction whose only shielded bundle is Sapling
+  needs one or more Sapling spends for a proven slot.
+- The hub refuses a submission that reuses a mined Sapling nullifier. It reads
+  the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
+  backfills them from Sapling activation to NU6.3 once per indexer.
+- The unverified lane's share of a flush grows from 32 to 64 units, and the
+  proven and transparent lanes' share drops from 248 to 216. The shim passes
+  a Sapling transaction through when its cost is over its hub lane's share,
+  because such a transaction can never leave the hub queue.
+- After a restart, Sapling candidates wait in the unverified lane until the
+  Sapling backfill completes. The mainnet backfill time is still to be
+  measured.
 
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5
   times faster. It now reads 5 000 blocks per `GetBlockRangeNullifiers` call,
@@ -47,6 +77,19 @@ changelog under `zero-indexer`.
 - The hub refuses a burned proof that is still in flight as `Rejected`. Before,
   it answered `Duplicate` until the flight ended.
 - The hub judges its nullifier views at the observed chain tip.
+- The shim bounds its `/attestation` relay to bootproofd. The listener runs at
+  most 16 relays at once, and a request over that limit gets 503. A request
+  body is at most 64 KiB (413 above it) and arrives inside 30 s (408 after it).
+  It draws on the shared 256 MiB budget for request bodies, and a full budget
+  gives 503. The dial has 5 s and the response head has 30 s (504 after
+  either). A failed relay gets 502, where it got HTTP 200 with
+  `grpc-status: 14` before. A body that fails mid-read gets 400. A method
+  other than GET or POST gets 405, and a
+  gRPC content type gets 415. A bootproofd connection lives at most 60 s,
+  response body included. The relay now buffers each
+  request body before it dials. It sends the exact `Content-Length` of each
+  non-empty body, so a body that arrives with no length reaches bootproofd
+  complete.
 
 ## v0.1.0 - 2026-11-20
 

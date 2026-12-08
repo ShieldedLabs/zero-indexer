@@ -24,8 +24,9 @@
 //!   transaction the hub cannot parse is precisely one the shim deliberately
 //!   diverted because it could not read it either. Unparseable payloads are
 //!   queued with `expiry = None` and published, in the small unverified lane.
-//!   The amendment: a submission that touches Orchard must carry proofs that
-//!   verify ([`crate::admission`]), so junk costs its sender a proof. The node
+//!   The amendment: a submission that touches Orchard or Sapling must carry
+//!   proofs that verify ([`crate::admission`]), so junk costs its sender a
+//!   proof. The node
 //!   remains the only authority on everything that needs chain state.
 //! * **Three lanes, one cap.** The entry cap is split by what a submission
 //!   costs to forge: proven, transparent-only, and unverified. Free junk fills
@@ -37,8 +38,9 @@
 //!   tip is fresh and the observed height is above the mark. A keyless
 //!   `Anchor` on that path burns the payload hash.
 //! * **A shielded-cost budget per flush.** From NU7 a block holds 330 units
-//!   of ZIP 218 shielded cost. The queue keeps [`RESERVE`] of that for other
-//!   traffic, so one batch fits one block. Proven and transparent entries
+//!   of ZIP 218 shielded cost, and at most [`SAPLING_BLOCK_IO_LIMIT`] of it
+//!   Sapling. The queue keeps [`RESERVE`] of that for other traffic, so one
+//!   batch fits one block, Sapling only included. Proven and transparent entries
 //!   share [`FLUSH_BUDGET`] less [`UNVERIFIED_FLUSH_BUDGET`]. Unverified
 //!   entries have [`UNVERIFIED_FLUSH_BUDGET`] alone, so free bytes cannot
 //!   spend the proven room. A batch in flight counts until its flush ends.
@@ -89,24 +91,6 @@ pub const MAX_TX_BYTES: usize = 64 * 1024;
 /// submitter who simply keeps submitting.
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
-/// Total ENTRIES the queue will hold, independently of their size.
-///
-/// The byte budget alone does not bound the batch: a submitter sending
-/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
-/// a flush publishes every entry to every endpoint at once, so the entry count
-/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
-/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
-/// can submit.
-///
-/// 1024 is where the byte budget lands for maximum-size transactions
-/// (`MAX_QUEUE_BYTES / MAX_TX_BYTES`), so this tightens nothing for the traffic
-/// the queue was sized for; it only removes the small-transaction blow-up.
-/// Refusing past it is strictly better than the alternative: a submitter who can
-/// flood the queue has already destroyed the anonymity set for that window, so
-/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
-/// to serve the next one.
-pub const MAX_QUEUE_ENTRIES: usize = MAX_QUEUE_BYTES / MAX_TX_BYTES;
-
 /// The entry cap's share for transactions whose proofs verified. Junk here
 /// costs its sender about 2.6 core-seconds per entry, so this lane gets most of
 /// the cap. Honest migrations run about 15 per window network-wide.
@@ -122,6 +106,31 @@ pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 /// circuit era this build has no key for, a class no honest shim sends. Honest
 /// traffic here is close to zero while hub and shim share one parser.
 pub const UNVERIFIED_LANE_ENTRIES: usize = 16;
+
+/// Total ENTRIES the queue will hold, independently of their size.
+///
+/// The byte budget alone does not bound the batch: a submitter sending
+/// minimum-size transactions fills 64 MB with tens of thousands of entries, and
+/// a flush publishes every entry to every endpoint at once, so the entry count
+/// -- not the byte count -- is what sizes the flush's concurrent dials. Left
+/// unbounded that is a file-descriptor exhaustion path reachable by anyone who
+/// can submit.
+///
+/// The total is the sum of the three lane caps. The byte budget is set on its
+/// own and must equal this total in full-size frames, so the entry cap
+/// tightens nothing for the traffic the queue was sized for. It only removes
+/// the small-transaction blow-up.
+/// Refusing past it is strictly better than the alternative: a submitter who can
+/// flood the queue has already destroyed the anonymity set for that window, so
+/// the batch is worth nothing anyway, and refusal at least keeps the hub alive
+/// to serve the next one.
+pub const MAX_QUEUE_ENTRIES: usize =
+    PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES;
+
+const _: () = assert!(
+    MAX_QUEUE_ENTRIES * MAX_TX_BYTES == MAX_QUEUE_BYTES,
+    "the lane caps and MAX_QUEUE_BYTES must bind at the same point: a lane-cap change must also set the byte budget"
+);
 
 /// Cap for the burn set and for the anchor-mark set.
 ///
@@ -149,14 +158,22 @@ pub const RESERVE: u32 = 50;
 /// The shielded cost one flush may carry: the block less the reserve.
 pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
 
+// A flush of Sapling only must fit one block.
+const _: () = assert!(FLUSH_BUDGET <= SAPLING_BLOCK_IO_LIMIT);
+
+/// The Sapling spends and outputs one block holds from NU7 (ZIP 218,
+/// `SAPLING_BLOCK_IO_LIMIT` in `zebra-consensus`'s `block.rs`).
+pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
+
 /// The share of [`FLUSH_BUDGET`] for the unverified lane. The proven and
-/// transparent lanes share the rest.
-pub const UNVERIFIED_FLUSH_BUDGET: u32 = 32;
+/// transparent lanes share the rest. 64 covers the measured peak of
+/// unverified Sapling and Orchard load per 60-block window (62, mainnet,
+/// 13.5 days to height 3,589,999), mostly shielding into Sapling.
+pub const UNVERIFIED_FLUSH_BUDGET: u32 = 64;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
-/// the mining margin (12). `batcher` owns both constants, and a test there
-/// keeps this equal to their sum.
-pub const HOLDOFF_BLOCKS: u32 = 22;
+/// the mining margin (12). `batcher` owns both constants.
+pub const HOLDOFF_BLOCKS: u32 = crate::batcher::REORG_ALLOWANCE + crate::batcher::MINING_MARGIN;
 
 /// A lane's share of [`MAX_QUEUE_ENTRIES`].
 pub fn lane_cap(lane: Lane) -> usize {
@@ -550,15 +567,14 @@ impl Inner {
                 txid: inspected.txid.clone(),
             });
         }
-        // Before the holders: a burned batch stays in flight until its guard drops.
-        let burned = if inspected.bundle_keys.is_empty() {
-            self.burned.contains(key)
-        } else {
-            inspected
+        // Before the holders: a burned batch stays in flight until its guard
+        // drops. A demoted candidate has bundle keys, and its bytes may have
+        // been burned as a keyless entry, so both are read.
+        let burned = self.burned.contains(key)
+            || inspected
                 .bundle_keys
                 .iter()
-                .any(|bundle_key| self.burned.contains(bundle_key))
-        };
+                .any(|bundle_key| self.burned.contains(bundle_key));
         if burned {
             return Err(Admission::Refused(Refusal::Rejected));
         }
@@ -702,9 +718,9 @@ pub struct Queue {
     /// inserts, so a test can act inside that window.
     #[cfg(test)]
     after_verify: Option<Box<dyn Fn() + Send + Sync>>,
-    /// The Orchard nullifiers the chain has revealed. `None` admits without
-    /// that check, which is what a queue built by `new` does.
-    revealed: Option<Arc<ChainNullifiers>>,
+    /// The nullifiers the chain has revealed. A queue built by `new` holds no
+    /// views, so its check is off.
+    revealed: Arc<ChainNullifiers>,
 }
 
 impl Queue {
@@ -717,7 +733,7 @@ impl Queue {
     /// again. [`crate::spent::run`] keeps `revealed` current.
     pub fn watching(revealed: Arc<ChainNullifiers>) -> Self {
         Self {
-            revealed: Some(revealed),
+            revealed,
             ..Self::new()
         }
     }
@@ -743,7 +759,7 @@ impl Queue {
             verify_slots: tokio::sync::Semaphore::new(VERIFY_SLOTS),
             #[cfg(test)]
             after_verify: None,
-            revealed: None,
+            revealed: Arc::new(ChainNullifiers::new(0)),
         }
     }
 
@@ -817,7 +833,7 @@ impl Queue {
     /// this queue has spent, it decides whether this entry provably survives
     /// the flush that would publish it.
     ///
-    /// Blocking: a submission that touches Orchard has its proofs verified here,
+    /// Blocking: a submission that touches Orchard or Sapling has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
     /// runs first, and the queue's lock is never held across the proof check.
     /// The check takes one of [`VERIFY_SLOTS`], and is refused `Full` when none
@@ -841,16 +857,27 @@ impl Queue {
 
         // A parse failure is never a refusal (REVIEW #5): such a payload is
         // admitted with no txid and no expiry, in the unverified lane.
-        let inspected = admission::inspect(tx_bytes);
+        let mut inspected = admission::inspect(tx_bytes);
 
         // A copy of a mined transaction: its proofs verify, and it can never be
-        // mined again. Checked before the queue's lock, and before any proof.
+        // mined again. Checked before the queue's lock, and before any proof,
+        // for Orchard and Sapling nullifiers alike.
         if self
             .revealed
-            .as_ref()
-            .is_some_and(|revealed| revealed.any_revealed(&inspected.orchard_nullifiers, tip))
+            .any_revealed(&inspected.orchard_nullifiers, tip)
+            || self
+                .revealed
+                .any_sapling_revealed(&inspected.sapling_nullifiers, tip)
         {
             return Admission::Refused(Refusal::Rejected);
+        }
+
+        // Fail closed for Sapling: an old Sapling proof still verifies, so a
+        // Sapling candidate gets a proven slot only while enough views hold
+        // the Sapling nullifiers from Sapling activation. After the refusal
+        // above, so a mined Orchard nullifier is refused either way.
+        if inspected.has_sapling() && !self.revealed.sapling_check_on(tip) {
+            inspected.demote();
         }
 
         let key: [u8; 32] = Sha256::digest(tx_bytes).into();
@@ -910,6 +937,12 @@ impl Queue {
         if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
             parent.has_child = true;
         }
+        // Only a verified proof is held and burned by its keys.
+        let bundle_keys = if inspected.needs_proof() {
+            inspected.bundle_keys
+        } else {
+            Vec::new()
+        };
         let txid = inspected.txid;
         inner.insert(Entry {
             key,
@@ -919,7 +952,7 @@ impl Queue {
             attempts: 0,
             received_height: tip,
             lane,
-            bundle_keys: inspected.bundle_keys,
+            bundle_keys,
             transparent_outputs: inspected.transparent_outputs,
             has_child: false,
             spends: inspected.spends,
@@ -1157,8 +1190,8 @@ impl Queue {
         self.len() == 0
     }
 
-    /// The held bytes for a transaction named by a wallet's `TxFilter.hash`, if
-    /// this hub is holding it unbroadcast.
+    /// Whether this hub holds, unbroadcast, the transaction named by a wallet's
+    /// `TxFilter.hash`.
     ///
     /// BOTH byte orders are checked: an `Entry.txid` is display-order hex (from
     /// zebra's `Display`), while the wire hash is internal/little-endian order,
@@ -1171,10 +1204,7 @@ impl Queue {
     /// hex strings are precomputed. If junk-stuffing ever makes the queue large
     /// enough for this to matter, add a `txid -> key` index maintained in
     /// `admit`/`drain_shuffled`/`requeue`; deferred until measured.
-    ///
-    /// The returned copy is `Zeroizing`, but note the response `hyper` builds
-    /// from it downstream is an ordinary buffer that cannot be wiped.
-    pub fn find_by_txid(&self, wire_hash: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    pub fn contains_txid(&self, wire_hash: &[u8]) -> bool {
         let forward = hex::encode(wire_hash);
         let mut reversed = wire_hash.to_vec();
         reversed.reverse();
@@ -1184,16 +1214,12 @@ impl Queue {
             Ok(inner) => inner,
             Err(poison) => poison.into_inner(),
         };
-        inner
-            .entries
-            .values()
-            .find(|entry| {
-                entry
-                    .txid
-                    .as_deref()
-                    .is_some_and(|txid| txid == forward || txid == reversed)
-            })
-            .map(|entry| Zeroizing::new(entry.tx_bytes.to_vec()))
+        inner.entries.values().any(|entry| {
+            entry
+                .txid
+                .as_deref()
+                .is_some_and(|txid| txid == forward || txid == reversed)
+        })
     }
 }
 
@@ -1363,7 +1389,7 @@ mod tests {
 
     /// A migration whose proofs verify (tests/proven_fixtures.rs). Admitting it
     /// gives an entry with a genuine display-order txid, which is what
-    /// `find_by_txid` keys on.
+    /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
@@ -1661,6 +1687,189 @@ mod tests {
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
     }
 
+    /// A proven Sapling spend into Sapling (tests/sapling_fixtures.rs).
+    const SAPLING_TO_SAPLING: &[u8] = admission::tests::SAPLING_TO_SAPLING;
+    const SAPLING_TO_IRONWOOD: &[u8] = admission::tests::SAPLING_TO_IRONWOOD;
+    /// The bundle of [`SAPLING_TO_IRONWOOD`] with new signatures.
+    const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] = admission::tests::SAPLING_TO_IRONWOOD_RESIGNED;
+
+    /// Live views at 100 for `endpoints` indexers, with no Sapling backfill.
+    fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
+        let revealed = Arc::new(ChainNullifiers::new(endpoints));
+        for endpoint in 0..endpoints {
+            revealed.record(endpoint, 1, 100, vec![(1, mined.to_vec())]);
+        }
+        revealed
+    }
+
+    /// Complete the Sapling backfill of every view, with `mined` in it.
+    fn backfill(revealed: &ChainNullifiers, endpoints: usize, mined: &[[u8; 32]]) {
+        for endpoint in 0..endpoints {
+            revealed.record_backfill(endpoint, 0, 1, vec![(0, mined.to_vec())]);
+        }
+    }
+
+    /// `tx`'s bundles with the Sapling bundle of `sapling` added. The
+    /// signatures no longer verify; the nullifier refusal runs first.
+    fn with_sapling_of(tx: &[u8], sapling: &[u8]) -> Vec<u8> {
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_protocol::consensus::BranchId;
+        let tx = RawTx::read(tx, BranchId::Nu6_3).unwrap().into_data();
+        let sapling = RawTx::read(sapling, BranchId::Nu6_3).unwrap().into_data();
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v6(
+            tx.consensus_branch_id(),
+            tx.lock_time(),
+            tx.expiry_height(),
+            tx.transparent_bundle().cloned(),
+            sapling.sapling_bundle().cloned(),
+            tx.orchard_bundle().cloned(),
+            tx.ironwood_bundle().cloned(),
+        )
+        .freeze()
+        .unwrap()
+        .write(&mut bytes)
+        .unwrap();
+        bytes
+    }
+
+    #[test]
+    fn a_sapling_candidate_is_unverified_until_the_backfill_completes() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let out = q.drain_shuffled();
+        assert_eq!(out[0].lane, Lane::Unverified);
+        assert!(out[0].bundle_keys.is_empty());
+
+        backfill(&revealed, 2, &[]);
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let out = q.drain_shuffled();
+        assert_eq!(out[0].lane, Lane::Proven);
+        assert_eq!(out[0].bundle_keys.len(), 1);
+    }
+
+    #[test]
+    fn a_demoted_sapling_candidate_burns_no_bundle_key() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert_eq!(judged[0].lane, Lane::Unverified);
+        q.burn(&judged);
+
+        backfill(&revealed, 2, &[]);
+        assert!(
+            admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
+            "the burn of the unverified entry left its proofs usable"
+        );
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
+    }
+
+    #[test]
+    fn an_orchard_candidate_is_unaffected_by_a_pending_backfill() {
+        let mined = admission::inspect(PROVEN_B).orchard_nullifiers;
+        let q = Queue::watching(live_views(2, &mined));
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
+        assert_eq!(
+            q.admit(PROVEN_B, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_queue_without_views_keeps_sapling_unverified() {
+        let q = Queue::new();
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Unverified);
+    }
+
+    #[test]
+    fn a_copy_of_a_mined_sapling_transaction_is_refused_once_every_indexer_has_it() {
+        let mined = admission::inspect(SAPLING_TO_SAPLING).sapling_nullifiers;
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        revealed.record_backfill(0, 0, 1, vec![(0, mined.clone())]);
+        revealed.record_backfill(1, 0, 1, vec![]);
+        assert!(
+            admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
+            "one indexer alone decides nothing"
+        );
+        let _ = q.drain_shuffled();
+
+        revealed.record_backfill(1, 0, 1, vec![(0, mined)]);
+        assert_eq!(
+            q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_mined_orchard_nullifier_is_refused_while_sapling_is_not_ready() {
+        let both = with_sapling_of(V6_ORCHARD_ONLY, SAPLING_TO_SAPLING);
+        let mined = admission::inspect(&both).orchard_nullifiers;
+        assert!(!mined.is_empty());
+        let revealed = live_views(2, &mined);
+        assert!(!revealed.sapling_check_on(100));
+        let q = Queue::watching(revealed);
+        assert_eq!(
+            q.admit(&both, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_burned_orchard_bundle_with_a_sapling_bundle_attached_is_refused() {
+        let q = Queue::watching(live_views(2, &[]));
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        q.burn(&judged);
+        let attached = with_sapling_of(V6_ORCHARD_ONLY, SAPLING_TO_SAPLING);
+        assert_eq!(
+            q.admit(&attached, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected),
+            "the Sapling check is off, and the burned Orchard key still refuses"
+        );
+    }
+
+    #[test]
+    fn a_burned_sapling_bundle_re_signed_is_refused_while_the_check_is_off() {
+        let revealed = live_views(2, &[]);
+        backfill(&revealed, 2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert_eq!(judged[0].lane, Lane::Proven);
+        q.burn(&judged);
+        // A view falls behind, so the Sapling check turns off.
+        revealed.record(1, 1, 100 - crate::spent::RESYNC_DEPTH - 1, vec![]);
+        assert!(!revealed.sapling_check_on(100));
+        assert_ne!(SAPLING_TO_IRONWOOD, SAPLING_TO_IRONWOOD_RESIGNED);
+        assert_eq!(
+            q.admit(SAPLING_TO_IRONWOOD_RESIGNED, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_proven_candidate_is_refused_by_a_burned_payload_hash() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        let judged = q.drain_shuffled();
+        assert!(judged[0].bundle_keys.is_empty());
+        // A keyless entry burns by its payload hash only.
+        q.burn_anchor(&judged);
+
+        backfill(&revealed, 2, &[]);
+        assert_eq!(
+            q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected),
+            "the same bytes, now proven, are refused by their payload hash"
+        );
+    }
+
     #[test]
     fn a_burn_drops_a_resend_admitted_while_the_batch_was_out() {
         let q = Queue::new();
@@ -1885,7 +2094,7 @@ mod tests {
     }
 
     #[test]
-    fn find_by_txid_matches_both_byte_orders() {
+    fn contains_txid_matches_both_byte_orders() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
@@ -1894,49 +2103,43 @@ mod tests {
 
         // What a wallet actually sends (internal order) hits.
         let internal = wire_hash(&txid);
-        let found = q
-            .find_by_txid(&internal)
-            .expect("internal-order lookup must hit");
-        assert_eq!(found.as_slice(), V6_ORCHARD_ONLY);
+        assert!(q.contains_txid(&internal), "internal-order lookup must hit");
 
         // Display order also hits, so a wallet that sends the reverse still works.
         let display = hex::decode(&txid).expect("txid is hex");
-        assert!(
-            q.find_by_txid(&display).is_some(),
-            "display-order lookup must hit"
-        );
+        assert!(q.contains_txid(&display), "display-order lookup must hit");
     }
 
     #[test]
-    fn find_by_txid_misses_an_unrelated_hash() {
+    fn contains_txid_misses_an_unrelated_hash() {
         let q = Queue::new();
         let _ = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
-        assert!(q.find_by_txid(&[0xab; 32]).is_none());
+        assert!(!q.contains_txid(&[0xab; 32]));
     }
 
     #[test]
-    fn find_by_txid_skips_entries_with_no_txid() {
+    fn contains_txid_skips_entries_with_no_txid() {
         // An unparseable payload is queued with txid None (REVIEW #5). It must be
         // present but never match a lookup, so a poll for it falls through to the
         // indexer rather than matching the wrong entry.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         assert_eq!(q.len(), 1, "the None-txid entry is held");
-        assert!(q.find_by_txid(&[0x11; 32]).is_none());
+        assert!(!q.contains_txid(&[0x11; 32]));
     }
 
     #[test]
-    fn find_by_txid_misses_after_the_queue_is_drained() {
+    fn contains_txid_misses_after_the_queue_is_drained() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
             Admission::Admitted { txid: Some(txid) } => txid,
             other => panic!("expected an admitted tx, got {other:?}"),
         };
         let internal = wire_hash(&txid);
-        assert!(q.find_by_txid(&internal).is_some());
+        assert!(q.contains_txid(&internal));
         let _ = q.drain_shuffled();
         assert!(
-            q.find_by_txid(&internal).is_none(),
+            !q.contains_txid(&internal),
             "a flushed transaction is no longer held; the lookup must fall through to the indexer"
         );
     }
@@ -2185,22 +2388,6 @@ mod tests {
             UNVERIFIED_LANE_ENTRIES + 2,
             "a refusal must not evict: an admission is a promise"
         );
-    }
-
-    #[test]
-    fn the_lanes_partition_the_entry_cap() {
-        assert_eq!(
-            PROVEN_LANE_ENTRIES + TRANSPARENT_LANE_ENTRIES + UNVERIFIED_LANE_ENTRIES,
-            MAX_QUEUE_ENTRIES
-        );
-    }
-
-    #[test]
-    fn the_entry_cap_is_where_the_byte_budget_lands_for_full_size_transactions() {
-        // The two budgets are meant to bind at the same point for the traffic
-        // the queue was sized for, so the entry cap tightens nothing real. If
-        // someone retunes one, this says the other has to move with it.
-        assert_eq!(MAX_QUEUE_ENTRIES, MAX_QUEUE_BYTES / MAX_TX_BYTES);
     }
 
     #[test]
