@@ -63,14 +63,17 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// slow flush. See `broadcast_batch` for why bounding this does not weaken the
 /// simultaneity the anonymity set depends on.
 ///
-/// The value is the indexer's receive pool. Zinder v0.33.2 receives 32 unary
-/// requests at once (`DEFAULT_GRPC_RECEIVE_SLOTS`), and each call here is a
-/// connection of its own, so Zinder counts it as a client of its own. At a
+/// The value is 8 below the indexer's receive pool. Zinder v0.33.2 receives 32
+/// unary requests at once (`DEFAULT_GRPC_RECEIVE_SLOTS`), and each call here is
+/// a connection of its own, so Zinder counts it as a client of its own. At a
 /// full pool, a request from a new client evicts an older one with
 /// `UNAVAILABLE`. The flush reads that as `Retryable` and puts the entry back
-/// for the next flush, apart from its batch. On regtest, 64 in flight lost up
-/// to 25 members of a 112-member batch that way, and 32 lost none.
-const MAX_PUBLISHES_IN_FLIGHT: usize = 32;
+/// for the next flush, apart from its batch, and the entry uses one of its
+/// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
+/// 112-member batch that way, and 32 lost none. The 8 free slots are for the
+/// requests that share the pool during a flush: the hub's own `GetTransaction`
+/// lookups and other wallets.
+const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
 const GRPC_PREFIX_LEN: usize = 5;

@@ -4,7 +4,8 @@
 //! as a client. At a full pool, Zinder evicts a request with `UNAVAILABLE`, and
 //! the flush puts that entry back for the next flush, apart from its batch.
 //! This test publishes one full transparent batch to a mock with Zinder's pool
-//! size. The mock refuses every call past that size.
+//! size, less the slots that the hub's own lookups and other wallets may hold
+//! during a flush. The mock refuses every call past that size.
 
 mod common;
 
@@ -15,12 +16,15 @@ use std::time::Duration;
 use zero_indexer_hub::chain::{ChainClient, Publish};
 use zero_indexer_hub::queue::TRANSPARENT_LANE_ENTRIES;
 
+/// Slots of Zinder's pool that a flush leaves to other requests.
+const HEADROOM: usize = 8;
+
 #[tokio::test]
-async fn a_full_batch_fits_zinders_receive_pool() {
+async fn a_full_batch_leaves_headroom_in_zinders_receive_pool() {
     let peak = Arc::new(AtomicUsize::new(0));
     let refused = Arc::new(AtomicUsize::new(0));
     let addr = common::spawn_receive_limited_indexer(
-        common::ZINDER_RECEIVE_SLOTS,
+        common::ZINDER_RECEIVE_SLOTS - HEADROOM,
         Duration::from_millis(20),
         peak.clone(),
         refused.clone(),
