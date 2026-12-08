@@ -2066,6 +2066,10 @@ criteria = "safe-to-deploy"
 version = "1.12.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.rcgen]]
+version = "0.13.2"
+criteria = "safe-to-deploy"
+
 [[exemptions.reddsa]]
 version = "0.6.1"
 criteria = "safe-to-deploy"
@@ -3024,6 +3028,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.x25519-dalek]]
 version = "3.0.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.yasna]]
+version = "0.5.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.yoke]]

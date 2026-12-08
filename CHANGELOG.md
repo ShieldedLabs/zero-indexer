@@ -8,6 +8,26 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
+  first, and TLS 1.3 only, on every rustls config in their code. This
+  includes the shim's ACME client. The TLS-ALPN-01 challenge responder comes
+  from `rustls-acme`, and in the mixnet build it also allows TLS 1.2, because
+  `nym` enables `tls12`. The provider
+  is `aws-lc-rs` instead of `ring`. TLS 1.2-only indexers and wallets now fail
+  to connect. Our client configs disable TLS session resumption, so one
+  classical handshake does not change the offer of the next. The shim's ACME
+  account key and certificate key (`rcgen`) now come from `aws-lc` instead of
+  `ring`. `nym-sdk`'s `reqwest 0.13` clients now use the `aws-lc-rs` process
+  default.
+- New `/nym-status` fields: `indexer_tls_probe_group` (hub) and
+  `backend_tls_probe_group` (shim). Each holds the key exchange group of the
+  latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`, or
+  `"plaintext"` when the hop has no TLS. A
+  probe runs at startup, then at a random time from 60 s to 180 s after the
+  last one.
+
 ### Fixed
 
 - Hub and shim deploys get their TLS certificate again. Caution enforces each

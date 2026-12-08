@@ -416,6 +416,48 @@ check_shim_clearnet_status() {
   fi
 }
 
+# ------------------------------------------------------- TLS probe group
+#
+# Both modes: the field is the group of the latest TLS probe of the hop the
+# component originates (hub to indexers, shim to backend), the same in Nym and
+# clearnet mode. One function, one code path, for both components.
+
+check_tls_probe_group() {  # check_tls_probe_group LABEL URL FIELD
+  case $1 in hub:*) _proto=$HUB_PROTO ;; *) _proto=$SHIM_PROTO ;; esac
+  http_request GET "$2" "$SMOKE_HTTP_TIMEOUT" "$_proto"
+  no_reply "$1" && return
+  _group=$(json_field "$BODY" "$3")
+  case $_group in
+    '"X25519MLKEM768"')
+      pass "$1" "$CODE, $3=X25519MLKEM768, ${SECS}s" ;;
+    '"classical"')
+      fail "$1" "$CODE, $3=classical, ${SECS}s"
+      note "the peer negotiated a classical key exchange group in the latest probe round; the probe log line names the address" ;;
+    '"plaintext"')
+      # A local http:// demo has no TLS by design. Over https:// it is a deploy
+      # that forgot ZIH_INDEXER_TLS or ZIS_BACKEND_TLS.
+      case $1 in hub:*) _target=$HUB ;; *) _target=$SHIM ;; esac
+      case $_target in
+        http://*)
+          pass "$1" "$CODE, $3=plaintext, ${SECS}s"
+          note "local http:// target: the hop has no TLS, so the probe has no key exchange to check" ;;
+        *)
+          fail "$1" "$CODE, $3=plaintext, ${SECS}s"
+          note "the hop has no TLS; set ZIH_INDEXER_TLS (hub) or ZIS_BACKEND_TLS (shim)" ;;
+      esac ;;
+    null)
+      fail "$1" "$CODE, $3=null, ${SECS}s"
+      case $1 in
+        hub:*) note "a probe handshake failed in the latest round, and none completed classical" ;;
+        *) note "the latest probe handshake failed" ;;
+      esac
+      note "wait 190 s and run again; do not restart" ;;
+    *)
+      fail "$1" "$CODE, $3=<absent>, ${SECS}s ${CURL_ERR}"
+      note "the build is older than the TLS probe; body: $(excerpt "$BODY")" ;;
+  esac
+}
+
 check_shim_healthz() {
   # The shim answers 503 here (not 200) once it cannot carry a migration, so
   # this is a real verdict rather than a process-liveness ping.
@@ -828,12 +870,14 @@ if [ -n "$HUB" ]; then
     check_hub_nym_address
     check_hub_submit_closed
   fi
+  check_tls_probe_group hub:indexer-tls "$HUB/nym-status" indexer_tls_probe_group
   printf '\n'
 fi
 
 if [ -n "$SHIM" ]; then
   printf 'shim %s\n' "$SHIM"
   if [ "$CLEARNET" = 1 ]; then check_shim_clearnet_status; else check_shim_nym_status; fi
+  check_tls_probe_group shim:backend-tls "$SHIM/nym-status" backend_tls_probe_group
   check_shim_healthz
   check_shim_grpc_passthrough
   check_shim_lookup
