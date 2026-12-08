@@ -21,7 +21,7 @@ module hubTest {
   }
 
   pure def orchard(id: str, expiry: Option[Height]): Payload =
-    { id: id, txid: Some(id), created: 1, expiry: expiry, class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
+    { id: id, txid: Some(id), created: 1, expiry: expiry, class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
 
   pure val pA = orchard("a", Some(9))
   pure val pB = orchard("b", Some(9))

@@ -63,6 +63,76 @@ const MAINNET_NU7_MIGRATION: &[u8] = include_bytes!("fixtures/mainnet_nu7_migrat
 /// the NU7 branch ID with an Ironwood bundle and nothing else.
 const MAINNET_NU7_IRONWOOD_ONLY: &[u8] = include_bytes!("fixtures/mainnet_nu7_ironwood_only.bin");
 
+// The Sapling fixtures carry real proofs. The hub's `tests/sapling_fixtures.rs`
+// builds them.
+
+/// V6: a Sapling spend into an Ironwood output and a P2PKH output.
+const V6_SAPLING_TO_IRONWOOD: &[u8] = include_bytes!("fixtures/v6_sapling_to_ironwood.bin");
+/// V6: an Ironwood spend into a Sapling output and a P2PKH output.
+const V6_IRONWOOD_TO_SAPLING: &[u8] = include_bytes!("fixtures/v6_ironwood_to_sapling.bin");
+/// V5 and V6: a Sapling spend into a Sapling output.
+const V5_SAPLING_TO_SAPLING: &[u8] = include_bytes!("fixtures/v5_sapling_to_sapling.bin");
+const V6_SAPLING_TO_SAPLING: &[u8] = include_bytes!("fixtures/v6_sapling_to_sapling.bin");
+/// V5 and V6: a Sapling spend into a P2PKH output.
+const V5_SAPLING_DESHIELD: &[u8] = include_bytes!("fixtures/v5_sapling_deshield.bin");
+const V6_SAPLING_DESHIELD: &[u8] = include_bytes!("fixtures/v6_sapling_deshield.bin");
+/// V5 and V6: a transparent input into a Sapling output.
+const V5_SHIELD_TO_SAPLING: &[u8] = include_bytes!("fixtures/v5_shield_to_sapling.bin");
+const V6_SHIELD_TO_SAPLING: &[u8] = include_bytes!("fixtures/v6_shield_to_sapling.bin");
+/// V6: a Sapling output and no other part.
+const V6_SAPLING_OUTPUTS_ONLY: &[u8] = include_bytes!("fixtures/v6_sapling_outputs_only.bin");
+
+/// Asserts that `bytes` is a `Migration` on the Sapling arm alone, with the
+/// given Sapling counts.
+fn assert_sapling_migration(bytes: &[u8], version: &str, spends: usize, outputs: usize) {
+    let evidence = classify_with_evidence(bytes);
+    println!("{evidence:?}");
+    assert_eq!(evidence.class, Class::Migration);
+    assert_eq!(evidence.version, version);
+    assert_eq!(evidence.orchard_actions, 0, "no Orchard bundle");
+    assert!(!evidence.transparent_only);
+    assert_eq!(evidence.sapling_spends, spends);
+    assert_eq!(evidence.sapling_outputs, outputs);
+    assert!(evidence.error.is_none());
+    assert!(evidence.class.treat_as_migration());
+}
+
+// Each Sapling bundle has two or more outputs: the builder pads it with dummy
+// outputs.
+
+#[test]
+fn a_sapling_spend_into_ironwood_is_a_migration() {
+    assert_sapling_migration(V6_SAPLING_TO_IRONWOOD, "V6", 1, 2);
+}
+
+#[test]
+fn an_ironwood_spend_into_sapling_is_a_migration() {
+    assert_sapling_migration(V6_IRONWOOD_TO_SAPLING, "V6", 0, 2);
+}
+
+#[test]
+fn a_sapling_to_sapling_payment_is_a_migration() {
+    assert_sapling_migration(V5_SAPLING_TO_SAPLING, "V5", 1, 2);
+    assert_sapling_migration(V6_SAPLING_TO_SAPLING, "V6", 1, 2);
+}
+
+#[test]
+fn a_sapling_deshield_is_a_migration() {
+    assert_sapling_migration(V5_SAPLING_DESHIELD, "V5", 1, 2);
+    assert_sapling_migration(V6_SAPLING_DESHIELD, "V6", 1, 2);
+}
+
+#[test]
+fn shielding_into_sapling_is_a_migration() {
+    assert_sapling_migration(V5_SHIELD_TO_SAPLING, "V5", 0, 2);
+    assert_sapling_migration(V6_SHIELD_TO_SAPLING, "V6", 0, 2);
+}
+
+#[test]
+fn sapling_outputs_alone_are_a_migration() {
+    assert_sapling_migration(V6_SAPLING_OUTPUTS_ONLY, "V6", 0, 2);
+}
+
 #[test]
 fn v6_orchard_actions_into_ironwood_is_a_migration() {
     let evidence = classify_with_evidence(V6_MIGRATION);
@@ -152,6 +222,7 @@ fn an_ironwood_only_transaction_is_a_pass_through() {
     assert_eq!(evidence.class, Class::PassThrough);
     assert_eq!(evidence.version, "V6");
     assert_eq!(evidence.orchard_actions, 0, "no Orchard bundle at all");
+    assert_eq!(evidence.sapling_spends + evidence.sapling_outputs, 0);
     assert_eq!(evidence.orchard_vb, 0);
     assert_eq!(evidence.ironwood_vb, -240_000, "value entering Ironwood");
     assert!(!evidence.class.treat_as_migration());
@@ -191,6 +262,11 @@ fn a_real_nu7_ironwood_only_transaction_is_a_pass_through() {
     assert_eq!(evidence.class, Class::PassThrough);
     assert_eq!(evidence.version, "V6");
     assert_eq!(evidence.orchard_actions, 0, "no Orchard bundle at all");
+    assert_eq!(
+        evidence.sapling_spends + evidence.sapling_outputs,
+        0,
+        "no Sapling data"
+    );
     assert_eq!(evidence.ironwood_vb, 20_000, "the fee leaves Ironwood");
     assert_eq!(evidence.expiry_height, Some(3_543_525));
     assert!(evidence.error.is_none());
@@ -315,6 +391,8 @@ fn classify_matches_classify_with_evidence_everywhere() {
         V6_ORCHARD_ZERO,
         V6_IRONWOOD_ONLY,
         V6_TRANSPARENT_ONLY,
+        V6_SAPLING_TO_IRONWOOD,
+        V5_SAPLING_DESHIELD,
         &[][..],
         &[0xff; 32][..],
     ] {

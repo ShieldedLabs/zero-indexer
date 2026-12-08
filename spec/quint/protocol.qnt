@@ -57,7 +57,7 @@ module protocol {
   // protocol does not read them.
 
   pure def orchard(id: str, created: Height, expiry: Height): Payload =
-    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: OrchardTouching, spends: Set(), oversize: false, actions: 2 }
+    { id: id, txid: Some(id), created: created, expiry: Some(expiry), class: ProofCarrying, spends: Set(), oversize: false, actions: 2 }
 
   /// Two migrations from supported wallets, built at heights 2 and 4. Each
   /// pays a single-use transparent output: `early` is the first leg of a TEX
@@ -69,7 +69,7 @@ module protocol {
   /// Bytes the shim cannot parse and neither can a hub: no txid, no expiry.
   pure val junk: Payload =
     { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
-  /// A Sapling payment with no transparent inputs. The shim forwards it.
+  /// An Ironwood payment with no transparent inputs. The shim forwards it.
   pure val plain: Payload =
     { id: "plain", txid: Some("plain"), created: 1, expiry: Some(9), class: OtherShielded, spends: Set(), oversize: false, actions: 2 }
   /// The second leg of the TEX payment `early` starts: transparent parts only,
@@ -376,8 +376,8 @@ module protocol {
   // Guarantees
   // ------------------------------------------------------------------------
 
-  /// What the operator may be given, read from the pools alone: a Sprout,
-  /// Sapling or Ironwood transaction, or a coinbase. It does not call the
+  /// What the operator may be given, read from the pools alone: a Sprout or
+  /// Ironwood transaction, or a coinbase. It does not call the
   /// shim's `treatAsMigration`, so a change to the shim cannot move it.
   pure def mayReachOperator(payload: Payload): bool =
     or {
@@ -386,7 +386,7 @@ module protocol {
     }
 
   /// G1. The operator sees no migration: everything the shim hands it is a
-  /// Sprout, Sapling or Ironwood transaction or a coinbase.
+  /// Sprout or Ironwood transaction or a coinbase.
   pure def operatorBlindIn(s: System): bool =
     s.operator.forall(payload => mayReachOperator(payload))
 

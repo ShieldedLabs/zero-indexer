@@ -12,9 +12,9 @@
 > then: clearnet. See "Clearnet mode" below for exactly what that keeps and gives
 > up. This block is the thing to update when Nym comes back.
 
-The hub is where diverted migrations land. Shims divert Orchard-touching
-`SendTransaction`s to it — over the **Nym mixnet** in Nym mode, or over HTTPS in
-clearnet mode; the hub holds them in a short-lived queue, then broadcasts them
+The hub is where diverted migrations land. Shims divert Orchard-touching and
+Sapling-touching `SendTransaction`s to it: over the **Nym mixnet** in Nym
+mode, or over HTTPS in clearnet mode; the hub holds them in a short-lived queue, then broadcasts them
 to the Zcash network through indexers you configure.
 
 **Read this first: of the two components, this is the one that sees plaintext.**
@@ -55,16 +55,27 @@ wrong shape, not merely an unbuilt one.
   what bounds this enclave's memory against someone who simply keeps submitting,
   and by 1024 entries split into three lanes: 896 for transactions whose proofs
   verified, 112 for transparent-only spends, 16 for what it cannot verify.
-- **Reads the Orchard nullifiers** each indexer reports mined
-  (`GetBlockRangeNullifiers`): about 15 s from cold on mainnet (measured
+- **Reads the Orchard and Sapling nullifiers** each indexer reports mined
+  (`GetBlockRangeNullifiers`). The live read covers NU6.3 activation to the
+  tip: about 15 s from cold on mainnet for Orchard alone (measured
   2026-11-23), then every 30 seconds. Admission does not wait for it. The check
   is on when at least two views are current and not full, or the single view
   is, when only one indexer is configured. A full view and a view that is not
   current abstain. The log says `nullifier set synced` when it is on, and
   `nullifier check is off` with `reason=quorum` when copies pass.
+- **Backfills the Sapling nullifiers** once per indexer, from Sapling
+  activation up to NU6.3, on its own task. A Sapling proof from any year still
+  verifies, so this history is necessary. The backfill runs again after each
+  restart, and a reorg cannot change it. Its mainnet time is still to be
+  measured. The log says `Sapling backfill complete for this indexer` for each
+  indexer.
+- **Fails closed for Sapling.** A Sapling candidate gets a proven slot only when
+  at least two views (or the single view) are current and have the complete
+  backfill. Until then it goes to the unverified lane. The log says `Sapling
+  check is on` and `Sapling check is off` with `reason=quorum` at each change.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
   units. The hub keeps a reserve of 50 for other traffic, so a flush carries at
-  most 280: 248 for the proven and transparent lanes, and 32 for the
+  most 280: 216 for the proven and transparent lanes, and 64 for the
   unverified lane. A transaction counts against its lane's budget from
   admission until the flush that relays it ends.
 - **Flushes** the batch on a cadence, broadcasting every member to **every**
@@ -82,9 +93,11 @@ wrong shape, not merely an unbuilt one.
 
 It checks what a junk submission must pay for, and leaves the rest to the
 network. A submission that touches Orchard must carry Halo2 proofs that verify,
-and signatures that verify when it has no transparent inputs, so each junk entry
-costs its sender a proof (about 2.6 core-seconds). A copy of a mined Orchard
-transaction is refused while that check is on, and so is a proof this hub
+and one that touches Sapling must carry Groth16 proofs that verify. Both need
+signatures that verify when they have no transparent inputs, so each junk entry
+costs its sender a proof (about 2.6 core-seconds for the smallest Halo2 bundle).
+A copy of a mined Orchard or Sapling transaction is refused while its check is
+on, and so is a proof this hub
 already published to a verdict. Anchors, fees and mempool double spends need
 chain state the enclave does not hold: the hub broadcasts what passes and lets
 the network decide. It also queues and broadcasts transactions it could not
@@ -468,15 +481,18 @@ publish at `/nym-address`, clearnet `POST /` when `ZIH_HTTP_SUBMIT=true`, and th
 of every shim, which diverts unparseable bytes on purpose. The queue holds 64 MiB
 or 1024 entries (`MAX_QUEUE_ENTRIES`), split into three lanes:
 
-- **Proven** (896 entries): Orchard transactions with no transparent inputs whose
-  proofs and signatures verify. Honest migrations land here. Each junk entry
-  costs its sender a real Halo2 proof, about 2.6 core-seconds, so a sustained
-  fill costs about 1 to 2 cores. The hub refuses a copy of a transaction every
+- **Proven** (896 entries): Orchard and Sapling transactions with no
+  transparent inputs whose proofs and signatures verify. A transaction whose
+  only shielded bundle is Sapling needs one or more Sapling spends. Honest
+  migrations land here. Each junk entry costs its sender a real proof, about
+  2.6 core-seconds for Halo2, so a sustained fill costs about 1 to 2 cores. The hub refuses a copy of a transaction every
   indexer reports mined, and a proof it already published to a verdict.
 - **Transparent** (112 entries): transparent-only spends, such as a TEX
   payment's second leg whose parent the queue does not hold. Free to fill.
 - **Unverified** (16 entries): unparseable bytes, a circuit era this build has
-  no key for, and an Orchard transaction with transparent inputs. Free to fill.
+  no key for, an Orchard or Sapling transaction with transparent inputs,
+  Sapling outputs with no spend and no Halo2 bundle, and a Sapling transaction
+  while the Sapling check is off. Free to fill.
 
 A full lane refuses its own submissions `queue_full`, and the other lanes stay
 open. `queue_full` also means that the lane's flush budget is spent (see "What
