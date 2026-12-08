@@ -1,11 +1,10 @@
-//! What the shim actually DOES with a migration in this proof of concept: it
-//! logs it.
+//! What a forward-only shim (no hub) does with a migration: it logs it.
 //!
-//! Because the proof of concept is non-destructive, classification has no
-//! observable effect on the wire. Every other test in this crate would pass
-//! just as well against a shim whose classifier was never called. This one
-//! captures the shim's own `tracing` output and asserts the verdicts, which is
-//! the only evidence that the intercept path ran.
+//! With no hub, classification has no observable effect on the wire, so the
+//! transparency tests would pass just as well against a shim whose classifier
+//! was never called. This one captures the shim's own `tracing` output and
+//! asserts the verdicts and what INFO must never carry. `divert.rs` and
+//! `divert_nym.rs` assert the diversion itself.
 //!
 //! It lives in its own file on purpose: the subscriber it installs is global,
 //! and Cargo gives each integration test file its own process, so nothing else

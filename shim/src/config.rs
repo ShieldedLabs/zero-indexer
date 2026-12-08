@@ -1,8 +1,8 @@
 //! Runtime configuration: where the shim listens, and which indexer it fronts.
 //!
-//! Two addresses is the whole surface. The proof of concept is plaintext h2c,
-//! so there is no TLS, no ACME, and no domain here; production adds those (see
-//! the book's `components.md`).
+//! Two addresses are the minimum. Wallet-facing TLS (ACME), backend and hub
+//! TLS, and a hub transport are optional; with none of them set, the shim is a
+//! forward-only plaintext h2c proxy.
 
 use std::net::SocketAddr;
 

@@ -2,7 +2,7 @@
 //!
 //! **`SendTransaction`** is buffered, the 5-byte gRPC length prefix stripped, the
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
-//! An Orchard-touching transaction is DIVERTED to the hub (never dialling the
+//! A transaction the classifier marks is DIVERTED to the hub (never dialling the
 //! operator), and the wallet gets a synthesized `SendResponse` carrying the hub's
 //! txid, indistinguishable from a real indexer's reply. A pass-through, or a
 //! migration when no hub is configured, is replayed to the operator's indexer
@@ -52,10 +52,10 @@ use crate::proxy::{
 };
 use crate::BoxError;
 
-/// The context that turns the classifying proof of concept into a diverting
+/// The context that turns a classifying, forward-only shim into a diverting
 /// shim: just where to send migrations and look them back up. Present only when
-/// `--hub` is configured; absent means forward-only, the merged proof-of-concept
-/// behaviour.
+/// `--hub` or `--hub-nym` is configured; absent means forward-only, the
+/// proof-of-concept behaviour.
 ///
 /// Deliberately holds NO state about what it diverted. A stateless shim survives
 /// a restart and can run as more than one instance without a follow-up query
@@ -793,7 +793,7 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     resp
 }
 
-/// The one case the proof of concept refuses to forward, split by cause.
+/// A `SendTransaction` body read that failed, refused in every mode, by cause.
 ///
 /// A body read fails for three different reasons, and telling an operator the
 /// wrong one costs them an afternoon: the body really did exceed
@@ -870,7 +870,7 @@ impl Inspection {
     }
 
     /// The routing decision. `true` means "do not hand this to the backing
-    /// indexer" (in production: divert to the hub). The proof of concept
+    /// indexer": with a hub, divert or refuse it. A forward-only shim (no hub)
     /// forwards regardless and only logs this.
     fn treat_as_migration(&self) -> bool {
         match self {

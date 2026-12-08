@@ -20,7 +20,7 @@
 //!    body, through `intercept::read_body`, under its own cap and the shared
 //!    budget. See `forward_to_bootproofd`.
 //!
-//! The single intercepted path is `SendTransaction`, handled by
+//! The intercepted paths, `SendTransaction` and `GetTransaction`, are handled by
 //! [`crate::intercept`]. Both paths egress through the same [`forward`], so the
 //! intercept path cannot drift away from the pass-through path.
 //!
@@ -42,9 +42,9 @@
 //! with UNIMPLEMENTED before the request body is polled or any connection is
 //! taken. [`route_for`] is unchanged by it.
 //!
-//! Transport is plaintext h2c with prior knowledge: no TLS, no HTTP/1.1, no
-//! upgrade dance. `curl http://...` will look broken; `grpcurl -plaintext` and
-//! tonic channels over `http://` both work, because both use prior knowledge.
+//! Transport is HTTP/2 only: h2c with prior knowledge, or TLS when `--tls-domain`
+//! is set. No HTTP/1.1, no upgrade dance. `curl http://...` looks broken;
+//! `grpcurl -plaintext` and tonic channels over `http://` both work on h2c.
 //! Browser wallets reach it as gRPC-web through the TLS-terminating proxy in
 //! front, which speaks h2c here; see `serve_connection`.
 
@@ -87,8 +87,8 @@ pub const SEND_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/Sen
 
 /// The method a wallet calls to fetch one transaction by txid. When it names a
 /// diverted migration, forwarding it hands the operator the exact txid the hub
-/// and the diversion removed from the link, so it is intercepted and answered
-/// from the bytes the shim holds. See `crate::intercept::get_transaction`.
+/// and the diversion removed from the link, so with a hub every call is
+/// answered by the hub. See `crate::intercept::get_transaction`.
 pub const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 
 /// Caution platform control-plane paths, served on the SAME host the shim serves.
@@ -179,7 +179,6 @@ pub const GRPC_UNAVAILABLE: u16 = 14;
 /// gRPC status code 8, RESOURCE_EXHAUSTED.
 pub const GRPC_RESOURCE_EXHAUSTED: u16 = 8;
 
-/// gRPC status code 1, CANCELLED.
 /// How long the shim waits for an upstream RESPONSE HEAD before giving up.
 ///
 /// Bounds time-to-first-headers only, never the response body: see `forward`.
@@ -190,6 +189,7 @@ pub const GRPC_RESOURCE_EXHAUSTED: u16 = 8;
 /// would otherwise sit through.
 pub const UPSTREAM_HEAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// gRPC status code 1, CANCELLED.
 pub const GRPC_CANCELLED: u16 = 1;
 
 /// gRPC `DEADLINE_EXCEEDED`. The shim's own deadline, not the wallet's.
@@ -925,8 +925,8 @@ async fn handle(
         Route::PassThrough | Route::CautionHealth | Route::CautionAttestation => {
             pass_through(req, pool).await
         }
-        // GetTransaction may name a diverted migration; the interceptor decides,
-        // and forwards (dialling the operator) only when it does not.
+        // GetTransaction goes to the hub when one is configured, and is
+        // forwarded (dialling the operator) only when there is none.
         Route::GetTransaction => intercept::get_transaction(req, pool, diversion, budget).await,
         route @ (Route::Intercept | Route::InterceptNearMiss) => {
             if route == Route::InterceptNearMiss {
@@ -961,7 +961,7 @@ async fn handle(
 /// in the module docs).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Route {
-    /// Exactly [`SEND_TRANSACTION`]: decode, classify, log, forward.
+    /// Exactly [`SEND_TRANSACTION`]: decode, classify, then divert, refuse or forward.
     Intercept,
     /// Not [`SEND_TRANSACTION`], but the final path segment spells
     /// `sendtransaction` in some other case. No backend we have checked routes
@@ -971,8 +971,8 @@ pub enum Route {
     /// rejected costs one log line, while NOT classifying one the backend
     /// accepts is the privacy leak this component exists to prevent.
     InterceptNearMiss,
-    /// Exactly [`GET_TRANSACTION`]: buffer the `TxFilter`, and if it names a
-    /// diverted migration serve it from held bytes; otherwise forward.
+    /// Exactly [`GET_TRANSACTION`]: with a hub, buffer the `TxFilter` and ask the
+    /// hub, and never dial the operator. With no hub, forward.
     GetTransaction,
     /// Caution's [`CAUTION_HEALTH`]. When the relay is enabled ([`CautionRelay`]),
     /// answered locally with HTTP 200 and never proxied to the indexer; when it is
@@ -1070,8 +1070,8 @@ fn served_when_broadcast_only(route: Route, caution_relay: bool, diag_open: bool
     }
 }
 
-/// Forward a request the shim does not decode: every method except
-/// `SendTransaction`, including streams, unknown methods and other services.
+/// Forward a request the shim does not decode: every other method, including
+/// streams, unknown methods, other services, and `GetTransaction` with no hub.
 pub(crate) async fn pass_through(
     req: Request<InboundBody>,
     pool: Arc<UpstreamPool>,
@@ -1103,8 +1103,8 @@ pub(crate) async fn pass_through(
     // metadata this component exists to deny the operator, and it would be
     // sitting in a log file on the operator's box. `RUST_LOG=zis::proxy=debug`
     // turns it on for a demo or a debugging session; nothing turns it on by
-    // default. The classifier's own `zis::classify` lines stay at INFO, because
-    // in this proof of concept they are the only visible output.
+    // default. The classifier's own `zis::classify` lines stay at INFO: they
+    // carry only the class and the disposition, so an operator sees diversion.
     tracing::debug!(
         target: "zis::proxy",
         %method,
@@ -1278,10 +1278,10 @@ fn sanitize_grpc_message(message: &str) -> String {
         .collect()
 }
 
-/// Caution's `/.well-known/caution/health`, answered locally with HTTP 200 so it
-/// is never proxied to the indexer. The platform normally serves this itself; we
-/// own it defensively (and in case the platform routes it to us under h2c).
-/// A small `text/plain` reply, for the shim's own endpoints.
+/// A small `text/plain` reply, for the shim's own endpoints and the HTTP errors
+/// of the `/attestation` relay. Caution's `/.well-known/caution/health` has its
+/// own reply, `caution_health_ok`, answered locally with HTTP 200 so it is never
+/// proxied to the indexer.
 fn text_response(status: u16, body: &str) -> Response<ProxyBody> {
     let body = Full::new(Bytes::from(body.to_owned()))
         .map_err(BoxError::from)
