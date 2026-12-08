@@ -8,8 +8,26 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+## v0.2.0 - 2026-12-09
+
 ### Changed
 
+- The shim diverts every transaction that carries Sapling data, the same as
+  one with Orchard actions. A V4 Sapling transaction gets the retired-format
+  refusal (ZIP 2003). Ship this shim with a hub from the same release.
+- The hub verifies Sapling Groth16 proofs and signatures in the proven lane,
+  next to the Halo2 path. A transaction whose only shielded bundle is Sapling
+  needs one or more Sapling spends for a proven slot.
+- The hub refuses a submission that reuses a mined Sapling nullifier. It reads
+  the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
+  backfills them from Sapling activation to NU6.3 once per indexer.
+- The unverified lane's share of a flush grows from 32 to 64 units, and the
+  proven and transparent lanes' share drops from 248 to 216. The shim passes
+  a Sapling transaction through when its cost is over its hub lane's share,
+  because such a transaction can never leave the hub queue.
+- After a restart, Sapling candidates wait in the unverified lane until the
+  Sapling backfill completes. The mainnet backfill time is still to be
+  measured.
 - The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
   first, and TLS 1.3 only, on every rustls config in their code. This
   includes the shim's ACME client. The TLS-ALPN-01 challenge responder comes
@@ -45,27 +63,21 @@ changelog under `zero-indexer`.
   TCP 443 to every address for the certificate authority. Containment on 443
   is a property of the code, and the manifests and docs say so. Operators
   who assembled with v0.1.1 must re-assemble and redeploy.
+- The hub publishes at most 24 transactions of a flush at once, down from 64.
+  Zinder v0.33.2 receives 32 requests at once and evicts an older request
+  with `UNAVAILABLE` when a new connection arrives at a full pool. Each hub
+  call is a connection of its own. At 64, the hub put evicted members back
+  for the next flush, apart from their batch: on regtest, up to 25 of a
+  112-member batch. At 32, no member was evicted. The 8 slots below the pool
+  are for the hub's own lookups and other wallets during a flush. Each
+  endpoint has a window of its own, so a hung endpoint delays only its own
+  calls. With one shared window, a hung endpoint held each window for the
+  10 s call timeout, and a healthy endpoint received a 112-member batch over
+  about 40 s, across blocks.
 
 ## v0.1.1 - 2026-12-04
 
 ### Changed
-
-- The shim diverts every transaction that carries Sapling data, the same as
-  one with Orchard actions. A V4 Sapling transaction gets the retired-format
-  refusal (ZIP 2003). Ship this shim with a hub from the same release.
-- The hub verifies Sapling Groth16 proofs and signatures in the proven lane,
-  next to the Halo2 path. A transaction whose only shielded bundle is Sapling
-  needs one or more Sapling spends for a proven slot.
-- The hub refuses a submission that reuses a mined Sapling nullifier. It reads
-  the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
-  backfills them from Sapling activation to NU6.3 once per indexer.
-- The unverified lane's share of a flush grows from 32 to 64 units, and the
-  proven and transparent lanes' share drops from 248 to 216. The shim passes
-  a Sapling transaction through when its cost is over its hub lane's share,
-  because such a transaction can never leave the hub queue.
-- After a restart, Sapling candidates wait in the unverified lane until the
-  Sapling backfill completes. The mainnet backfill time is still to be
-  measured.
 
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5
   times faster. It now reads 5 000 blocks per `GetBlockRangeNullifiers` call,
@@ -86,17 +98,6 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
-- The hub publishes at most 24 transactions of a flush at once, down from 64.
-  Zinder v0.33.2 receives 32 requests at once and evicts an older request
-  with `UNAVAILABLE` when a new connection arrives at a full pool. Each hub
-  call is a connection of its own. At 64, the hub put evicted members back
-  for the next flush, apart from their batch: on regtest, up to 25 of a
-  112-member batch. At 32, no member was evicted. The 8 slots below the pool
-  are for the hub's own lookups and other wallets during a flush. Each
-  endpoint has a window of its own, so a hung endpoint delays only its own
-  calls. With one shared window, a hung endpoint held each window for the
-  10 s call timeout, and a healthy endpoint received a 112-member batch over
-  about 40 s, across blocks.
 - The shim's `assemble-caution.sh` sets `ZIS_REQUIRE_DIVERSION = "true"`
   whenever `--hub` or `--hub-nym` is set. Auditors check for this setting in
   step 4 of the auditor procedure. Shims assembled from earlier commits fail
