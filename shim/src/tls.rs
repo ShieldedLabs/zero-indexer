@@ -96,6 +96,24 @@ pub fn pq_state(groups: impl IntoIterator<Item = NamedGroup>) -> Option<bool> {
     any.then_some(true)
 }
 
+fn webpki_roots() -> RootCertStore {
+    RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    }
+}
+
+/// Every outbound config: [`provider`], TLS 1.3 only, and no resumption.
+fn client_config(roots: RootCertStore) -> Result<ClientConfig, BoxError> {
+    let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    // The default store keeps each server's group as a key-share hint, so
+    // one classical ServerHello would make every later offer classical.
+    config.resumption = Resumption::disabled();
+    Ok(config)
+}
+
 /// Server-side TLS: an ACME-managed certificate for the wallet-facing port.
 pub struct ServerTls {
     /// Serves wallet traffic: the ACME-issued certificate, ALPN h2.
@@ -116,13 +134,19 @@ impl ServerTls {
     /// TLS-ALPN-01 challenge that issuance itself depends on, which deadlocks.
     /// Until the order completes, handshakes fail; they do not fall back to
     /// plaintext.
-    pub fn start(domain: &str, contact_email: Option<&str>, production: bool) -> Self {
+    pub fn start(
+        domain: &str,
+        contact_email: Option<&str>,
+        production: bool,
+    ) -> Result<Self, BoxError> {
         // Threaded through by hand rather than left to the process default:
         // the mixnet build enables both `ring` and `aws_lc_rs` on the same
         // rustls, and an explicit provider keeps these configs independent of
         // the default and of call order.
         let provider = Arc::new(provider());
-        let mut config = AcmeConfig::new_with_provider([domain], provider.clone())
+        // The ACME API calls use the same client config as the backend hop.
+        let client = Arc::new(client_config(webpki_roots())?);
+        let mut config = AcmeConfig::new_with_client_config([domain], client)
             // Nowhere to persist: an enclave is diskless. Every restart
             // re-orders, which is what makes the weekly duplicate-certificate
             // limit an operational concern rather than a footnote.
@@ -159,11 +183,11 @@ impl ServerTls {
             tracing::error!("acme state machine ended; certificates will not renew");
         });
 
-        Self {
+        Ok(Self {
             serving: Arc::new(serving_config(resolver)),
             challenge,
             domain: domain.to_owned(),
-        }
+        })
     }
 
     pub fn domain(&self) -> &str {
@@ -265,22 +289,13 @@ impl BackendTls {
     }
 
     fn with_alpn(sni_name: &str, alpn: &[u8]) -> Result<Self, BoxError> {
-        let roots = RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
-        };
-        Self::with_roots(sni_name, alpn, roots)
+        Self::with_roots(sni_name, alpn, webpki_roots())
     }
 
     /// [`Self::with_alpn`] against the given roots, so a test can run the
     /// production config against its own certificate.
     fn with_roots(sni_name: &str, alpn: &[u8], roots: RootCertStore) -> Result<Self, BoxError> {
-        let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
-        // The default store keeps each server's group as a key-share hint, so
-        // one classical ServerHello would make every later offer classical.
-        config.resumption = Resumption::disabled();
+        let mut config = client_config(roots)?;
         config.alpn_protocols = vec![alpn.to_vec()];
 
         let server_name = ServerName::try_from(sni_name.to_owned())

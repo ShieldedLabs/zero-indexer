@@ -44,13 +44,14 @@ async fn main() -> Result<(), BoxError> {
         tls: backend_tls,
     };
 
-    let server_tls = config.tls_domain.as_deref().map(|domain| {
-        Arc::new(ServerTls::start(
-            domain,
-            config.tls_email.as_deref(),
-            config.tls_production,
-        ))
-    });
+    let server_tls = config
+        .tls_domain
+        .as_deref()
+        .map(|domain| {
+            ServerTls::start(domain, config.tls_email.as_deref(), config.tls_production)
+                .map(Arc::new)
+        })
+        .transpose()?;
 
     // Bind before serving so EADDRINUSE / EACCES is a startup failure the
     // operator sees, not a silent death inside a spawned task.
