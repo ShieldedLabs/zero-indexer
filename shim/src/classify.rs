@@ -437,7 +437,7 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     debug_assert_eq!(
         class == Class::Migration,
         orchard_actions > 0 || is_divertible_sapling(&tx) || transparent_only,
-        "an Orchard bundle must carry an action"
+        "an Orchard bundle must carry an action, and a Sapling bundle a spend or an output"
     );
 
     Evidence {
