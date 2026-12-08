@@ -55,6 +55,9 @@ wrong shape, not merely an unbuilt one.
   what bounds this enclave's memory against someone who simply keeps submitting,
   and by 1024 entries split into three lanes: 896 for transactions whose proofs
   verified, 112 for transparent-only spends, 16 for what it cannot verify.
+  Each note gets at most one verified entry. The hub refuses a second verified
+  transaction that spends a note it holds or relays, until the first leaves the
+  queue or a burn releases it.
 - **Reads the Orchard and Sapling nullifiers** each indexer reports mined
   (`GetBlockRangeNullifiers`). The live read covers NU6.3 activation to the
   tip: about 15 s from cold on mainnet for Orchard alone (measured
