@@ -306,9 +306,9 @@ pub struct Entry {
     /// One per verified bundle (see [`crate::admission`]). Indexed while the
     /// entry is held, burned once the network has judged it.
     pub bundle_keys: Vec<[u8; 32]>,
-    /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, empty
-    /// for any other entry. Indexed while the entry is held. The burn set
-    /// keeps bundle keys and payload hashes only.
+    /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
+    /// actions included; empty for other entries. Indexed while the entry is
+    /// held. The burn set keeps bundle keys and payload hashes only.
     pub nullifiers: Vec<[u8; 32]>,
     /// How many transparent outputs this entry has for a second leg to spend.
     pub transparent_outputs: usize,
