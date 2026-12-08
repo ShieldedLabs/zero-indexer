@@ -59,6 +59,17 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
+- The hub publishes at most 24 transactions of a flush at once, down from 64.
+  Zinder v0.33.2 receives 32 requests at once and evicts an older request
+  with `UNAVAILABLE` when a new connection arrives at a full pool. Each hub
+  call is a connection of its own. At 64, the hub put evicted members back
+  for the next flush, apart from their batch: on regtest, up to 25 of a
+  112-member batch. At 32, no member was evicted. The 8 slots below the pool
+  are for the hub's own lookups and other wallets during a flush. Each
+  endpoint has a window of its own, so a hung endpoint delays only its own
+  calls. With one shared window, a hung endpoint held each window for the
+  10 s call timeout, and a healthy endpoint received a 112-member batch over
+  about 40 s, across blocks.
 - The shim's `assemble-caution.sh` sets `ZIS_REQUIRE_DIVERSION = "true"`
   whenever `--hub` or `--hub-nym` is set. Auditors check for this setting in
   step 4 of the auditor procedure. Shims assembled from earlier commits fail
