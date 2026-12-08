@@ -650,7 +650,7 @@ async fn cmd_e2e(network: &Path) -> Result<()> {
 
     // 2) Look the migration up by its txid, through the shim's REAL lookup
     // path: answered from the hub's queue, found at the mempool sentinel,
-    // byte-identical.
+    // with an empty body (the hub serves no bytes before publication).
     let t1 = Instant::now();
     let found = transport
         .get_transaction(&hex::decode(&txid)?)
@@ -659,7 +659,7 @@ async fn cmd_e2e(network: &Path) -> Result<()> {
     match found {
         Lookup::Found { data, height } => {
             anyhow::ensure!(height == 0, "a queued entry is at the mempool sentinel");
-            anyhow::ensure!(data.as_ref() == V6_MIGRATION, "the exact bytes come back");
+            anyhow::ensure!(data.is_empty(), "a queue hit serves no bytes before publication");
         }
         other => bail!("expected found, got {other:?}"),
     }
@@ -866,7 +866,7 @@ async fn cmd_e2e_driver(network: &Path) -> Result<()> {
     match found {
         Lookup::Found { data, height } => {
             anyhow::ensure!(height == 0, "a queued entry is at the mempool sentinel");
-            anyhow::ensure!(data.as_ref() == V6_MIGRATION, "the exact bytes come back");
+            anyhow::ensure!(data.is_empty(), "a queue hit serves no bytes before publication");
         }
         other => bail!("expected found, got {other:?}"),
     }
