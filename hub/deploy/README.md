@@ -30,6 +30,8 @@ other.
 | `Containerfile` | The build itself. StageX bases pinned by digest, static musl, export stage, busybox runtime. |
 | `build.sh` | One deterministic build: extracts the binary and packages the OCI image, printing both hashes. |
 | `reproduce.sh` | The proof: two cold builds, compared against each other **and** against `EXPECTED_SHA256`. |
+| `SAPLING_NULLIFIERS_SHA256` | The SHA-256 pin of the Sapling nullifier file in the image. It compiles into the binary, so a change to it changes `EXPECTED_SHA256`. |
+| `sapling-nullifiers.sh` | Rebuilds the Sapling nullifier file from an indexer and compares its hash with `SAPLING_NULLIFIERS_SHA256`. |
 | `EXPECTED_SHA256` | The published binary hash **of the source in this repository** -- not of any deployed enclave. Re-baseline it (and this list) whenever a determinism ingredient changes, which includes any change to `src/`. |
 | `caution/` | The attested Nitro-enclave deploy (see `caution/README.md`). |
 
@@ -63,6 +65,9 @@ other.
    fetches content already addressed by rev/hash — and the two cold builds still
    agree. A fully-offline mixnet build (pre-warm nym's workspace metadata cache in
    the fetch phase, then `CARGO_NET_OFFLINE`) is the follow-up.
+6. The Sapling nullifier file: its release URL and the `ADD --checksum` in
+   `Containerfile`, and `SAPLING_NULLIFIERS_SHA256`, which compiles into the
+   binary. `guards.sh` checks that the two digests are equal.
 
 ## Reproduce it
 
@@ -79,3 +84,16 @@ is meant to be. Nothing verifies a running enclave against it: `caution verify`
 rebuilds from the app-source snapshot that deploy pushed, and that snapshot's
 `PROVENANCE` carries the hash of the binary actually inside the enclave. Which
 deployment carries which binary is recorded per deploy, not here.
+
+## Check the pinned file
+
+The image carries the Sapling nullifiers of mainnet blocks 419,200 to
+3,428,142 as one file. `reproduce.sh` fetches it and compares its hash with
+`SAPLING_NULLIFIERS_SHA256`. To check the pin against the chain, rebuild the
+file from two independent indexers:
+
+```sh
+sh hub/deploy/sapling-nullifiers.sh --indexer <ip:port> --tls <name>
+```
+
+Each run must print `MATCH`.

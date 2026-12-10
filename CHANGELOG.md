@@ -8,6 +8,13 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- The hub image carries the Sapling nullifiers from Sapling activation to
+  NU6.3 as one pinned file. After a restart, Sapling candidates get a proven
+  slot at once. The runtime Sapling backfill is gone, and so is the demotion
+  of Sapling candidates to the unverified lane.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed
