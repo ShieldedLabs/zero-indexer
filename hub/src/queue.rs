@@ -2195,7 +2195,10 @@ mod tests {
                 assert_eq!(answer, Admission::Refused(Refusal::Rejected));
                 let inner = q.lock();
                 assert_eq!(inner.entries.len(), 1);
-                assert!(inner.entries.contains_key(&[7; 32]), "the first insert holds the note");
+                assert!(
+                    inner.entries.contains_key(&[7; 32]),
+                    "the first insert holds the note"
+                );
             } else {
                 assert!(admitted(answer));
                 assert_eq!(q.len(), 1);
