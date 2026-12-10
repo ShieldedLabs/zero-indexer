@@ -207,9 +207,10 @@ are the accurate names for the predicates behind it.
 A false negative is a privacy leak, so anything the shim cannot read cleanly
 (unparseable bytes, a compressed gRPC frame, a truncated message, a protobuf
 that does not decode) is treated as a migration, logged as `MIGRATION-FAILSAFE`.
-The rule is written once, in `Class::treat_as_migration()`. Among unparseable
-transactions, one on an unknown consensus branch is refused by a shim with a
-hub and not diverted, see above.
+The rule is written once, in `Class::treat_as_migration()`. A shim with a hub
+refuses unparseable transaction bytes with a `SendResponse` error instead of
+diverting them: no node accepts them, so the hub would only publish junk. One
+on an unknown consensus branch gets its own message, see above.
 
 ### Which requests reach the classifier
 

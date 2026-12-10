@@ -408,6 +408,20 @@ pub(crate) async fn send_transaction(
             if inspection.is_unrecognised_branch() {
                 return Ok(grpc_send_response(-1, UNKNOWN_BRANCH));
             }
+            // A zero-length transaction gets its own status, in `divert`.
+            let empty = tx_data.as_ref().is_some_and(Bytes::is_empty);
+            // Any other bytes that do not parse. No node accepts a transaction
+            // its own parser rejects, so diverting these only published junk
+            // through the hub's unverified lane, and the wallet was told "sent"
+            // for bytes that never could be. Forwarding stays out: the shim
+            // never hands the operator bytes it could not read. So the wallet
+            // gets the refusal a node would give, and neither the hub nor the
+            // operator sees the bytes. This replaces REVIEW #5 for the shim:
+            // since the shim fails closed (#11), a refusal costs availability
+            // and leaks nothing.
+            if inspection.is_unparseable() && !empty {
+                return Ok(grpc_send_response(-1, UNPARSEABLE));
+            }
             return divert(&diversion, tx_data).await;
         }
         // Forward-only: no hub configured, so behave exactly like the merged
@@ -459,10 +473,8 @@ async fn divert(
     // full (Hornby review, 2026-08-19).
     //
     // A wallet never sends a zero-length transaction, so refusing costs nothing
-    // real. This does NOT weaken REVIEW #5: an unparseable payload with actual
-    // bytes that reaches here is still diverted and published, because the
-    // shim diverted it for the same reason it could not read it and the node
-    // is the authority on validity. Zero bytes carry no such claim.
+    // real. An unparseable payload with actual bytes never reaches here:
+    // `send_transaction` refuses it with a `SendResponse` error.
     if tx_data.is_empty() {
         tracing::warn!(
             target: "zis::classify",
@@ -543,6 +555,11 @@ const RETIRED_VERSION: &str =
 /// hub refusal.
 const UNKNOWN_BRANCH: &str =
     "zero-indexer-shim: this server does not know the transaction's consensus branch ID";
+
+/// What a wallet is told when it sends bytes that do not parse as a Zcash
+/// transaction on a known branch and a hub is configured. `error_code` -1, as
+/// for a hub refusal.
+const UNPARSEABLE: &str = "zero-indexer-shim: the transaction bytes do not parse";
 
 /// A synthesized unary `SendTransaction` response: the framed `SendResponse`
 /// message with a `grpc-status: 0` trailer, the exact shape a real indexer's
@@ -883,6 +900,20 @@ impl Inspection {
         }
     }
 
+    /// True when the transaction bytes reached the classifier and no
+    /// transaction parsed from them. A whole transaction followed by more
+    /// bytes does not qualify: a node may accept it, so it is diverted. A
+    /// `Failsafe` never qualifies: its body never yielded transaction bytes,
+    /// and `divert` fails it closed.
+    fn is_unparseable(&self) -> bool {
+        match self {
+            Inspection::Classified(evidence) => {
+                evidence.class == Class::Unparseable && !evidence.has_trailing_bytes()
+            }
+            Inspection::Failsafe { .. } => false,
+        }
+    }
+
     /// True for a V1 to V4 transaction. ZIP 2003 retired V4 at NU7 and the
     /// older formats went before it, so no node accepts one. A body that did
     /// not parse has no version to judge and is `false`.
@@ -997,11 +1028,12 @@ fn inspect(headers: &HeaderMap, frame: &[u8]) -> (Inspection, Option<Bytes>) {
 /// them.
 fn log_verdict(inspection: &Inspection, frame: &[u8]) {
     // What a shim with a hub does with it. It diverts a migration, except the
-    // two kinds `send_transaction` refuses first, and the line must not claim
-    // a diversion that does not happen.
+    // kinds `send_transaction` refuses first, and the line must not claim a
+    // diversion that does not happen. An unknown branch is one kind of
+    // unparseable.
     let diverted_in_production = inspection.treat_as_migration()
         && !inspection.is_retired_version()
-        && !inspection.is_unrecognised_branch();
+        && !inspection.is_unparseable();
 
     match inspection {
         Inspection::Classified(evidence) => {

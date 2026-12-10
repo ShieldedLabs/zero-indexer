@@ -81,8 +81,9 @@
 //! * **Fail-safe for privacy.** Anything that does not parse cleanly is
 //!   [`Class::Unparseable`], and the CALLER treats `Unparseable` like
 //!   `Migration`, never as a pass-through (in the PoC it logs
-//!   `MIGRATION-FAILSAFE`; in production it diverts it, or refuses an unknown
-//!   branch). The fail-safe policy lives at the call site, so this module stays
+//!   `MIGRATION-FAILSAFE`; a shim with a hub refuses it with an error, and
+//!   neither the hub nor the operator sees the bytes). The fail-safe policy
+//!   lives at the call site, so this module stays
 //!   a plain classifier. Use [`Class::treat_as_migration`] so it is written once.
 //!
 //! Scope note: this module classifies the INNER transaction bytes, that is the
@@ -121,8 +122,8 @@ pub enum Class {
     /// Ironwood is the new pool where ordinary time-sensitive commerce lives,
     /// and it is forwarded to the backing indexer.
     PassThrough,
-    /// The bytes did not parse as a Zcash transaction. The caller treats this
-    /// as a migration (fail-safe for privacy), never as a pass-through.
+    /// The bytes did not parse as a Zcash transaction. The caller never treats
+    /// this as a pass-through (fail-safe for privacy); with a hub it refuses it.
     Unparseable,
 }
 
@@ -230,6 +231,18 @@ impl Evidence {
         self.error
             .as_deref()
             .is_some_and(|err| err.contains("invalid consensus branch id"))
+    }
+
+    /// True when a whole transaction parsed and more bytes followed it.
+    ///
+    /// Zebra's `sendrawtransaction` reads one transaction and ignores what
+    /// follows, so a node may accept these bytes. They stay `Unparseable`, and
+    /// so never pass through, but a shim with a hub diverts them rather than
+    /// refusing them as junk.
+    pub fn has_trailing_bytes(&self) -> bool {
+        self.error
+            .as_deref()
+            .is_some_and(|err| err.starts_with(TRAILING_BYTES))
     }
 
     /// Evidence for bytes that never parsed. Balances and counts are reported as
@@ -373,6 +386,9 @@ pub fn orchard_action_count(tx: &Transaction) -> usize {
     tx.orchard_actions().count()
 }
 
+/// How [`parse_exact`] opens the error for a transaction followed by more bytes.
+const TRAILING_BYTES: &str = "trailing bytes";
+
 /// Parse `raw` as one transaction that occupies every byte.
 pub(crate) fn parse_exact(raw: &[u8]) -> Result<Transaction, String> {
     let mut cursor = Cursor::new(raw);
@@ -385,7 +401,7 @@ pub(crate) fn parse_exact(raw: &[u8]) -> Result<Transaction, String> {
     // without this check.
     if cursor.position() != raw.len() as u64 {
         return Err(format!(
-            "trailing bytes: parsed {} of {} bytes",
+            "{TRAILING_BYTES}: parsed {} of {} bytes",
             cursor.position(),
             raw.len()
         ));
