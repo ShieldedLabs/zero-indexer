@@ -4,9 +4,9 @@
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
 //! A transaction the classifier marks is DIVERTED to the hub (never dialling the
 //! operator), and the wallet gets a synthesized `SendResponse` carrying the hub's
-//! txid, indistinguishable from a real indexer's reply. A pass-through, or a
-//! migration when no hub is configured, is replayed to the operator's indexer
-//! unchanged.
+//! txid, as a real indexer's reply does. A marked V1 to V4 transaction and
+//! unparseable bytes are REFUSED first and reach neither. A pass-through, or any
+//! verdict when no hub is configured, is replayed to the operator unchanged.
 //!
 //! **`GetTransaction`**, when a hub is configured, is answered by the hub (from
 //! its queue, or its own indexer), never by the operator's. The shim keeps NO

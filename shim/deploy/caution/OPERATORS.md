@@ -2,17 +2,25 @@
 
 The shim runs as an attested Nitro enclave in front of your own lightwalletd or
 Zaino. It forwards each gRPC call to your indexer with no change. The exception
-is `SendTransaction`: the shim classifies each transaction (does it touch
-Orchard?) and logs the verdict. The shim routes on the request path only
+is `SendTransaction`: the shim classifies each transaction and logs the
+verdict. The shim routes on the request path only
 (`src/proxy.rs`), so lightwalletd and Zaino are equal backends.
 
 The shim has two modes:
 
 - **Forward-only** (no `--hub` and no `--hub-nym`). The shim classifies, logs,
-  and forwards every request to your indexer. This mode adds no privacy.
-- **Diversion** (`--hub` or `--hub-nym`). The shim sends each Orchard-touching
-  transaction to a Shielded Labs hub, and your indexer does not get it. Deploy
-  this mode. A change from forward-only to diversion is a redeploy.
+  and forwards each `SendTransaction` that it reads in full to your indexer.
+  This mode adds no privacy.
+- **Diversion** (`--hub` or `--hub-nym`). The shim sends each marked
+  transaction to a Shielded Labs hub, and your indexer does not get it. A
+  marked transaction has Orchard actions, has Sapling data that fits its hub
+  lane, or is a transparent-only spend. Deploy this mode. A change from
+  forward-only to diversion is a redeploy.
+
+In both modes, the shim refuses a `SendTransaction` body that it cannot buffer:
+one over 4 MiB, a failed client stream, a read over 30 s, or a spent body
+budget. Your indexer does not get it. [`ENDPOINTS.md`](../../ENDPOINTS.md) lists
+each refusal.
 
 > Read "What this does and does not hide" before you describe the privacy of
 > your shim to anyone. At today's volumes the anonymity set is one transaction.
