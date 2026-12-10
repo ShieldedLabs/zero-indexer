@@ -360,10 +360,6 @@ fn trailing_bytes_are_unparseable() {
         .error
         .as_deref()
         .is_some_and(|err| err.contains("trailing bytes")));
-    // A shim with a hub diverts these rather than refusing them as junk.
-    assert!(evidence.has_trailing_bytes());
-    assert!(!classify_with_evidence(&[0xff; 64]).has_trailing_bytes());
-    assert!(!classify_with_evidence(&V6_MIGRATION[..V6_MIGRATION.len() / 2]).has_trailing_bytes());
 }
 
 #[test]

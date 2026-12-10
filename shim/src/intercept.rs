@@ -900,16 +900,15 @@ impl Inspection {
         }
     }
 
-    /// True when the transaction bytes reached the classifier and no
-    /// transaction parsed from them. A whole transaction followed by more
-    /// bytes does not qualify: a node may accept it, so it is diverted. A
-    /// `Failsafe` never qualifies: its body never yielded transaction bytes,
-    /// and `divert` fails it closed.
+    /// True when the transaction bytes reached the classifier and did not
+    /// parse as one transaction that occupies every byte. A transaction
+    /// followed by more bytes qualifies: a retired format with one extra byte
+    /// would otherwise skip the version check and reach the hub. A `Failsafe`
+    /// never qualifies: its body never yielded transaction bytes, and `divert`
+    /// fails it closed.
     fn is_unparseable(&self) -> bool {
         match self {
-            Inspection::Classified(evidence) => {
-                evidence.class == Class::Unparseable && !evidence.has_trailing_bytes()
-            }
+            Inspection::Classified(evidence) => evidence.class == Class::Unparseable,
             Inspection::Failsafe { .. } => false,
         }
     }

@@ -233,18 +233,6 @@ impl Evidence {
             .is_some_and(|err| err.contains("invalid consensus branch id"))
     }
 
-    /// True when a whole transaction parsed and more bytes followed it.
-    ///
-    /// Zebra's `sendrawtransaction` reads one transaction and ignores what
-    /// follows, so a node may accept these bytes. They stay `Unparseable`, and
-    /// so never pass through, but a shim with a hub diverts them rather than
-    /// refusing them as junk.
-    pub fn has_trailing_bytes(&self) -> bool {
-        self.error
-            .as_deref()
-            .is_some_and(|err| err.starts_with(TRAILING_BYTES))
-    }
-
     /// Evidence for bytes that never parsed. Balances and counts are reported as
     /// zero because nothing was read out of them; `error` carries the reason.
     fn unparseable(len: usize, error: String) -> Self {
@@ -386,9 +374,6 @@ pub fn orchard_action_count(tx: &Transaction) -> usize {
     tx.orchard_actions().count()
 }
 
-/// How [`parse_exact`] opens the error for a transaction followed by more bytes.
-const TRAILING_BYTES: &str = "trailing bytes";
-
 /// Parse `raw` as one transaction that occupies every byte.
 pub(crate) fn parse_exact(raw: &[u8]) -> Result<Transaction, String> {
     let mut cursor = Cursor::new(raw);
@@ -401,7 +386,7 @@ pub(crate) fn parse_exact(raw: &[u8]) -> Result<Transaction, String> {
     // without this check.
     if cursor.position() != raw.len() as u64 {
         return Err(format!(
-            "{TRAILING_BYTES}: parsed {} of {} bytes",
+            "trailing bytes: parsed {} of {} bytes",
             cursor.position(),
             raw.len()
         ));

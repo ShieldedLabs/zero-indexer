@@ -370,7 +370,7 @@ async fn an_unparseable_body_is_refused_and_reaches_neither_hub_nor_operator() {
     let mut sender = connect_h2(shim).await;
     let body = send_tx(&mut sender, shim, &junk).await;
 
-let resp = decode_send_response(&body);
+    let resp = decode_send_response(&body);
     assert_eq!(
         resp.error_code, -1,
         "the wallet must receive a -1 refusal for bytes that do not parse"
@@ -1065,5 +1065,29 @@ async fn an_empty_transaction_is_refused_rather_than_diverted() {
         backend_conns.load(Ordering::SeqCst),
         0,
         "refusing must not become a fall-back to the operator"
+    );
+}
+
+#[tokio::test]
+async fn a_retired_format_with_a_trailing_byte_is_refused_and_reaches_neither_hub_nor_operator() {
+    // A transaction followed by more bytes does not parse exactly, so its
+    // version is never read. It must still be refused, or a retired format
+    // with one extra byte would reach the hub's unverified lane.
+    let hub_seen = Arc::new(Mutex::new(None));
+    let hub = spawn_mock_hub("unused", hub_seen.clone()).await;
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let shim = spawn_diverting_shim(backend, hub).await;
+
+    let padded = [MAINNET_V4_SPEND, &[0x00]].concat();
+    let mut sender = connect_h2(shim).await;
+    let body = send_tx(&mut sender, shim, &padded).await;
+
+    assert_eq!(decode_send_response(&body).error_code, -1);
+    assert!(hub_seen.lock().unwrap().is_none(), "the hub was handed it");
+    assert_eq!(
+        backend_conns.load(Ordering::SeqCst),
+        0,
+        "the operator was dialled"
     );
 }
