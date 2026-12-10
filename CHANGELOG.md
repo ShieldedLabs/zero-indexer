@@ -8,6 +8,15 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- A shim with a hub refuses `SendTransaction` bytes that do not parse as a
+  transaction, with a `SendResponse` error, instead of diverting them. No node
+  accepts them, so the hub only published junk through its unverified lane,
+  and the wallet was told "sent". Neither the hub nor the operator sees the
+  bytes. A transaction followed by more bytes is refused the same way. A shim
+  without a hub still forwards everything.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed

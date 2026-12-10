@@ -27,6 +27,7 @@ use tokio::sync::mpsc;
 use zero_indexer_proto::service::TxFilter;
 use zeroize::Zeroizing;
 
+use zero_indexer_shim::classify::{classify, Class};
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::nym::{run_transport, NymHandle};
 use zero_indexer_shim::wire::{self, AckKind, AckRefusal, LookupReply, MAX_NYM_TX_BYTES};
@@ -299,9 +300,9 @@ async fn a_silent_hub_answers_best_effort_success_and_never_the_operator() {
 }
 
 #[tokio::test]
-async fn a_padded_send_is_accepted_with_an_empty_message() {
-    // The bytes do not parse exactly, so they divert and get no txid, as on the
-    // HTTP path.
+async fn a_padded_send_is_refused_and_reaches_neither_hub_nor_operator() {
+    // The bytes do not parse as one transaction that occupies every byte, so
+    // they are refused, as on the HTTP path.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
@@ -310,18 +311,51 @@ async fn a_padded_send_is_accepted_with_an_empty_message() {
     let mut sender = connect_h2(shim).await;
     let resp = decode_send_response(&send_tx(&mut sender, shim, &padded).await);
 
-    assert_eq!(resp.error_code, 0);
-    assert_eq!(resp.error_message, "");
+    assert_eq!(resp.error_code, -1);
     assert!(
-        eventually(|| !seen.submits.lock().unwrap().is_empty()).await,
-        "the hub received the bytes"
+        seen.submits.lock().unwrap().is_empty(),
+        "the hub was handed bytes that do not parse"
     );
-    assert_eq!(seen.submits.lock().unwrap().as_slice(), &[padded]);
     assert_eq!(
         backend_conns.load(Ordering::SeqCst),
         0,
-        "a diverted send must not dial the operator"
+        "a refused send must not dial the operator"
     );
+}
+
+/// A V5 transparent-only spend, a migration by the second arm, whose one input
+/// carries `script_len` bytes of script. It parses exactly at any size.
+fn v5_transparent_spend(script_len: usize) -> Vec<u8> {
+    fn compact_size(out: &mut Vec<u8>, n: usize) {
+        match n {
+            0..=0xfc => out.push(n as u8),
+            0xfd..=0xffff => {
+                out.push(0xfd);
+                out.extend_from_slice(&(n as u16).to_le_bytes());
+            }
+            _ => {
+                out.push(0xfe);
+                out.extend_from_slice(&(n as u32).to_le_bytes());
+            }
+        }
+    }
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&0x8000_0005u32.to_le_bytes()); // fOverwintered | v5
+    raw.extend_from_slice(&0x26A7_270Au32.to_le_bytes()); // nVersionGroupId (v5)
+    raw.extend_from_slice(&0xC2D6_D0B4u32.to_le_bytes()); // NU5 branch
+    raw.extend_from_slice(&[0u8; 8]); // lock_time, expiry_height
+    compact_size(&mut raw, 1); // one input
+    raw.extend_from_slice(&[0x11; 32]); // prevout hash
+    raw.extend_from_slice(&0u32.to_le_bytes()); // prevout index
+    compact_size(&mut raw, script_len);
+    raw.resize(raw.len() + script_len, 0x51);
+    raw.extend_from_slice(&u32::MAX.to_le_bytes()); // sequence
+    compact_size(&mut raw, 1); // one output
+    raw.extend_from_slice(&1000u64.to_le_bytes());
+    compact_size(&mut raw, 1);
+    raw.push(0x51);
+    raw.extend_from_slice(&[0u8; 3]); // no Sapling spends or outputs, no Orchard actions
+    raw
 }
 
 #[tokio::test]
@@ -335,11 +369,10 @@ async fn an_over_cap_transaction_is_resource_exhausted_not_a_retry_forever() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
 
-    // An Orchard-touching migration padded past the frame budget. Trailing
-    // bytes after a valid transaction still classify as a migration, which is
-    // what routes it down the divert path in the first place.
-    let mut oversized = V6_MIGRATION.to_vec();
-    oversized.resize(MAX_NYM_TX_BYTES + 1, 0);
+    // A migration that parses and is past the frame budget.
+    let oversized = v5_transparent_spend(MAX_NYM_TX_BYTES);
+    assert!(oversized.len() > MAX_NYM_TX_BYTES);
+    assert_eq!(classify(&oversized), Class::Migration);
 
     let mut sender = connect_h2(shim).await;
     let reply = send_tx_reply(&mut sender, shim, &oversized).await;
