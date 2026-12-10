@@ -34,9 +34,9 @@ result differs from the committed files.
 
 ## Notes
 
-- `service.rs` refers to the compact-format types in `compact_formats.rs` and
-  holds no second copy of them. Two types, `CompactTxIn` and `TxOut`, are in
-  both modules, as in `zaino-proto` 0.6.0, the earlier source of this code. The
-  hub and the shim use neither type.
+- `service.rs` refers to the compact-format types in `compact_formats.rs`. Two
+  types are the exception: the generated code defines `CompactTxIn` and `TxOut`
+  in both modules, as in `zaino-proto` 0.6.0, the earlier source of this code.
+  The hub and the shim use neither type.
 - The `.proto` files are under the MIT license of the lightwallet-protocol
   repository.
