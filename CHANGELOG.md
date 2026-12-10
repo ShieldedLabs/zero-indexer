@@ -10,36 +10,14 @@ changelog under `zero-indexer`.
 
 ### Changed
 
-- The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
-  first, and TLS 1.3 only, on every rustls config in their code. This
-  includes the shim's ACME client. The TLS-ALPN-01 challenge responder comes
-  from `rustls-acme`, and in the mixnet build it also allows TLS 1.2, because
-  `nym` enables `tls12`. The provider
-  is `aws-lc-rs` instead of `ring`. TLS 1.2-only indexers and wallets now fail
-  to connect. Our client configs disable TLS session resumption, so one
-  classical handshake does not change the offer of the next. The shim's ACME
-  account key and certificate key (`rcgen`) now come from `aws-lc` instead of
-  `ring`. `nym-sdk`'s `reqwest 0.13` clients now use the `aws-lc-rs` process
-  default.
-- New `/nym-status` fields: `indexer_tls_probe_group` (hub) and
-  `backend_tls_probe_group` (shim). Each holds the key exchange group of the
-  latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`, or
-  `"plaintext"` when the hop has no TLS. A
-  probe runs at startup, then at a random time from 60 s to 180 s after the
-  last one.
+- A shim with a hub refuses `SendTransaction` bytes that do not parse as a
+  transaction, with a `SendResponse` error, instead of diverting them. No node
+  accepts them, so the hub only published junk through its unverified lane,
+  and the wallet was told "sent". Neither the hub nor the operator sees the
+  bytes. A transaction followed by more bytes is refused the same way. A shim
+  without a hub still forwards everything.
 
-### Fixed
-
-- Hub and shim deploys get their TLS certificate again. Caution enforces each
-  egress rule since its 2026-10-20 release, with no implicit DNS or ACME
-  exception, and both manifests allowed only the indexer. A v0.1.1 hub
-  therefore booted with no certificate, and every handshake failed. Both
-  manifests now allow the parent DNS relay (`10.0.100.1:53`, UDP and TCP) and
-  TCP 443 to every address for the certificate authority. Containment on 443
-  is a property of the code, and the manifests and docs say so. Operators
-  who assembled with v0.1.1 must re-assemble and redeploy.
-
-## v0.1.1 - 2026-12-04
+## v0.2.0 - 2026-12-09
 
 ### Changed
 
@@ -59,6 +37,56 @@ changelog under `zero-indexer`.
 - After a restart, Sapling candidates wait in the unverified lane until the
   Sapling backfill completes. The mainnet backfill time is still to be
   measured.
+- The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
+  first, and TLS 1.3 only, on every rustls config in their code. This
+  includes the shim's ACME client. The TLS-ALPN-01 challenge responder comes
+  from `rustls-acme`, and in the mixnet build it also allows TLS 1.2, because
+  `nym` enables `tls12`. The provider
+  is `aws-lc-rs` instead of `ring`. TLS 1.2-only indexers and wallets now fail
+  to connect. Our client configs disable TLS session resumption, so one
+  classical handshake does not change the offer of the next. The shim's ACME
+  account key and certificate key (`rcgen`) now come from `aws-lc` instead of
+  `ring`. `nym-sdk`'s `reqwest 0.13` clients now use the `aws-lc-rs` process
+  default.
+- New `/nym-status` fields: `indexer_tls_probe_group` (hub) and
+  `backend_tls_probe_group` (shim). Each holds the key exchange group of the
+  latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`, or
+  `"plaintext"` when the hop has no TLS. A
+  probe runs at startup, then at a random time from 60 s to 180 s after the
+  last one.
+- The hub keeps one verified entry per note. It refuses a transaction with
+  proofs to verify that spends an Orchard, Ironwood or Sapling note that a
+  verified entry it holds or relays also spends. The refusal is `rejected`,
+  and on the mixnet wire it has the code of `queue_full`. Each re-proof of a
+  note has a new bundle key, so before this change one note could fill proven
+  slots at the cost of one proof per copy. A burn releases the note. The rule
+  holds at each hub, and another hub can hold another copy.
+
+### Fixed
+
+- Hub and shim deploys get their TLS certificate again. Caution enforces each
+  egress rule since its 2026-10-20 release, with no implicit DNS or ACME
+  exception, and both manifests allowed only the indexer. A v0.1.1 hub
+  therefore booted with no certificate, and every handshake failed. Both
+  manifests now allow the parent DNS relay (`10.0.100.1:53`, UDP and TCP) and
+  TCP 443 to every address for the certificate authority. Containment on 443
+  is a property of the code, and the manifests and docs say so. Operators
+  who assembled with v0.1.1 must re-assemble and redeploy.
+- The hub publishes at most 24 transactions of a flush at once, down from 64.
+  Zinder v0.33.2 receives 32 requests at once and evicts an older request
+  with `UNAVAILABLE` when a new connection arrives at a full pool. Each hub
+  call is a connection of its own. At 64, the hub put evicted members back
+  for the next flush, apart from their batch: on regtest, up to 25 of a
+  112-member batch. At 32, no member was evicted. The 8 slots below the pool
+  are for the hub's own lookups and other wallets during a flush. Each
+  endpoint has a window of its own, so a hung endpoint delays only its own
+  calls. With one shared window, a hung endpoint held each window for the
+  10 s call timeout, and a healthy endpoint received a 112-member batch over
+  about 40 s, across blocks.
+
+## v0.1.1 - 2026-12-04
+
+### Changed
 
 - The hub's first read of the Orchard nullifiers since NU6.3 is about 3.5
   times faster. It now reads 5 000 blocks per `GetBlockRangeNullifiers` call,
@@ -79,17 +107,6 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
-- The hub publishes at most 24 transactions of a flush at once, down from 64.
-  Zinder v0.33.2 receives 32 requests at once and evicts an older request
-  with `UNAVAILABLE` when a new connection arrives at a full pool. Each hub
-  call is a connection of its own. At 64, the hub put evicted members back
-  for the next flush, apart from their batch: on regtest, up to 25 of a
-  112-member batch. At 32, no member was evicted. The 8 slots below the pool
-  are for the hub's own lookups and other wallets during a flush. Each
-  endpoint has a window of its own, so a hung endpoint delays only its own
-  calls. With one shared window, a hung endpoint held each window for the
-  10 s call timeout, and a healthy endpoint received a 112-member batch over
-  about 40 s, across blocks.
 - The shim's `assemble-caution.sh` sets `ZIS_REQUIRE_DIVERSION = "true"`
   whenever `--hub` or `--hub-nym` is set. Auditors check for this setting in
   step 4 of the auditor procedure. Shims assembled from earlier commits fail

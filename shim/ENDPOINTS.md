@@ -81,9 +81,9 @@ rationale for each arm.
 | condition | with a hub | with no hub |
 |---|---|---|
 | Marked | DIVERT | FORWARD |
-| Bytes do not parse, and the branch is known | DIVERT | FORWARD |
 | Marked, and version V1 to V4 | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
 | A consensus branch this build does not know | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
+| Other bytes that do not parse as one transaction, a transaction followed by more bytes included | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
 | Body cannot be unwrapped: frame under 5 bytes, compression flag set, `grpc-encoding` other than `identity`, declared length over or under the body, `RawTransaction` does not decode | REFUSE: UNAVAILABLE (14) | FORWARD |
 | Empty `data` | REFUSE: INVALID_ARGUMENT (3) | FORWARD |
 | Too large for the hub frame | REFUSE: RESOURCE_EXHAUSTED (8) | FORWARD |

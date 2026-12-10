@@ -37,6 +37,10 @@
 //!   `AlreadyMined` or `Rejected`, or on a later unanimous `Anchor` once the
 //!   tip is fresh and the observed height is above the mark. A keyless
 //!   `Anchor` on that path burns the payload hash.
+//! * **One verified entry per note.** A verified entry also indexes its
+//!   Orchard, Ironwood and Sapling nullifiers, resident and in flight, and a
+//!   candidate with proofs to verify that spends one of them is refused. Only
+//!   a verified entry adds nullifiers, and only such a candidate is checked.
 //! * **A shielded-cost budget per flush.** From NU7 a block holds 330 units
 //!   of ZIP 218 shielded cost, and at most [`SAPLING_BLOCK_IO_LIMIT`] of it
 //!   Sapling. The queue keeps [`RESERVE`] of that for other traffic, so one
@@ -233,7 +237,9 @@ pub enum Refusal {
     /// `UnknownRefusal` for the length of any rolling deploy.
     Draining,
     /// A proof or signature did not verify, this hub already published these
-    /// proofs to a verdict, or the chain already holds the transaction. Over HTTP the reason is `rejected`; on the wire it
+    /// proofs to a verdict, or the chain already holds the transaction, or
+    /// this hub holds or relays another verified transaction that spends the
+    /// same note. Over HTTP the reason is `rejected`; on the wire it
     /// shares `Full`'s code for the reason [`Refusal::Draining`] gives.
     Rejected,
 }
@@ -300,6 +306,10 @@ pub struct Entry {
     /// One per verified bundle (see [`crate::admission`]). Indexed while the
     /// entry is held, burned once the network has judged it.
     pub bundle_keys: Vec<[u8; 32]>,
+    /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
+    /// actions included; empty for other entries. Indexed while the entry is
+    /// held. The burn set keeps bundle keys and payload hashes only.
+    pub nullifiers: Vec<[u8; 32]>,
     /// How many transparent outputs this entry has for a second leg to spend.
     pub transparent_outputs: usize,
     /// Whether a second leg already rides on this entry's proofs.
@@ -317,6 +327,8 @@ struct InFlight {
     cost: u32,
     lane: Lane,
     bundle_keys: Vec<[u8; 32]>,
+    /// Cleared when a burn judges the entry, so the note is free again.
+    nullifiers: Vec<[u8; 32]>,
     txid: Option<String>,
 }
 
@@ -327,6 +339,8 @@ struct Inner {
     lanes: [usize; 3],
     /// Bundle key to the payload hash of the entry that holds it.
     bundle_keys: HashMap<[u8; 32], [u8; 32]>,
+    /// Nullifier to the payload hash of the verified entry that holds it.
+    nullifiers: HashMap<[u8; 32], [u8; 32]>,
     burned: Burned,
     /// Keys seen in a unanimous `Anchor`, with the observed height of that
     /// flush. A later unanimous `Anchor` burns when the tip is fresh and the
@@ -402,6 +416,9 @@ impl Inner {
         for bundle_key in &entry.bundle_keys {
             self.bundle_keys.insert(*bundle_key, entry.key);
         }
+        for nullifier in &entry.nullifiers {
+            self.nullifiers.insert(*nullifier, entry.key);
+        }
         self.entries.insert(entry.key, entry);
     }
 
@@ -411,6 +428,7 @@ impl Inner {
         self.bytes = 0;
         self.lanes = [0; 3];
         self.bundle_keys.clear();
+        self.nullifiers.clear();
         batch
     }
 
@@ -422,12 +440,24 @@ impl Inner {
         for bundle_key in &entry.bundle_keys {
             self.bundle_keys.remove(bundle_key);
         }
+        for nullifier in &entry.nullifiers {
+            self.nullifiers.remove(nullifier);
+        }
         Some(entry)
     }
 
     fn forget_anchor(&mut self, entry: &Entry) {
         for key in anchor_keys(entry) {
             self.anchored.forget(&key);
+        }
+    }
+
+    /// Clear the nullifiers of a burned entry still in flight. The burn set
+    /// holds bundle keys and payload hashes, so a new proof of the note is
+    /// admitted.
+    fn release_notes(&mut self, key: &[u8; 32]) {
+        if let Some(flight) = self.in_flight.get_mut(key) {
+            flight.nullifiers.clear();
         }
     }
 
@@ -453,13 +483,31 @@ impl Inner {
             .map(|flight| flight.txid.clone())
     }
 
-    /// Whether any of these bundle keys is held by a resident entry. Used by
-    /// requeue: the returning batch is still in `in_flight`, so that map must
-    /// not count. Admission uses [`Self::holder_txid`] instead, which does.
-    fn holds_any(&self, bundle_keys: &[[u8; 32]]) -> bool {
-        bundle_keys
+    /// Whether a resident entry holds one of `entry`'s bundle keys or
+    /// nullifiers. Used by requeue: the returning batch is still in
+    /// `in_flight`, so that map must not count. Admission uses
+    /// [`Self::holder_txid`] and [`Self::spends_held_note`] instead, which do.
+    fn holds_any(&self, entry: &Entry) -> bool {
+        entry
+            .bundle_keys
             .iter()
             .any(|key| self.bundle_keys.contains_key(key))
+            || entry
+                .nullifiers
+                .iter()
+                .any(|nullifier| self.nullifiers.contains_key(nullifier))
+    }
+
+    /// Whether a verified entry, resident or in flight, spends one of these
+    /// nullifiers.
+    fn spends_held_note<'a>(&self, mut nullifiers: impl Iterator<Item = &'a [u8; 32]>) -> bool {
+        nullifiers.any(|nullifier| {
+            self.nullifiers.contains_key(nullifier)
+                || self
+                    .in_flight
+                    .values()
+                    .any(|flight| flight.nullifiers.contains(nullifier))
+        })
     }
 
     /// The held parent a transparent-only spend can ride on, if any.
@@ -588,6 +636,21 @@ impl Inner {
             .find_map(|bundle_key| self.holder_txid(bundle_key))
         {
             return Err(Admission::Duplicate { txid });
+        }
+        // Another verified transaction that spends the same note: a re-proof
+        // has a new bundle key and the same nullifier. Only a candidate whose
+        // proofs the hub verifies next is checked. A demoted candidate is free
+        // to send, so a check on it would be an oracle for held notes.
+        if inspected.needs_proof()
+            && self.spends_held_note(
+                inspected
+                    .orchard_nullifiers
+                    .iter()
+                    .chain(&inspected.ironwood_nullifiers)
+                    .chain(&inspected.sapling_nullifiers),
+            )
+        {
+            return Err(Admission::Refused(Refusal::Rejected));
         }
 
         let parent = match inspected.lane {
@@ -745,6 +808,7 @@ impl Queue {
                 bytes: 0,
                 lanes: [0; 3],
                 bundle_keys: HashMap::new(),
+                nullifiers: HashMap::new(),
                 burned: Burned::default(),
                 anchored: AnchorMarks::default(),
                 in_flight: HashMap::new(),
@@ -837,7 +901,9 @@ impl Queue {
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
     /// runs first, and the queue's lock is never held across the proof check.
     /// The check takes one of [`VERIFY_SLOTS`], and is refused `Full` when none
-    /// is free.
+    /// is free. A candidate with proofs to verify that spends a note a verified
+    /// entry holds, resident or in flight, is refused `Rejected` before its
+    /// proof check.
     pub fn admit(
         &self,
         tx_bytes: &[u8],
@@ -937,11 +1003,19 @@ impl Queue {
         if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
             parent.has_child = true;
         }
-        // Only a verified proof is held and burned by its keys.
-        let bundle_keys = if inspected.needs_proof() {
-            inspected.bundle_keys
+        // Only a verified proof is held and burned by its keys, and only a
+        // verified proof holds its notes.
+        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
+            let nullifiers = inspected
+                .orchard_nullifiers
+                .iter()
+                .chain(&inspected.ironwood_nullifiers)
+                .chain(&inspected.sapling_nullifiers)
+                .copied()
+                .collect();
+            (inspected.bundle_keys, nullifiers)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
         let txid = inspected.txid;
         inner.insert(Entry {
@@ -953,6 +1027,7 @@ impl Queue {
             received_height: tip,
             lane,
             bundle_keys,
+            nullifiers,
             transparent_outputs: inspected.transparent_outputs,
             has_child: false,
             spends: inspected.spends,
@@ -1016,6 +1091,7 @@ impl Queue {
                         cost: entry.shielded_cost,
                         lane: entry.lane,
                         bundle_keys: entry.bundle_keys.clone(),
+                        nullifiers: entry.nullifiers.clone(),
                         txid: entry.txid.clone(),
                     },
                 );
@@ -1058,6 +1134,7 @@ impl Queue {
             for bundle_key in &entry.bundle_keys {
                 inner.remember_burn(*bundle_key);
             }
+            inner.release_notes(&entry.key);
         }
     }
 
@@ -1070,6 +1147,7 @@ impl Queue {
             for key in anchor_keys(entry) {
                 inner.remember_burn(key);
             }
+            inner.release_notes(&entry.key);
         }
     }
 
@@ -1132,7 +1210,7 @@ impl Queue {
 
         let mut out = Requeued::default();
         for mut entry in entries {
-            if inner.entries.contains_key(&entry.key) || inner.holds_any(&entry.bundle_keys) {
+            if inner.entries.contains_key(&entry.key) || inner.holds_any(&entry) {
                 continue;
             }
             // Burned while this entry was out, through another signing judged
@@ -1501,6 +1579,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Proven,
             bundle_keys: held.bundle_keys,
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -1579,6 +1658,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Proven,
             bundle_keys: vec![marked],
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -1612,6 +1692,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Proven,
             bundle_keys: vec![[8u8; 32]],
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -1921,6 +2002,160 @@ mod tests {
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
         let batch = q.drain_shuffled();
         assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
+        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        assert_eq!(q.len(), 1);
+    }
+
+    /// The Ironwood bundle of a proven Ironwood spend into Sapling outputs.
+    const IRONWOOD_TO_SAPLING: &[u8] =
+        include_bytes!("../../shim/tests/fixtures/v6_ironwood_to_sapling.bin");
+
+    /// A verified entry that spends `nullifiers` under a bundle key of its
+    /// own: a re-proof of the same notes.
+    fn note_holder(nullifiers: Vec<[u8; 32]>) -> Entry {
+        Entry {
+            key: [7; 32],
+            txid: Some("held".into()),
+            expiry: None,
+            tx_bytes: Zeroizing::new(vec![0; 8]),
+            attempts: 0,
+            received_height: 100,
+            lane: Lane::Proven,
+            bundle_keys: vec![[0xEE; 32]],
+            nullifiers,
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+        }
+    }
+
+    /// A queue whose Sapling check is on.
+    fn sapling_ready() -> Queue {
+        let revealed = live_views(2, &[]);
+        backfill(&revealed, 2, &[]);
+        Queue::watching(revealed)
+    }
+
+    #[test]
+    fn a_second_spend_of_a_held_orchard_note_is_refused() {
+        let q = Queue::new();
+        let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+        q.lock().insert(note_holder(spent));
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+        assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_second_spend_of_a_held_sapling_note_is_refused() {
+        let q = sapling_ready();
+        let spent = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
+        q.lock().insert(note_holder(spent));
+        assert_eq!(
+            q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_second_spend_of_a_held_ironwood_note_is_refused() {
+        let q = sapling_ready();
+        let spent = admission::inspect(IRONWOOD_TO_SAPLING).ironwood_nullifiers;
+        q.lock().insert(note_holder(spent));
+        assert_eq!(
+            q.admit(IRONWOOD_TO_SAPLING, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_second_spend_of_a_note_in_flight_is_refused() {
+        let q = Queue::new();
+        q.lock().in_flight.insert(
+            [7; 32],
+            InFlight {
+                cost: 0,
+                lane: Lane::Proven,
+                bundle_keys: vec![[0xEE; 32]],
+                nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
+                txid: Some("held".into()),
+            },
+        );
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+    }
+
+    #[test]
+    fn a_demoted_candidate_stores_no_nullifier() {
+        let revealed = live_views(2, &[]);
+        let q = Queue::watching(revealed.clone());
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        {
+            let inner = q.lock();
+            assert!(inner.nullifiers.is_empty());
+            assert!(inner
+                .entries
+                .values()
+                .all(|entry| entry.nullifiers.is_empty()));
+        }
+        backfill(&revealed, 2, &[]);
+        assert!(admitted(q.admit(
+            SAPLING_TO_IRONWOOD_RESIGNED,
+            100,
+            N,
+            MARGIN
+        )));
+        let mut lanes: Vec<Lane> = q.drain_shuffled().iter().map(|entry| entry.lane).collect();
+        lanes.sort_by_key(|lane| *lane as u8);
+        assert_eq!(lanes, [Lane::Proven, Lane::Unverified]);
+    }
+
+    #[test]
+    fn a_demoted_candidate_skips_the_nullifier_check() {
+        let q = Queue::watching(live_views(2, &[]));
+        let spent = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
+        q.lock().insert(note_holder(spent));
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        let mut lanes: Vec<Lane> = q.drain_shuffled().iter().map(|entry| entry.lane).collect();
+        lanes.sort_by_key(|lane| *lane as u8);
+        assert_eq!(lanes, [Lane::Proven, Lane::Unverified]);
+    }
+
+    #[test]
+    fn a_burn_in_flight_frees_the_note() {
+        // `None` is the control: the flight still holds the note.
+        for burn in [None, Some(false), Some(true)] {
+            let q = Queue::new();
+            let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+            q.lock().insert(note_holder(spent));
+            let (batch, _flight) = q.begin_flight(100, None);
+            match burn {
+                None => {}
+                Some(false) => q.burn(&batch),
+                Some(true) => q.burn_anchor(&batch),
+            }
+            let answer = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
+            if burn.is_some() {
+                assert!(admitted(answer), "{burn:?}");
+            } else {
+                assert_eq!(answer, Admission::Refused(Refusal::Rejected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_requeue_drops_an_entry_whose_note_is_held_again() {
+        // A re-proof of the same note was admitted while the batch was out.
+        let q = Queue::new();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let batch = q.drain_shuffled();
+        let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+        q.lock().insert(note_holder(spent));
         assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
     }
@@ -2510,6 +2745,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Unverified,
             bundle_keys: Vec::new(),
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -2693,6 +2929,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Proven,
             bundle_keys: vec![keys[1]],
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -2844,6 +3081,7 @@ mod tests {
             received_height: 100,
             lane: Lane::Unverified,
             bundle_keys: Vec::new(),
+            nullifiers: Vec::new(),
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),

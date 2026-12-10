@@ -80,10 +80,11 @@
 //!   test.
 //! * **Fail-safe for privacy.** Anything that does not parse cleanly is
 //!   [`Class::Unparseable`], and the CALLER treats `Unparseable` like
-//!   `Migration`, never as a pass-through (with a hub it diverts it, or
-//!   refuses an unknown branch; a forward-only shim forwards every verdict).
-//!   The fail-safe policy lives at the call site, so this module stays a
-//!   plain classifier. Use [`Class::treat_as_migration`] so it is written once.
+//!   `Migration`, never as a pass-through (with a hub it refuses it with an
+//!   error, and neither the hub nor the operator sees the bytes; a
+//!   forward-only shim forwards every verdict). The fail-safe policy lives
+//!   at the call site, so this module stays
+//!   a plain classifier. Use [`Class::treat_as_migration`] so it is written once.
 //!
 //! Scope note: this module classifies the INNER transaction bytes, that is the
 //! `data` field of a decoded `RawTransaction`. gRPC length-prefix framing,
@@ -121,8 +122,8 @@ pub enum Class {
     /// point. Ironwood is the new pool where ordinary time-sensitive commerce
     /// lives, and it is forwarded to the backing indexer.
     PassThrough,
-    /// The bytes did not parse as a Zcash transaction. The caller treats this
-    /// as a migration (fail-safe for privacy), never as a pass-through.
+    /// The bytes did not parse as a Zcash transaction. The caller never treats
+    /// this as a pass-through (fail-safe for privacy); with a hub it refuses it.
     Unparseable,
 }
 

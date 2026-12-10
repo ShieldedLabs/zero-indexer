@@ -148,9 +148,19 @@ no protection.
 A refused send does not change `/healthz`, because a wallet chooses those
 bytes. `/healthz` answers 503 after the first lookup that returns a
 transaction mined on the unknown branch. On a shim that wallets use only to
-send, that lookup possibly never comes. An unknown transaction version fails
-in a different way and is still diverted. With no hub, nothing is refused
+send, that lookup possibly never comes. With no hub, nothing is refused
 (`without_a_hub_an_unknown_branch_is_still_forwarded`).
+
+**Other unparseable bytes.** With a hub, the shim refuses any other bytes that
+do not parse as one transaction, with a `SendResponse` error. An unknown
+transaction version is one example. A transaction followed by more bytes is
+another: without this rule, a retired format with one more byte goes to the
+hub. No node accepts these bytes, so a divert only makes the hub publish junk
+from its unverified lane. Neither the hub nor the operator gets them. With no
+hub, nothing is refused
+(`an_unparseable_body_is_refused_and_reaches_neither_hub_nor_operator`,
+`a_retired_format_with_a_trailing_byte_is_refused_and_reaches_neither_hub_nor_operator`,
+`without_a_hub_an_unparseable_body_is_still_forwarded`).
 
 **What the widening closed.** A transaction must pay a fee. Unless the fee comes
 from another pool, it comes out of Orchard, so most internal shuffles have
@@ -187,8 +197,8 @@ name of the diverted class. `is_orchard_touching`, `is_divertible_sapling` and
 A false negative is a privacy leak. Thus the shim treats anything it cannot
 read cleanly as a migration: unparseable bytes, a compressed gRPC frame, a
 truncated message, or a protobuf that does not decode. `Class::treat_as_migration()`
-holds the rule. With a hub, unparseable bytes are diverted, and a body that the
-shim cannot unwrap is refused. `ENDPOINTS.md` lists each case.
+holds the rule. With a hub, the shim refuses each of these and never forwards
+one. `ENDPOINTS.md` lists each case.
 
 ### Which requests reach the classifier
 
@@ -315,7 +325,7 @@ The INFO lines have this shape (timestamps removed):
 ```text
 INFO zis::classify: SendTransaction classified class="migration" diverted_in_production=true
 INFO zis::classify: SendTransaction classified class="passthrough" diverted_in_production=false
-INFO zis::classify: SendTransaction classified class="unparseable" diverted_in_production=true
+INFO zis::classify: SendTransaction classified class="unparseable" diverted_in_production=false
 WARN zis::classify: MIGRATION-FAILSAFE: SendTransaction body could not be classified, treating as migration reason="grpc-encoding is not identity" detail="gzip" frame_len=... diverted_in_production=true
 ```
 
