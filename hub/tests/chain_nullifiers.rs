@@ -21,9 +21,7 @@ use tokio::net::TcpListener;
 use zero_indexer_hub::admission;
 use zero_indexer_hub::chain::ChainClient;
 use zero_indexer_hub::queue::{Admission, Queue, Refusal};
-use zero_indexer_hub::spent::{
-    encode_pinned, load_pinned, sync_from, sync_once, ChainNullifiers, RESYNC_DEPTH,
-};
+use zero_indexer_hub::spent::{encode_pinned, sync_from, sync_once, ChainNullifiers, RESYNC_DEPTH};
 use zero_indexer_proto::compact_formats::{
     CompactBlock, CompactOrchardAction, CompactSaplingSpend, CompactTx,
 };
@@ -295,12 +293,10 @@ const LIVE_FROM: u32 = 10_000;
 async fn a_reused_pre_nu6_3_sapling_bundle_is_refused_by_the_pinned_file() {
     // The bundle was mined below the live range, so only the pinned file holds
     // its nullifier.
-    use sha2::{Digest, Sha256};
     let a = spawn_sapling_indexer(mined_sapling(500, SAPLING_TO_IRONWOOD)).await;
     let b = spawn_sapling_indexer(mined_sapling(500, SAPLING_TO_IRONWOOD)).await;
     let chain = ChainClient::new(vec![a.addr, b.addr], None).unwrap();
-    let bytes = encode_pinned(admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers);
-    let pinned = load_pinned(&bytes, &hex::encode(Sha256::digest(&bytes))).unwrap();
+    let pinned = encode_pinned(admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers).leak();
     let revealed = Arc::new(ChainNullifiers::new(2).with_pinned(pinned));
     let queue = Queue::watching(revealed.clone());
 

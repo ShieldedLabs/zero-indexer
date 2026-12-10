@@ -25,13 +25,12 @@
 //! **Pinned Sapling nullifiers.** The Sapling verifying keys are unchanged
 //! since Sapling activation, so a mined Sapling bundle from any year, re-signed
 //! into a new transaction, still verifies, and only its old nullifiers refuse
-//! it. The range from Sapling activation to NU6.3 is frozen. The hub image
-//! therefore carries its Sapling nullifiers as one file, [`PINNED_SAPLING_PATH`],
-//! pinned by [`PINNED_SAPLING_SHA256`]. On mainnet the hub loads it at startup
-//! with [`load_pinned`], and refuses to start when the file is missing or its
-//! hash differs. A nullifier in the file refuses a Sapling candidate with no
-//! quorum, because the build pins the file and no indexer takes part in it.
-//! On testnet and regtest the pinned set is empty.
+//! it. The range from Sapling activation to NU6.3 is frozen. The hub binary
+//! therefore carries its mainnet Sapling nullifiers as [`PINNED`], compiled in
+//! from `hub/data/sapling-nullifiers.bin`. Thus `EXPECTED_SHA256` covers them.
+//! A nullifier in the file refuses a Sapling candidate with no quorum, because
+//! the build pins the file and no indexer takes part in it. On testnet and
+//! regtest the pinned set is empty.
 //!
 //! Admission does not wait for the first read. The check is on when at least
 //! `min(2, configured endpoints)` views are current. A full view and a view
@@ -127,55 +126,25 @@ pub fn encode_pinned(nullifiers: impl IntoIterator<Item = [u8; 32]>) -> Vec<u8> 
     held.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
-/// Where the hub image carries the pinned Sapling nullifier file.
-pub const PINNED_SAPLING_PATH: &str = "/sapling-nullifiers.bin";
+/// Entries in [`PINNED`].
+const PINNED_ENTRIES: usize = 2_125_756;
 
-/// The SHA-256 of the pinned Sapling nullifier file, as lowercase hex. The
-/// Containerfile fetches the file with the same digest.
-pub const PINNED_SAPLING_SHA256: &str = include_str!("../deploy/SAPLING_NULLIFIERS_SHA256");
+/// The Sapling spend nullifiers of mainnet blocks 419,200 to 3,428,142, as
+/// [`encode_pinned`] writes them. Git LFS stores the file.
+pub static PINNED: &[u8] = include_bytes!("../data/sapling-nullifiers.bin");
 
-/// The Sapling nullifiers from Sapling activation to NU6.3, in the [`Held`]
-/// form, strictly ascending. Empty by default.
-#[derive(Default)]
-pub struct PinnedSapling(Box<[Held]>);
+// A checkout without Git LFS holds a short pointer file in place of the data.
+const _: () = assert!(
+    PINNED.len() == PINNED_ENTRIES * 16,
+    "hub/data/sapling-nullifiers.bin has the wrong length: run `git lfs pull`"
+);
 
-impl PinnedSapling {
-    pub fn contains(&self, nullifier: &[u8; 32]) -> bool {
-        self.0.binary_search(&held(nullifier)).is_ok()
-    }
-
-    pub fn len(&self) -> usize {
-        self.0.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-}
-
-/// Read a pinned nullifier file that [`encode_pinned`] wrote. Refuses bytes
-/// whose SHA-256 differs from `sha256_hex`, a length that is not a multiple of
-/// 16, and values that are not strictly ascending.
-pub fn load_pinned(bytes: &[u8], sha256_hex: &str) -> Result<PinnedSapling, String> {
-    use sha2::{Digest, Sha256};
-
-    let got = hex::encode(Sha256::digest(bytes));
-    let want = sha256_hex.trim();
-    if got != want {
-        return Err(format!("pinned file SHA-256 is {got}, the pin is {want}"));
-    }
-    let (entries, remainder) = bytes.as_chunks::<16>();
-    if !remainder.is_empty() {
-        return Err(format!(
-            "pinned file length {} is not a multiple of 16",
-            bytes.len()
-        ));
-    }
-    let held: Box<[Held]> = entries.iter().copied().map(Held::from_le_bytes).collect();
-    if held.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err("pinned file values are not strictly ascending".to_string());
-    }
-    Ok(PinnedSapling(held))
+/// Whether `pinned`, bytes that [`encode_pinned`] wrote, holds `nullifier`.
+fn pinned_holds(pinned: &[u8], nullifier: &[u8; 32]) -> bool {
+    let (entries, _) = pinned.as_chunks::<16>();
+    entries
+        .binary_search_by_key(&held(nullifier), |entry| Held::from_le_bytes(*entry))
+        .is_ok()
 }
 
 /// The first height whose Orchard proofs verify under the hub's key, and the
@@ -326,9 +295,9 @@ impl NullifierCheck {
 pub struct ChainNullifiers {
     /// One per endpoint, in [`ChainClient::endpoints`] order.
     views: Vec<Mutex<View>>,
-    /// The Sapling nullifiers below [`sync_from`]. Empty unless
-    /// [`Self::with_pinned`] sets them.
-    pinned: PinnedSapling,
+    /// The Sapling nullifiers below [`sync_from`], as [`encode_pinned`] writes
+    /// them. Empty unless [`Self::with_pinned`] sets them.
+    pinned: &'static [u8],
 }
 
 impl ChainNullifiers {
@@ -337,12 +306,13 @@ impl ChainNullifiers {
             views: (0..endpoints)
                 .map(|_| Mutex::new(View::default()))
                 .collect(),
-            pinned: PinnedSapling::default(),
+            pinned: &[],
         }
     }
 
-    /// Refuse a Sapling candidate whose nullifier is in `pinned`.
-    pub fn with_pinned(self, pinned: PinnedSapling) -> Self {
+    /// Refuse a Sapling candidate whose nullifier is in `pinned`, bytes that
+    /// [`encode_pinned`] wrote.
+    pub fn with_pinned(self, pinned: &'static [u8]) -> Self {
         Self { pinned, ..self }
     }
 
@@ -396,7 +366,7 @@ impl ChainNullifiers {
     pub fn any_sapling_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
         nullifiers
             .iter()
-            .any(|nullifier| self.pinned.contains(nullifier))
+            .any(|nullifier| pinned_holds(self.pinned, nullifier))
             || self.any_revealed(nullifiers, tip)
     }
 
@@ -962,54 +932,57 @@ mod tests {
         assert!(set.any_sapling_revealed(&[nf(7)], 900));
     }
 
-    fn pinned(nullifiers: &[[u8; 32]]) -> PinnedSapling {
-        let bytes = encode_pinned(nullifiers.iter().copied());
-        load_pinned(&bytes, &sha(&bytes)).unwrap()
-    }
-
-    fn sha(bytes: &[u8]) -> String {
-        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
+    fn pinned(nullifiers: &[[u8; 32]]) -> &'static [u8] {
+        encode_pinned(nullifiers.iter().copied()).leak()
     }
 
     #[test]
-    fn the_loader_refuses_a_wrong_hash() {
-        let bytes = encode_pinned([nf(1), nf(2)]);
-        assert!(load_pinned(&bytes, &sha(b"other")).is_err());
-    }
-
-    #[test]
-    fn the_loader_reads_what_the_encoder_writes() {
-        let bytes = encode_pinned([nf(3), nf(1), nf(2), nf(1)]);
+    fn the_pinned_bytes_hold_what_the_encoder_writes() {
+        let bytes = pinned(&[nf(3), nf(1), nf(2), nf(1)]);
         assert_eq!(bytes, encode_pinned([nf(1), nf(2), nf(3)]));
-        let set = load_pinned(&bytes, &format!("{}\n", sha(&bytes))).unwrap();
-        assert_eq!(set.len(), 3);
         for seed in 1..=3 {
-            assert!(set.contains(&nf(seed)));
+            assert!(pinned_holds(bytes, &nf(seed)));
         }
-        assert!(!set.contains(&nf(4)));
+        assert!(!pinned_holds(bytes, &nf(4)));
+        assert!(!pinned_holds(&[], &nf(1)));
     }
 
     #[test]
-    fn the_loader_refuses_a_partial_entry() {
-        let bytes = [0u8; 17];
-        assert!(load_pinned(&bytes, &sha(&bytes)).is_err());
+    fn the_pinned_file_is_the_reviewed_file() {
+        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(PINNED));
+        assert_eq!(
+            sha,
+            "a377cdc22c6157f3cccbc152253df795ecb90078a36b037a41beae95e53129d1"
+        );
     }
 
     #[test]
-    fn the_loader_refuses_unsorted_bytes() {
-        let sorted = encode_pinned([nf(1), nf(2)]);
-        let mut bytes = sorted[16..].to_vec();
-        bytes.extend_from_slice(&sorted[..16]);
-        assert!(load_pinned(&bytes, &sha(&bytes)).is_err());
+    fn the_pinned_file_is_strictly_ascending() {
+        let (entries, rest) = PINNED.as_chunks::<16>();
+        assert!(rest.is_empty());
+        assert_eq!(entries.len(), PINNED_ENTRIES);
+        assert!(entries
+            .windows(2)
+            .all(|pair| Held::from_le_bytes(pair[0]) < Held::from_le_bytes(pair[1])));
     }
 
     #[test]
-    fn the_pin_is_64_lowercase_hex() {
-        let pin = PINNED_SAPLING_SHA256.trim();
-        assert_eq!(pin.len(), 64);
-        assert!(pin
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    fn the_pinned_file_holds_its_entries_and_no_other_value() {
+        let (entries, _) = PINNED.as_chunks::<16>();
+        for entry in [
+            entries[0],
+            entries[PINNED_ENTRIES / 2],
+            entries[PINNED_ENTRIES - 1],
+        ] {
+            let mut nullifier = [0xa5; 32];
+            nullifier[..16].copy_from_slice(&entry);
+            assert!(pinned_holds(PINNED, &nullifier));
+        }
+        // One below the smallest entry.
+        let below = Held::from_le_bytes(entries[0]) - 1;
+        let mut outside = [0; 32];
+        outside[..16].copy_from_slice(&below.to_le_bytes());
+        assert!(!pinned_holds(PINNED, &outside));
     }
 
     #[test]

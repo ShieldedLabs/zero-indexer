@@ -71,34 +71,27 @@ async fn main() -> Result<(), BoxError> {
     };
     // The Halo2 verifying key, built before any listener opens so no submission
     // pays for it. Deterministic, under a second on the enclave's four cores.
-    // The Sapling keys load from embedded bytes next to it. On mainnet the
-    // pinned Sapling nullifier file loads here too, and its hash must equal the
-    // pin compiled into this binary.
+    // The Sapling keys load from embedded bytes next to it.
     let started = std::time::Instant::now();
-    let network = config.network;
-    let pinned = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(|| {
         std::sync::LazyLock::force(&admission::VERIFYING_KEY);
         std::sync::LazyLock::force(&admission::SAPLING_VERIFYING_KEYS);
-        if network != Network::Mainnet {
-            return Ok(spent::PinnedSapling::default());
-        }
-        let bytes = std::fs::read(spent::PINNED_SAPLING_PATH)
-            .map_err(|err| format!("{}: {err}", spent::PINNED_SAPLING_PATH))?;
-        spent::load_pinned(&bytes, spent::PINNED_SAPLING_SHA256)
     })
     .await?;
     if let Err(err) = &*admission::SAPLING_VERIFYING_KEYS {
         return Err(format!("the embedded Sapling verifying keys do not load: {err}").into());
     }
-    let pinned = pinned.map_err(|err| {
-        format!("refusing to start: the pinned Sapling nullifier file does not load: {err}")
-    })?;
     tracing::info!(
-        pinned = pinned.len(),
         elapsed_ms = started.elapsed().as_millis() as u64,
-        "built the Halo2 verifying key, loaded the Sapling verifying keys and the pinned Sapling nullifiers"
+        "built the Halo2 verifying key and loaded the Sapling verifying keys"
     );
 
+    // The pinned Sapling nullifiers compile into this binary. They are mainnet
+    // nullifiers, so only mainnet uses them.
+    let pinned: &'static [u8] = match config.network {
+        Network::Mainnet => spent::PINNED,
+        Network::Testnet | Network::Regtest => &[],
+    };
     let revealed =
         Arc::new(spent::ChainNullifiers::new(chain.endpoint_count()).with_pinned(pinned));
     let queue = Arc::new(Queue::watching(revealed.clone()));

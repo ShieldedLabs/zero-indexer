@@ -1806,11 +1806,9 @@ mod tests {
 
     #[test]
     fn a_re_signed_pre_nu6_3_sapling_bundle_is_refused_by_the_pinned_file() {
-        use crate::spent::{encode_pinned, load_pinned};
         let mined = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
         assert!(!mined.is_empty());
-        let bytes = encode_pinned(mined);
-        let pinned = load_pinned(&bytes, &hex::encode(Sha256::digest(&bytes))).unwrap();
+        let pinned = crate::spent::encode_pinned(mined).leak();
         let q = Queue::watching(Arc::new(ChainNullifiers::new(2).with_pinned(pinned)));
         assert_eq!(
             q.admit(SAPLING_TO_IRONWOOD_RESIGNED, 100, N, MARGIN),
