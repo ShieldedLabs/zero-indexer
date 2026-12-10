@@ -6,8 +6,7 @@
 //! backing indexer unchanged, with two exceptions. `SendTransaction` is decoded
 //! and classified by [`classify`]: with a hub configured, a V5 or V6 transaction
 //! with Orchard actions, with Sapling data that fits its hub lane, or that only
-//! spends transparent outputs goes to the hub, and a V1 to V4 one is refused.
-//! With no hub all are forwarded. `GetTransaction` goes to the hub when one is
+//! spends transparent outputs goes to the hub. A marked V1 to V4 transaction is refused; an unmarked one is forwarded. With no hub, parsed verdicts are forwarded. `GetTransaction` goes to the hub when one is configured. Ironwood-only transactions are ordinary commerce and pass through.
 //! configured. Ironwood-only transactions are ordinary commerce and pass through.
 //!
 //! Layering, smallest and highest-stakes first:
