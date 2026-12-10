@@ -370,10 +370,10 @@ async fn an_unparseable_body_is_refused_and_reaches_neither_hub_nor_operator() {
     let mut sender = connect_h2(shim).await;
     let body = send_tx(&mut sender, shim, &junk).await;
 
-    let resp = decode_send_response(&body);
-    assert_ne!(
-        resp.error_code, 0,
-        "the wallet was told bytes that do not parse were sent"
+let resp = decode_send_response(&body);
+    assert_eq!(
+        resp.error_code, -1,
+        "the wallet must receive a -1 refusal for bytes that do not parse"
     );
     assert!(
         resp.error_message.contains("do not parse"),
