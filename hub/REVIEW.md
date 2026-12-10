@@ -90,11 +90,13 @@ buys one entry (`src/admission.rs`).
 
 ### 5. The hub's re-parse and re-classification are telemetry, never a drop reason. The only permitted refusals are: AEAD authentication failure, frame not exactly `FRAME_BYTES` after unpad, byte budget exhausted (refused strictly before Ack), and the expiry admission rule. Unparseable payloads are queued with `expiry = None` and published; `sendrawtransaction` at the node is the only authority on validity.
 
-**Why.** The shim fails safe for privacy. It routes `Class::Unparseable` the
+**Why.** When this rule was written, the shim routed `Class::Unparseable` the
 same as `Migration`, and its parse is stricter than the node's. Thus the
-transactions most likely to fail a hub parse are the ones that the shim
-diverted for that reason. A "reject malformed" rule turns that fail-safe into
-a leak. The cost of publishing junk is one wasted batch slot.
+transactions most likely to fail a hub parse were the ones that the shim
+diverted for that reason. A "reject malformed" rule turned that fail-safe into
+a leak. The cost of publishing junk is one wasted batch slot. A shim with a hub
+now refuses unparseable bytes (`send_transaction` in `shim/src/intercept.rs`).
+The hub rule is unchanged.
 
 **Amended: a failed proof is a refusal.** An external report showed the cost
 of this rule: free junk filled the entry cap for a flush window. The leak

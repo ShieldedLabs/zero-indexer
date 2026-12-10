@@ -412,8 +412,9 @@ stops. The hub has no ticketbook (paid credential) support yet.
 
 **4. Anyone can fill your queue's free lanes, and the proven lane for a proof per entry.**
 Three doors reach the queue: the mixnet address at `/nym-address`, clearnet
-`POST /` when `ZIH_HTTP_SUBMIT=true`, and the wallet port of every shim. A shim
-diverts unparseable bytes on purpose. The queue holds 64 MiB or 1024 entries
+`POST /` when `ZIH_HTTP_SUBMIT=true`, and the wallet port of every shim. The
+first two doors take any bytes. A shim sends only bytes that it can parse. The
+queue holds 64 MiB or 1024 entries
 (`MAX_QUEUE_ENTRIES`), in three lanes:
 
 - **Proven** (896 entries): Orchard and Sapling transactions with no

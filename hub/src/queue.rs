@@ -20,9 +20,9 @@
 //!   therefore the wrong identity for a byte-level dedup, and a submitter-chosen
 //!   key would let an attacker suppress someone else's entry by colliding with
 //!   it. A payload hash is unforgeable by the submitter.
-//! * **A parse failure is never a refusal (#5, amended 2026-10-28).** A
-//!   transaction the hub cannot parse is precisely one the shim deliberately
-//!   diverted because it could not read it either. Unparseable payloads are
+//! * **A parse failure is never a refusal (#5, amended 2026-10-28).** The
+//!   rule dates from a shim that diverted what it could not read. The shim
+//!   now refuses those bytes; the hub rule stays. Unparseable payloads are
 //!   queued with `expiry = None` and published, in the small unverified lane.
 //!   The amendment: a submission that touches Orchard or Sapling must carry
 //!   proofs that verify ([`crate::admission`]), so junk costs its sender a
