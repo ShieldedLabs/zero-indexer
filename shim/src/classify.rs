@@ -81,8 +81,9 @@
 //! * **Fail-safe for privacy.** Anything that does not parse cleanly is
 //!   [`Class::Unparseable`], and the CALLER treats `Unparseable` like
 //!   `Migration`, never as a pass-through (in the PoC it logs
-//!   `MIGRATION-FAILSAFE`; in production it diverts it, or refuses an unknown
-//!   branch). The fail-safe policy lives at the call site, so this module stays
+//!   `MIGRATION-FAILSAFE`; a shim with a hub refuses it with an error, and
+//!   neither the hub nor the operator sees the bytes). The fail-safe policy
+//!   lives at the call site, so this module stays
 //!   a plain classifier. Use [`Class::treat_as_migration`] so it is written once.
 //!
 //! Scope note: this module classifies the INNER transaction bytes, that is the
@@ -121,8 +122,8 @@ pub enum Class {
     /// Ironwood is the new pool where ordinary time-sensitive commerce lives,
     /// and it is forwarded to the backing indexer.
     PassThrough,
-    /// The bytes did not parse as a Zcash transaction. The caller treats this
-    /// as a migration (fail-safe for privacy), never as a pass-through.
+    /// The bytes did not parse as a Zcash transaction. The caller never treats
+    /// this as a pass-through (fail-safe for privacy); with a hub it refuses it.
     Unparseable,
 }
 

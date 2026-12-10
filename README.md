@@ -112,7 +112,7 @@ Wallet users keep using their wallets as before. Wallet developers must pick anc
 - Over Nym, the shim reports success before the hub confirms it has the transaction. So a migration can fail silently. Anyone can cause that by filling a hub queue lane (see [hub failure modes](./hub/deploy/caution/OPERATORS.md#known-failure-modes)). Over clearnet, the shim waits for the hub and passes a refusal back to the wallet.
 - If a migration fails to confirm, the wallet must send it again. Otherwise its notes stay locked until expiry, 30 to 60 days later. A resend is safe. The hub drops duplicates. Over clearnet, it answers `rejected` for a transaction that is already mined.
 
-Operators run the shim and can also run a hub. With a hub configured, these skip the operator's indexer: migrations, transparent-only spends, `GetTransaction` lookups and any unparseable `SendTransaction`. That holds as long as someone else runs the hub's indexers. Everything else passes through as before.
+Operators run the shim and can also run a hub. With a hub configured, these skip the operator's indexer: migrations, transparent-only spends and `GetTransaction` lookups. An unparseable `SendTransaction` is refused with an error and reaches neither the hub nor the indexer. That holds as long as someone else runs the hub's indexers. Everything else passes through as before.
 
 To try a shim and a hub locally on the public Nym mixnet, build both with the mixnet driver. Then run the smoke test. You need outbound internet access, `python3` and a `curl` with HTTP/2. On mainnet the hub warms up for at least five minutes before the checks run.
 
@@ -156,7 +156,7 @@ divert(tx) := is_orchard_touching(tx) || is_sapling_touching(tx) || is_transpare
 
 A Sapling transaction too large for its hub lane in one flush passes through (`is_divertible_sapling` in `shim/src/classify.rs`). Such a transaction is distinct on chain, so a batch hides little of it.
 
-Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim diverts or refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
+Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
 
 The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height, or by a clock estimate of it while the tip is stale. It also flushes at shutdown. The hub has no count trigger: with one, an attacker can flood the queue and isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that does not fit in its lane's share of the flush budget. So each batch fits in one block.
 

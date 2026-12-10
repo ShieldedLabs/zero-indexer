@@ -70,7 +70,7 @@ These security claims need expert review before we rely on them.
 ### The migration path
 
 - **Anonymity set.** The anonymity set is the cross-operator batch. At low volume a batch holds one transaction, so there is no anonymity. The 2026-08-11 mainnet run tested the mechanics and content privacy at a batch size of one. Is hub-generated cover traffic the correct backstop, and what batch size is sufficient?
-- **The fail-safe set.** With a hub, the shim diverts bytes it cannot parse. It refuses an unknown consensus branch, a retired format (V1 to V4) and an empty body. It fails closed on a body it cannot read cleanly, for example a compressed one. Is this set complete? Is it correct to divert unparseable bytes now that diversion holds them for a flush window?
+- **The fail-safe set.** With a hub, the shim refuses bytes it cannot parse, an unknown consensus branch included. It also refuses a retired format (V1 to V4) and an empty body. It fails closed on a body it cannot read cleanly, for example a compressed one. Is this set complete?
 - **The interception set.** The shim intercepts on the gRPC path alone. Its set must contain every backend's routing predicate. One known residual is percent-decoding: the shim compares the path as received. A backend that decodes before it matches can route a request that the shim passes through. tonic and lightwalletd do not decode. The survey covers only the backends we checked.
 
 ### Trust and transport
