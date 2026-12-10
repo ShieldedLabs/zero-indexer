@@ -186,6 +186,17 @@ jobs:
         with:
           persist-credentials: false
 
+      # hub/data/sapling-nullifiers.bin is in Git LFS. The checkout leaves LFS
+      # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
+      - name: List the LFS objects
+        run: git lfs ls-files -l > .lfs-objects
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-objects') }}
+      - name: Fetch the LFS objects
+        run: git lfs pull
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -240,6 +251,17 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # hub/data/sapling-nullifiers.bin is in Git LFS. The checkout leaves LFS
+      # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
+      - name: List the LFS objects
+        run: git lfs ls-files -l > .lfs-objects
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-objects') }}
+      - name: Fetch the LFS objects
+        run: git lfs pull
+
       - uses: dtolnay/rust-toolchain@stable
 
       # `hub` and `shim` each declare their own `[workspace]`, so they are two
@@ -273,6 +295,17 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+
+      # hub/data/sapling-nullifiers.bin is in Git LFS. The checkout leaves LFS
+      # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
+      - name: List the LFS objects
+        run: git lfs ls-files -l > .lfs-objects
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-objects') }}
+      - name: Fetch the LFS objects
+        run: git lfs pull
 
       - uses: dtolnay/rust-toolchain@stable
 
