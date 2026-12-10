@@ -14,10 +14,9 @@
 //! end to end.
 //!
 //! What is deliberately NOT asserted here: any behavioural difference for a
-//! migration. There is none. The proof of concept is non-destructive, so a
-//! migration is classified, logged, and then forwarded exactly like everything
-//! else. `tests/classify_logging.rs` is where the classification itself is
-//! observed.
+//! migration. The shim here has no hub, so a migration is classified, logged,
+//! and then forwarded exactly like everything else. `tests/classify_logging.rs`
+//! observes the classification, and `tests/divert.rs` the diversion.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -436,8 +435,8 @@ async fn a_non_migration_send_transaction_is_forwarded_unchanged() {
 async fn a_migration_send_transaction_is_also_forwarded_unchanged() {
     // The privacy-critical case, and the whole reason this component exists.
     // The shim classifies it (see tests/classify_logging.rs for the verdict
-    // itself) and then, because this proof of concept is NON-DESTRUCTIVE,
-    // forwards it anyway. Production diverts it instead.
+    // itself) and then, because this shim has no hub, forwards it anyway. A
+    // shim with a hub diverts it instead (tests/divert.rs).
     assert_eq!(classify(V6_MIGRATION), Class::Migration);
 
     let mut stack = Stack::up().await;

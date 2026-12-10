@@ -60,8 +60,8 @@
 //!
 //! THE THIRD ARM: SAPLING. A transaction that carries Sapling data (one or more
 //! Sapling spends or outputs) is diverted, by presence, in the same form as the
-//! Orchard arm. Sapling is a legacy pool, and a Sapling spend identifies the
-//! sender in the same way as an Orchard spend: it reveals that this IP controls
+//! Orchard arm, if it fits its hub lane in one flush ([`is_divertible_sapling`]).
+//! Sapling is a legacy pool, and a Sapling spend reveals that this IP controls
 //! Sapling funds. The hub verifies the Groth16 proofs of a Sapling bundle, so a
 //! Sapling transaction gets a proven slot in a batch. The arm keeps the
 //! Ironwood boundary of the Orchard arm: an Ironwood-only transaction still
@@ -80,10 +80,10 @@
 //!   test.
 //! * **Fail-safe for privacy.** Anything that does not parse cleanly is
 //!   [`Class::Unparseable`], and the CALLER treats `Unparseable` like
-//!   `Migration`, never as a pass-through (in the PoC it logs
-//!   `MIGRATION-FAILSAFE`; a shim with a hub refuses it with an error, and
-//!   neither the hub nor the operator sees the bytes). The fail-safe policy
-//!   lives at the call site, so this module stays
+//!   `Migration`, never as a pass-through (with a hub it refuses it with an
+//!   error, and neither the hub nor the operator sees the bytes; a
+//!   forward-only shim forwards every verdict). The fail-safe policy lives
+//!   at the call site, so this module stays
 //!   a plain classifier. Use [`Class::treat_as_migration`] so it is written once.
 //!
 //! Scope note: this module classifies the INNER transaction bytes, that is the
@@ -100,9 +100,9 @@ use zebra_chain::{serialization::ZcashDeserialize, transaction::Transaction};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Class {
     /// The transaction TOUCHES ORCHARD (it carries at least one Orchard action),
-    /// TOUCHES SAPLING (it carries Sapling data), or it is a TRANSPARENT-ONLY
-    /// SPEND. Privacy-critical: must not be broadcast through the operator's
-    /// indexer.
+    /// TOUCHES SAPLING (Sapling data that fits its hub lane), or it is a
+    /// TRANSPARENT-ONLY SPEND. Privacy-critical: must not be broadcast through
+    /// the operator's indexer.
     ///
     /// A note on the name. Post-NU6.3 any Orchard activity is legacy-fund
     /// activity, so batching all of it is the right behaviour, but "Migration"
@@ -116,11 +116,11 @@ pub enum Class {
     /// behind it. All arms log the same label, so an INFO line never says which
     /// kind of transaction was diverted.
     Migration,
-    /// A transaction with no Orchard bundle and no Sapling data that is not a
-    /// transparent-only spend. Ironwood and Sprout transactions and coinbases
-    /// land here, with or without transparent parts, which is the point.
-    /// Ironwood is the new pool where ordinary time-sensitive commerce lives,
-    /// and it is forwarded to the backing indexer.
+    /// A transaction with no Orchard bundle, no Sapling data that fits its hub
+    /// lane, and not a transparent-only spend. Ironwood and Sprout transactions
+    /// and coinbases land here, with or without transparent parts, which is the
+    /// point. Ironwood is the new pool where ordinary time-sensitive commerce
+    /// lives, and it is forwarded to the backing indexer.
     PassThrough,
     /// The bytes did not parse as a Zcash transaction. The caller never treats
     /// this as a pass-through (fail-safe for privacy); with a hub it refuses it.
@@ -188,7 +188,7 @@ pub struct Evidence {
     pub sapling_vb: i64,
     /// How many Sapling spends the transaction carries. With
     /// `sapling_outputs`, **the deciding fact for the Sapling arm**: a sum
-    /// above zero is a `Migration`.
+    /// above zero is a `Migration` when the transaction fits its hub lane.
     pub sapling_spends: usize,
     /// How many Sapling outputs the transaction carries.
     pub sapling_outputs: usize,
@@ -259,7 +259,7 @@ impl Evidence {
 ///
 /// ```text
 /// divert(tx) := is_orchard_touching(tx)
-///             || is_sapling_touching(tx)
+///             || is_divertible_sapling(tx)
 ///             || is_transparent_only_spend(tx)
 /// ```
 ///

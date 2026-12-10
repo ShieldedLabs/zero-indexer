@@ -3,7 +3,7 @@
 //! Two operations, both plain HTTP/1.1 POSTs (the hub is not a gRPC service),
 //! optionally over TLS authenticated by name exactly as the backend link is:
 //!
-//! * [`HubClient::submit`] (`POST /`) diverts an Orchard-touching transaction to
+//! * [`HubClient::submit`] (`POST /`) diverts a transaction the classifier marks to
 //!   the hub for batched broadcast, instead of handing it to the operator's
 //!   indexer, and returns the hub's verdict.
 //! * [`HubClient::get_transaction`] (`POST /transaction`) looks a transaction up
