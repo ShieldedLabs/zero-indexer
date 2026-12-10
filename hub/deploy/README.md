@@ -30,8 +30,7 @@ other.
 | `Containerfile` | The build itself. StageX bases pinned by digest, static musl, export stage, busybox runtime. |
 | `build.sh` | One deterministic build: extracts the binary and packages the OCI image, printing both hashes. |
 | `reproduce.sh` | The proof: two cold builds, compared against each other **and** against `EXPECTED_SHA256`. |
-| `SAPLING_NULLIFIERS_SHA256` | The SHA-256 pin of the Sapling nullifier file in the image. It compiles into the binary, so a change to it changes `EXPECTED_SHA256`. |
-| `sapling-nullifiers.sh` | Rebuilds the Sapling nullifier file from an indexer and compares its hash with `SAPLING_NULLIFIERS_SHA256`. |
+| `sapling-nullifiers.sh` | Rebuilds the Sapling nullifier file from an indexer and compares it with `hub/data/sapling-nullifiers.bin`. |
 | `EXPECTED_SHA256` | The published binary hash **of the source in this repository** -- not of any deployed enclave. Re-baseline it (and this list) whenever a determinism ingredient changes, which includes any change to `src/`. |
 | `caution/` | The attested Nitro-enclave deploy (see `caution/README.md`). |
 
@@ -65,9 +64,10 @@ other.
    fetches content already addressed by rev/hash — and the two cold builds still
    agree. A fully-offline mixnet build (pre-warm nym's workspace metadata cache in
    the fetch phase, then `CARGO_NET_OFFLINE`) is the follow-up.
-6. The Sapling nullifier file: its release URL and the `ADD --checksum` in
-   `Containerfile`, and `SAPLING_NULLIFIERS_SHA256`, which compiles into the
-   binary. `guards.sh` checks that the two digests are equal.
+6. The Sapling nullifier file `hub/data/sapling-nullifiers.bin`, which Git LFS
+   stores. It compiles into the binary through `include_bytes!`. When Git LFS
+   is absent, the checkout holds a pointer file, and the build stops on a
+   length check.
 
 ## Reproduce it
 
@@ -87,10 +87,10 @@ deployment carries which binary is recorded per deploy, not here.
 
 ## Check the pinned file
 
-The image carries the Sapling nullifiers of mainnet blocks 419,200 to
-3,428,142 as one file. `reproduce.sh` fetches it and compares its hash with
-`SAPLING_NULLIFIERS_SHA256`. To check the pin against the chain, rebuild the
-file from two independent indexers:
+The binary carries the Sapling nullifiers of mainnet blocks 419,200 to
+3,428,142, from `hub/data/sapling-nullifiers.bin`. A unit test checks the
+SHA-256 of the file. To check the file against the chain, rebuild it from two
+independent indexers:
 
 ```sh
 sh hub/deploy/sapling-nullifiers.sh --indexer <ip:port> --tls <name>

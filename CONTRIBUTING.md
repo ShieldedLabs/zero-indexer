@@ -12,6 +12,8 @@ Keep vulnerability details out of issues, pull requests and discussions. Report 
 
 You need the stable Rust toolchain and `cargo-vet` 0.10.2, the version CI pins. The root checks also need `protoc` 36.2 and Node.js.
 
+The hub build needs [Git LFS](https://git-lfs.com). Git LFS stores `hub/data/sapling-nullifiers.bin`, which compiles into the hub binary. When Git LFS is absent, the checkout holds a short pointer file in its place, and the hub build stops with a length error. Install `git-lfs`, then run `git lfs install` and `git lfs pull`.
+
 The hub and the shim are separate Rust workspaces, in `hub/` and `shim/`. CI runs these checks on each pull request. Run them in `hub/` and again in `shim/`:
 
 ```bash

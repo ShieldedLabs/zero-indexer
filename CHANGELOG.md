@@ -10,8 +10,9 @@ changelog under `zero-indexer`.
 
 ### Changed
 
-- The hub image carries the Sapling nullifiers from Sapling activation to
-  NU6.3 as one pinned file. After a restart, Sapling candidates get a proven
+- The hub binary carries the mainnet Sapling nullifiers from Sapling
+  activation to NU6.3. They compile in from `hub/data/sapling-nullifiers.bin`,
+  which Git LFS stores. A build needs Git LFS. After a restart, Sapling candidates get a proven
   slot at once. The runtime Sapling backfill is gone, and so is the demotion
   of Sapling candidates to the unverified lane.
 

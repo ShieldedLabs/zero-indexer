@@ -66,16 +66,13 @@ wrong shape, not merely an unbuilt one.
   is, when only one indexer is configured. A full view and a view that is not
   current abstain. The log says `nullifier set synced` when it is on, and
   `nullifier check is off` with `reason=quorum` when copies pass.
-- **Loads the pinned Sapling nullifiers.** A Sapling proof from any year still
-  verifies, so the hub needs the Sapling history. The image carries the Sapling
-  nullifiers from Sapling activation up to NU6.3 as one file,
-  `/sapling-nullifiers.bin`. At startup on mainnet the hub checks the file
-  hash against the pin compiled into the binary. When the file is missing or
-  its hash is wrong, the hub refuses to start. A Sapling candidate whose
-  nullifier is in the file is refused at all times, with no quorum. For the
-  live range, Sapling follows the Orchard rule above. The log says
-  `built the Halo2 verifying key, loaded the Sapling verifying keys and the
-  pinned Sapling nullifiers` with `pinned=` and `elapsed_ms=`.
+- **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
+  still verifies, so the hub needs the Sapling history. The binary carries the
+  mainnet Sapling nullifiers from Sapling activation up to NU6.3. They compile
+  in from `hub/data/sapling-nullifiers.bin`, so `EXPECTED_SHA256` covers them.
+  On mainnet, a Sapling candidate whose nullifier is in this set is refused at
+  all times, with no quorum. For the live range, Sapling follows the Orchard
+  rule above.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
   units. The hub keeps a reserve of 50 for other traffic, so a flush carries at
   most 280: 216 for the proven and transparent lanes, and 64 for the

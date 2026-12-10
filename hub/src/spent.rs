@@ -133,7 +133,7 @@ const PINNED_ENTRIES: usize = 2_125_756;
 /// [`encode_pinned`] writes them. Git LFS stores the file.
 pub static PINNED: &[u8] = include_bytes!("../data/sapling-nullifiers.bin");
 
-// A checkout without Git LFS holds a short pointer file in place of the data.
+// When Git LFS is absent, the checkout holds a short pointer file in place of the data.
 const _: () = assert!(
     PINNED.len() == PINNED_ENTRIES * 16,
     "hub/data/sapling-nullifiers.bin has the wrong length: run `git lfs pull`"
