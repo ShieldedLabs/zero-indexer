@@ -1,37 +1,38 @@
 # nymnet: a local Nym mixnet harness
 
-A complete Nym mixnet on localhost — three mixnodes and one entry gateway, no
-nyxd chain, no nym-api, no credentials — plus a probe binary that drives real
-`nym-sdk` clients through it. Its purpose is to answer the SDK-behaviour
-questions in `../NYM_PLAN.md` by measurement instead of documentation-reading,
-and to give the M4/M5 driver code a real mixnet to be tested against without
-touching the public network.
+This harness runs a complete Nym mixnet on localhost: three mixnodes and one
+entry gateway. It has no nyxd chain, no nym-api and no credentials. A probe
+binary drives real `nym-sdk` clients through it. The harness has two purposes:
 
-Everything is pinned to one nym release (`PIN` in `localnet.sh`, the git tag in
-`probe/Cargo.toml`; they must match): the nodes and the clients come from the
-same code the shim and hub will embed. Post-2024.12 per NYM_PLAN D12.
+- To measure the SDK behaviour that the shim and hub depend on.
+- To test the shim and hub Nym drivers (`shim/src/nym_driver.rs`,
+  `hub/src/nym_driver.rs`) on a real mixnet, with no traffic on the public network.
 
-## What it answers that channel-level tests cannot
+The nodes and the clients come from one Nym release. `PIN` in `localnet.sh` and
+the git tag in `probe/Cargo.toml` must be the same release. The shim and hub pin
+the same tag. The release must be 2024.12 or later, because of a gateway
+handshake CVE.
 
-* **SURB accounting (D3/D4).** One SURB carries one ~2 KiB reply packet, so a
-  full-frame 64 KiB `LookupReplyV1` needs ~35+ of them, and a reply that
-  outruns the attached count stalls on re-request round trips.
-  `./localnet.sh lookup <n>` measures the elapsed time of a 64-byte request
-  answered by a 64 KiB anonymous reply at attached-SURB count `n`; sweeping
-  `n` locates the threshold M4's lookup constant must clear.
-* **Sender-tag lifecycle (D11).** `./localnet.sh smoke` asserts one stable
-  `AnonymousSenderTag` across a session's submits and a fresh tag after a
-  client rebuild — the premise D11's rotation policy rests on.
-* **Anonymous-send guard (D3).** The smoke test asserts every submit arrives
-  with a sender tag and reassembles at exactly frame size, over the real SDK
-  rather than a channel fake.
-* **Client lifecycle (D12), later.** The gateway is a local process you can
-  kill and restart deterministically — the reconnect/rebuild behaviour the
-  M4/M5 driver must handle, untestable against the public mixnet.
+## What it measures
 
-What it can NOT answer: real-world round-trip latency, live gateway churn,
-ticketbook/credential provisioning, and the StageX/musl build. Those stay with
-NYM_PLAN's M0/M5/M6 against real infrastructure.
+- **SURB accounting.** One SURB carries one reply packet of about 2 KiB. The
+  harness measured a full 64 KiB `LookupReplyV1` at 41 reply packets. The SDK
+  keeps 10 SURBs in reserve, so the shim attaches 60 to a lookup
+  (`LOOKUP_REPLY_SURBS` in `shim/src/nym.rs`). With too few SURBs, the reply
+  stalls on re-request round trips. `./localnet.sh lookup <n>` measures the
+  time of one lookup with `n` SURBs attached.
+- **Sender-tag lifecycle.** `./localnet.sh smoke` asserts one stable
+  `AnonymousSenderTag` across the submits of one session. It also asserts a
+  new tag after a client rebuild.
+- **Anonymous sends.** The smoke test asserts that every submit arrives with a
+  sender tag and reassembles at exactly the frame size, over the real SDK.
+- **Client lifecycle.** The gateway is a local process. You can stop and start
+  it at known times, to test reconnect and rebuild in the drivers
+  (`./localnet.sh e2e-driver`, and `hub/tests/nym_identity.rs`).
+
+The harness cannot measure real round-trip latency, live gateway churn,
+ticketbook or credential provisioning, or the StageX and musl build. For the
+public mixnet, use `smoke-local.sh` at the repository root.
 
 ## Usage
 
@@ -46,74 +47,69 @@ NYM_PLAN's M0/M5/M6 against real infrastructure.
                           # plus an independent offset-level decode
 ./localnet.sh e2e         # the REAL shim transport and hub listener, glued to
                           # real Nym clients: submit + both lookup verdicts
+./localnet.sh e2e-driver  # the shipped shim and hub drivers on the localnet
 ./localnet.sh status      # what's running
 ./localnet.sh env         # paths/ids for external consumers (gated tests)
 ./localnet.sh down        # stop the nodes
 ./localnet.sh clean       # also remove run dir and node configs
 ```
 
-State lives outside the repo: the pinned nym checkout and build in
-`~/.cache/zero-indexer-nymnet` (override with `NYMNET_HOME`), node configs in
-`~/.nym/nym-nodes/zero-indexer-ln-*`, logs and pids and `network.json` in
-`~/.cache/zero-indexer-nymnet/localnet`. The probe builds into `probe/target`
-(gitignored). Ports used, all loopback: 10001-10004 (mixnet), 20001-20004
-(verloc), 30001-30004 (node http), 9000 (gateway client websocket).
+The state is outside the repository:
+
+- The pinned Nym checkout and build: `~/.cache/zero-indexer-nymnet`. Set
+  `NYMNET_HOME` to change it.
+- The node configs: `~/.nym/nym-nodes/zero-indexer-ln-*`.
+- The logs, pid files, `network.json` and `harness.env`:
+  `~/.cache/zero-indexer-nymnet/localnet`.
+
+The probe builds into `probe/target`. Git ignores this directory. All ports are on
+loopback: 10001 to 10004 (mixnet), 20001 to 20004 (verloc), 30001 to 30004
+(node HTTP) and 9000 (the gateway client websocket).
 
 ## How it works
 
-Adapted from upstream `scripts/localnet_start.sh` at the pinned release, with
-two deliberate changes:
+`localnet.sh` is adapted from the upstream `scripts/localnet_start.sh` at the
+pinned release, with two changes:
 
-1. **Background processes instead of tmux.** Each node runs under `nohup` with
-   a pidfile and a log in the run dir, so the harness is scriptable and CI-able.
-2. **The topology file is assembled by the probe, not by upstream's
-   `build_topology.py`.** The Python script emits a format the current
-   `NymTopology::new_from_file` no longer parses. `probe topology` builds the
-   file with the SDK's own serde types — correct by construction — reading each
-   node's `/api/v1/host-information` for its identity key and the sphinx key of
-   the **current rotation** (sphinx keys rotate ~daily; the rotation id is
-   stamped into the topology metadata, which is why assembly happens at `up`
-   time from live nodes rather than from static init output).
+1. **Background processes.** Each node runs under `nohup`, with a pid file and
+   a log in the run directory, so a script can drive the harness. Upstream uses
+   tmux.
+2. **The probe assembles the topology file.** Upstream's `build_topology.py`
+   writes a format that `NymTopology::new_from_file` cannot parse at this time.
+   `probe topology` builds the file with the SDK's own serde types. It reads
+   each node's `/api/v1/host-information` for the identity key and the sphinx
+   key of the current rotation. Sphinx keys rotate about once a day, and the
+   rotation id is in the topology metadata. Thus `up` assembles the topology
+   from the live nodes. After a long session, run `down` and `up` to refresh it.
 
-Clients connect with `MixnetClientBuilder::new_ephemeral()` plus a
-`HardcodedTopologyProvider` over `network.json`; gateway selection comes from
-the same file (`available_gateways()` uses the custom provider), so no client
-ever dials nym-api. Empty inbound messages are SDK SURB-replenishment
-artifacts and are filtered, exactly as the hub listener does (D12).
-
-## Measured results
-
-Recorded in `../NYM_PLAN.md` (the feature's master document): the harness
-subsection under "Status and handoff", and the corrections folded into D3, D4,
-the lookup wire rules, M0, and M4.
+Clients connect with `MixnetClientBuilder::new_ephemeral()` and a
+`HardcodedTopologyProvider` over `network.json`. Gateway selection comes from
+the same file, so no client contacts nym-api. Empty inbound messages are SDK
+artifacts of SURB replenishment. The probe drops them, as the hub listener does.
 
 ## The dependency patch (`patched/`)
 
-The `e2e` probe links the shim and hub crates alongside `nym-sdk`, and those
-cannot share one lockfile as-is: the vendored zebra-chain (via
-`zcash_primitives` 0.30) pins the PRE-RELEASE `crypto-common =0.2.0-rc.1`,
-while `nym-sdk` reaches stable `crypto-common ^0.2` through
-`nym-upgrade-mode-check` -> `jwt-simple` -> `superboring` -> `ml-dsa`. Cargo
-unifies pre-releases only on an exact match, so resolution dead-ends.
+`probe/Cargo.toml` substitutes `patched/nym-upgrade-mode-check` through
+`[patch]`. The real crate pulls in `jwt-simple`, and its chain
+`superboring` -> `ml-dsa` needs stable `crypto-common ^0.2`. The
+`zcash_primitives` releases before `zebra-chain` 15 pinned the pre-release
+`crypto-common =0.2.0-rc.1`. Cargo unifies a pre-release only on an exact
+match, so the two could not share one lockfile.
 
-`patched/nym-upgrade-mode-check` is substituted via `[patch]` in
-`probe/Cargo.toml`: it keeps the `UpgradeModeAttestation` types verbatim (they
-are embedded in `nym-node-requests` API models) and stubs the JWT half, which
-drops the whole jwt-simple subtree. **This is not harness-only trivia** — the
-shim links zebra-chain today and will link `nym-sdk` at M5, so the same
-conflict lands there and needs this patch, an upstream fix, or a
-zcash_primitives bump.
+The patched crate keeps the `UpgradeModeAttestation` types verbatim, because
+`nym-node-requests` API models embed them. It stubs the JWT half, so the whole
+`jwt-simple` subtree drops out. The hub and the shim use the same slim copy,
+from `vendor/nym-upgrade-mode-check` (see the `[patch]` comment in
+`hub/Cargo.toml`). `zebra-chain` 15 removes the pin, but the patch stays.
 
-## Extending
+## Next probes
 
-The probe is the seed of the M4/M5 test surface. Natural next probes, in the
-order the plan needs them:
+These probes are not written yet:
 
-* sweep `lookup` over SURB counts in CI and assert the chosen constant clears
-  the re-request threshold;
-* a malicious-hub probe that spams `AdditionalSurbsRequest` to verify the
-  shim-side `maximum_allowed_reply_surb_request_size` clamp bounds hoarding
-  (the D3 rewrite);
-* kill/restart the gateway around a submit to exercise the driver's
-  reconnect-and-rebuild path (D12);
-* packet-count capture at the gateway to pin D4's constant-count property.
+- A sweep of `lookup` over SURB counts in CI, with an assertion that
+  `LOOKUP_REPLY_SURBS` clears the re-request threshold.
+- A malicious-hub probe that sends many `AdditionalSurbsRequest` messages, to
+  test a shim-side clamp on SURB hoarding. The shim code sets no such clamp at
+  this time.
+- A packet-count capture at the gateway, to confirm that the packet count is
+  constant for each frame.

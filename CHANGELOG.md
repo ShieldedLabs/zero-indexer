@@ -26,51 +26,51 @@ changelog under `zero-indexer`.
   refusal (ZIP 2003). Ship this shim with a hub from the same release.
 - The hub verifies Sapling Groth16 proofs and signatures in the proven lane,
   next to the Halo2 path. A transaction whose only shielded bundle is Sapling
-  needs one or more Sapling spends for a proven slot.
+  must have one or more Sapling spends to get a proven slot.
 - The hub refuses a submission that reuses a mined Sapling nullifier. It reads
   the Sapling nullifiers from NU6.3 to the tip with the Orchard ones, and
   backfills them from Sapling activation to NU6.3 once per indexer.
 - The unverified lane's share of a flush grows from 32 to 64 units, and the
   proven and transparent lanes' share drops from 248 to 216. The shim passes
-  a Sapling transaction through when its cost is over its hub lane's share,
-  because such a transaction can never leave the hub queue.
+  a Sapling transaction through when its cost is over its hub lane's share.
+  Such a transaction can never leave the hub queue.
 - After a restart, Sapling candidates wait in the unverified lane until the
   Sapling backfill completes. The mainnet backfill time is still to be
   measured.
 - The hub and the shim use hybrid post-quantum key exchange (X25519MLKEM768)
   first, and TLS 1.3 only, on every rustls config in their code. This
   includes the shim's ACME client. The TLS-ALPN-01 challenge responder comes
-  from `rustls-acme`, and in the mixnet build it also allows TLS 1.2, because
-  `nym` enables `tls12`. The provider
-  is `aws-lc-rs` instead of `ring`. TLS 1.2-only indexers and wallets now fail
-  to connect. Our client configs disable TLS session resumption, so one
-  classical handshake does not change the offer of the next. The shim's ACME
-  account key and certificate key (`rcgen`) now come from `aws-lc` instead of
-  `ring`. `nym-sdk`'s `reqwest 0.13` clients now use the `aws-lc-rs` process
-  default.
+  from `rustls-acme`, and in the mixnet build it also accepts TLS 1.2, because
+  `nym` turns on `tls12`. The provider is `aws-lc-rs` instead of `ring`. TLS
+  1.2-only indexers and wallets now fail to connect. Our client configs
+  disable TLS session resumption, so one classical handshake does not change
+  the offer of the next. The shim's ACME account key and certificate key
+  (`rcgen`) now come from `aws-lc` instead of `ring`. `nym-sdk`'s
+  `reqwest 0.13` clients now use the `aws-lc-rs` process default.
 - New `/nym-status` fields: `indexer_tls_probe_group` (hub) and
   `backend_tls_probe_group` (shim). Each holds the key exchange group of the
   latest probe of the peer: `null`, `"X25519MLKEM768"` or `"classical"`, or
   `"plaintext"` when the hop has no TLS. A
   probe runs at startup, then at a random time from 60 s to 180 s after the
   last one.
-- The hub keeps one verified entry per note. It refuses a transaction with
-  proofs to verify that spends an Orchard, Ironwood or Sapling note that a
-  verified entry it holds or relays also spends. The refusal is `rejected`,
-  and on the mixnet wire it has the code of `queue_full`. Each re-proof of a
-  note has a new bundle key, so before this change one note could fill proven
-  slots at the cost of one proof per copy. A burn releases the note. The rule
-  holds at each hub, and another hub can hold another copy.
+- The hub keeps one verified entry per note. The hub refuses a transaction
+  with proofs to verify if it spends an Orchard, Ironwood or Sapling note of
+  a verified entry. The rule covers entries that the hub holds and entries
+  that it relays. The refusal is `rejected`, and on the mixnet wire it has the code of
+  `queue_full`. Each re-proof of a note has a new bundle key. Before this
+  change, it was possible to fill proven slots with copies of one note, at
+  the cost of one proof per copy. A burn releases the note. The rule holds at
+  each hub, and another hub can hold another copy.
 
 ### Fixed
 
-- Hub and shim deploys get their TLS certificate again. Caution enforces each
-  egress rule since its 2026-10-20 release, with no implicit DNS or ACME
-  exception, and both manifests allowed only the indexer. A v0.1.1 hub
-  therefore booted with no certificate, and every handshake failed. Both
-  manifests now allow the parent DNS relay (`10.0.100.1:53`, UDP and TCP) and
-  TCP 443 to every address for the certificate authority. Containment on 443
-  is a property of the code, and the manifests and docs say so. Operators
+- Hub and shim deploys get their TLS certificate again. Since its 2026-10-20
+  release, Caution enforces each egress rule, with no implicit DNS or ACME
+  exception. Both manifests opened egress to the indexer only. Thus a v0.1.1
+  hub booted with no certificate, and every handshake failed. Both manifests
+  now open egress to the parent DNS relay (`10.0.100.1:53`, UDP and TCP), and
+  to TCP 443 at every address for the certificate authority. Containment on
+  443 is a property of the code, and the manifests and docs say so. Operators
   who assembled with v0.1.1 must re-assemble and redeploy.
 - The hub publishes at most 24 transactions of a flush at once, down from 64.
   Zinder v0.33.2 receives 32 requests at once and evicts an older request
@@ -81,7 +81,7 @@ changelog under `zero-indexer`.
   are for the hub's own lookups and other wallets during a flush. Each
   endpoint has a window of its own, so a hung endpoint delays only its own
   calls. With one shared window, a hung endpoint held each window for the
-  10 s call timeout, and a healthy endpoint received a 112-member batch over
+  10 s call timeout. A healthy endpoint then received a 112-member batch over
   about 40 s, across blocks.
 
 ## v0.1.1 - 2026-12-04
@@ -141,29 +141,30 @@ changelog under `zero-indexer`.
   disclosed 2026-10-20. `webpki-roots` drops the emSign ECC Root CA - G3 root,
   and `rustls-webpki` rejects any chain through the eight compromised
   intermediates' public keys. Both hops build their trust store from the
-  bundled roots, so a certificate forged with those keys for a hub or backend
-  hostname verified until now. `webpki-root-certs` moves to 1.0.10 as well. The
-  mixnet-driver build also links nym-sdk's `rustls` 0.21 stack, whose
-  `webpki-roots` 0.24 and 0.25 got no fix: `vendor/` carries both with
-  emSign ECC Root CA - G3 and AAA Certificate Services removed, bound through
-  `[patch.crates-io]`. That stack's reqwest 0.11 also reads the system bundle,
-  so the shim and hub images drop emSign ECC Root CA - G3 from the pinned
-  StageX `ca-certificates.crt`.
-- One indexer could steer the hub's batcher through the chain tip
-  it reports. A jump past the next flush boundary flushed the queue on demand,
-  a tip oscillating inside the reorg allowance froze the cadence, and a height
-  near `u32::MAX` refused every expiring migration until restart. Only a new
-  high now counts as the tip advancing, the reported height is range-checked,
-  and on mainnet each answer must sit between a compiled anchor height and a
-  clock-driven ceiling, and climb at a rate the chain can plausibly reach,
-  before the hub takes the highest. One operator running every indexer keeps a bounded lever, listed in
-  the hub's `OPERATORS.md`. Reported by [@ouicate](https://github.com/ouicate).
+  bundled roots. Thus, until now, a certificate forged with those keys for a
+  hub or backend hostname passed verification. `webpki-root-certs` moves to
+  1.0.10 as well. The mixnet-driver build also links nym-sdk's `rustls` 0.21
+  stack, whose `webpki-roots` 0.24 and 0.25 got no fix: `vendor/` carries
+  both with emSign ECC Root CA - G3 and AAA Certificate Services removed,
+  bound through `[patch.crates-io]`. That stack's reqwest 0.11 also reads the
+  system bundle. Thus the shim and hub images drop emSign ECC Root CA - G3
+  from the pinned StageX `ca-certificates.crt`.
+- It was possible for one indexer to steer the hub's batcher through the
+  chain tip it reports. A jump past the next flush boundary flushed the queue
+  on demand. A tip oscillating inside the reorg allowance froze the cadence.
+  A height near `u32::MAX` refused every expiring migration until restart.
+  Only a new high now counts as the tip advancing. The reported height is
+  range-checked. On mainnet, each answer must sit between a compiled anchor
+  height and a clock-driven ceiling. It must also climb at a rate the chain
+  can plausibly reach. Then the hub takes the highest. One operator running
+  every indexer keeps a bounded lever, listed in the hub's `OPERATORS.md`.
+  Reported by [@ouicate](https://github.com/ouicate).
 - The shim forwarded the second transaction of a TEX payment to
   the operator. Paying a ZIP 320 (TEX) address from shielded funds takes two
   transactions, and the second spends the first's single-use transparent
-  output. When the first touched Orchard the shim diverted it, but the second
-  has transparent parts only, so it reached the operator's indexer, naming the
-  diverted transaction's txid by its prevout and tying it to the wallet's
+  output. When the first touched Orchard, the shim diverted it. The second
+  has transparent parts only, so it reached the operator's indexer. Its
+  prevout named the diverted transaction's txid and tied it to the wallet's
   connection, broadcast-only mode included. The classifier now also diverts
   every transaction that spends a transparent output and has transparent parts
   only. Every such send now waits for a hub batch, including TEX payments
@@ -172,184 +173,192 @@ changelog under `zero-indexer`.
   by [@ouicate](https://github.com/ouicate).
 - The README listed source-IP protection as volume-independent.
   That holds against the hub and the peer-to-peer network. Against the
-  operator and the wallet's ISP it is batching anonymity: both see each
-  wallet's upload, the operator also sees the `SendTransaction` missing from
-  its indexer, and on the clearnet hop the shim's fresh 64 KiB dial to the hub
-  inside the wallet's request. At today's batch size of one, the next flush
-  names the transaction. In a larger flush the set is the transactions that
-  match in size, shape, anchor and expiry. The README and both operator guides
-  now state this link and which marker Nym's cover traffic removes, and
-  `guards.sh` keeps the claim from returning. Reported by
+  operator and the wallet's ISP, it is batching anonymity. Both see each
+  wallet's upload. The operator also sees the `SendTransaction` missing from
+  its indexer. On the clearnet hop, the shim's fresh 64 KiB dial to the hub
+  inside the wallet's request is also visible. At today's batch size of one,
+  the next flush names the transaction. In a larger flush the set is the
+  transactions that match in size, shape, anchor and expiry. The README and
+  both operator guides now state this link and which marker Nym's cover
+  traffic removes, and `guards.sh` keeps the claim from returning. Reported by
   [@ouicate](https://github.com/ouicate).
 - One free burst of junk held the hub's queue for hours.
   Unparseable bytes enter the queue with no expiry, and 1024 of them (64 KiB)
   fill its entry cap. A node answers such bytes with `-22`, the deserialization
-  error, and the hub retried that answer, so each junk entry went back into the
-  queue for 8 more flushes (about 3.3 hours) and reached every indexer 9 times.
-  The hub now reads that answer as a rejection: the `-22` lightwalletd relays,
-  and zaino's `malformed transaction` rejection inside a gRPC INTERNAL (the hub
-  now percent-decodes `grpc-message`). A burst now lasts one flush window. Any
-  submitter can still fill the cap for that window. Reported by
+  error, and the hub retried that answer. Thus each junk entry went back into
+  the queue for 8 more flushes (about 3.3 hours) and reached every indexer 9
+  times. The hub now reads that answer as a rejection, in two forms: the `-22`
+  that lightwalletd relays, and zaino's `malformed transaction` rejection
+  inside a gRPC INTERNAL. For this, the hub now percent-decodes
+  `grpc-message`. A burst now lasts one flush window. Any submitter can still
+  fill the cap for that window. Reported by
   [@ouicate](https://github.com/ouicate).
 - The auditor procedure left the hub hop unchecked. A clearnet
-  shim authenticates its hub by the certificate name alone, so an auditor must
-  tie the shim's measured hub address to an attested hub, and the four
+  shim authenticates its hub by the certificate name alone. Thus an auditor
+  must tie the shim's measured hub address to an attested hub, and the four
   component guides stopped at `caution verify`. `README.md` now holds
   the full procedure in five steps, with a new parameter check (hub address,
-  Nym addresses, hub indexers, `ZIS_DIAG`), and every guide links to it. The
-  README now says the attestation covers an auditor's own connection while
-  wallets check certificates against the public CAs only, names Caution's
-  in-enclave Caddy as trusted, and notes that Nym mode encrypts each frame to
-  the hub's in-enclave key. The hub deploy guide used one indexer as both a
-  shim backend and the hub's lookup indexer, which hands that indexer every
-  txid that misses the hub's queue. Guard M14 now compares addresses and
-  certificate names across `deploy.env.example` and every assemble example in
-  the docs. Reported by [@ouicate](https://github.com/ouicate).
+  Nym addresses, hub indexers, `ZIS_DIAG`). Every guide links to it. The
+  README now states that the attestation covers an auditor's own connection,
+  and that wallets check certificates against the public CAs only. It names
+  Caution's in-enclave Caddy as trusted. It also notes that Nym mode encrypts
+  each frame to the hub's in-enclave key. The hub deploy guide used one
+  indexer as both a shim backend and the hub's lookup indexer. That setup
+  hands that indexer every txid that misses the hub's queue. Guard M14 now
+  compares addresses and certificate names across `deploy.env.example` and
+  every assemble example in the docs. Reported by
+  [@ouicate](https://github.com/ouicate).
 - A clearnet shim read every `404` from the hub's lookup path as
   "no such transaction" and told the wallet gRPC `NOT_FOUND`. A hub with that
   path closed, a proxy, or any other server at the hub's address answers `404`
-  for a path it lacks, so the wallet heard that every txid, mined ones
+  for a path it lacks. Thus the wallet heard that every txid, mined ones
   included, was gone. Only a `404` with the hub's `transaction not found` body
   now means absence; any other `404` fails closed as `UNAVAILABLE`, as the
   mixnet path already did.
 - Every hub served its clearnet lookup route, `POST /transaction`,
-  to anyone, so anyone holding a candidate txid could ask whether it sat in the
-  queue. A Nym shim looks up over the mixnet, so on a Nym hub the route served
-  only strangers. It now closes with the clearnet submit path, behind
-  `ZIH_HTTP_SUBMIT`. A clearnet pair keeps it, and the mixnet lookup still
-  answers the same question; `README.md` lists that residual. Deploy
-  clearnet shims with the strict lookup `404` (above) before this hub: an older
-  shim reads the closed route's `404` as "no such transaction". Reported by
-  [@ouicate](https://github.com/ouicate).
+  to anyone. Thus it was possible for anyone with a candidate txid to ask if
+  it sat in the queue. A Nym shim looks up over the mixnet, so on a Nym hub
+  the route served only strangers. It now closes with the clearnet submit
+  path, behind `ZIH_HTTP_SUBMIT`. A clearnet pair keeps it, and the mixnet
+  lookup still answers the same question; `README.md` lists that residual.
+  Deploy clearnet shims with the strict lookup `404` (above) before this hub:
+  an older shim reads the closed route's `404` as "no such transaction".
+  Reported by [@ouicate](https://github.com/ouicate).
 - Junk now costs a Halo2 proof to put in front of a migration.
   The hub verifies the Orchard and Ironwood proofs and signatures of every
-  submission that touches Orchard, against the NU6.3 key it builds at boot,
-  and refuses one that fails. The entry cap splits into lanes: 896 entries for
-  verified transactions, 112 for transparent-only spends, 16 for what the hub
-  cannot verify (unparseable bytes, an unknown circuit era, an Orchard
-  transaction with transparent inputs). Free junk fills only its own lane, and a TEX
-  second leg rides in the verified lane when the hub holds its parent. One
-  proof buys one entry: re-signing it collapses to the held entry, and a proof
-  the network rejected, or already mined, is refused for the life of the
-  process. About 9 ms of CPU per migration on the enclave's four cores, three
-  checks at a time. Reported by [@ouicate](https://github.com/ouicate).
+  submission that touches Orchard. It uses the NU6.3 key that it builds at
+  boot, and refuses a submission that fails. The entry cap splits into lanes:
+  896 entries for verified transactions, 112 for transparent-only spends, 16
+  for what the hub cannot verify (unparseable bytes, an unknown circuit era,
+  an Orchard transaction with transparent inputs). Free junk fills only its
+  own lane, and a TEX second leg rides in the verified lane when the hub
+  holds its parent. One proof buys one entry: re-signing it collapses to the
+  held entry, and a proof the network rejected, or already mined, is refused
+  for the life of the process. About 9 ms of CPU per migration on the
+  enclave's four cores, three checks at a time. Reported by
+  [@ouicate](https://github.com/ouicate).
 - A copy of a mined Orchard transaction filled the hub's queue for
   free, because its proofs verify. About 1,740 such transactions were still
-  unexpired at the tip on 2026-10-28, since a ZIP 318 migration expires 30 to 60
-  days out. The hub now reads the Orchard nullifiers each indexer reports mined
-  since NU6.3 (`GetBlockRangeNullifiers`, 251,421 on 2026-10-29, about a minute
-  from cold), keeps them current every 30 seconds, and refuses a transaction
-  whose nullifier every indexer reports. Unanimity, so one lying indexer cannot
-  block a wallet's resend; an indexer that is down lets copies through to the
-  burn set. Reported by [@ouicate](https://github.com/ouicate).
-- The hub took any number of inbound connections. Each one holds
-  a descriptor for its whole life, and one request every 29 seconds keeps it
-  open, because hyper re-arms its 30-second header timeout on every keep-alive
-  request. Enough of them took every descriptor, and the flush's publish dials
-  then failed: each migration a wallet had already been told was sent requeued
-  until the hub dropped it, and admission refused new ones as `TipStale`. The
-  hub now holds at most 256 inbound connections, the shim's bound, and closes
-  any over it. The mixnet listener sits outside the bound. Reported by
+  unexpired at the tip on 2026-10-28, since a ZIP 318 migration expires 30 to
+  60 days out. The hub now reads the Orchard nullifiers that each indexer
+  reports mined since NU6.3 (`GetBlockRangeNullifiers`, 251,421 on
+  2026-10-29, about a minute from cold). It updates them every 30 seconds,
+  and refuses a transaction whose nullifier every indexer reports.
+  Unanimity, so one lying indexer cannot block a wallet's resend; an indexer
+  that is down lets copies through to the burn set. Reported by
   [@ouicate](https://github.com/ouicate).
-- One HTTP/2 connection could make the shim buffer about 800 MiB.
-  The shim bounded connections (256) and each `SendTransaction` body (4 MiB for
-  30 seconds), but hyper serves 200 streams on each connection, so three
-  connections passed the 2048 MB enclave, and an out-of-memory kill loses every
-  migration acknowledged but not yet sent. Request bodies now share one 256 MiB
-  budget across every connection and stream. A body is charged as its bytes
-  arrive, again for its decoded copy before decoding, and for its trailers, and
-  a request over the budget gets `UNAVAILABLE`, which a wallet retries. Each
-  chunk is copied into one buffer on arrival, because an h2 chunk kept its whole
-  read buffer alive. Reported by
+- The hub took any number of inbound connections. Each one holds
+  a descriptor for its whole life. One request every 29 seconds keeps it
+  open, because hyper re-arms its 30-second header timeout on every
+  keep-alive request. Enough of them took every descriptor, and the flush's
+  publish dials then failed: each migration a wallet had already been told
+  was sent requeued until the hub dropped it, and admission refused new ones
+  as `TipStale`. The hub now holds at most 256 inbound connections, the
+  shim's bound, and closes any over it. The mixnet listener sits outside the
+  bound. Reported by [@ouicate](https://github.com/ouicate).
+- It was possible for one HTTP/2 connection to make the shim buffer about
+  800 MiB. The shim bounded connections (256) and each `SendTransaction` body
+  (4 MiB for 30 seconds). But hyper serves 200 streams on each connection,
+  so three connections passed the 2048 MB enclave. An out-of-memory kill
+  loses every migration acknowledged but not yet sent. Request bodies now
+  share one 256 MiB budget across every connection and stream. A body is
+  charged as its bytes arrive, again for its decoded copy before decoding,
+  and for its trailers. A request over the budget gets `UNAVAILABLE`, and a
+  wallet retries it. Each chunk is copied into one buffer on arrival, because
+  an h2 chunk kept its whole read buffer alive. Reported by
   [@ouicate](https://github.com/ouicate).
 - A forwarded `SendTransaction` body returned its share of the
-  shim's budget when the handler returned, while h2 could still hold all of its
-  bytes. An upstream that answered and then kept its flow-control window shut
-  and the stream open held up to 4 MiB per request outside the 256 MiB budget.
-  The forwarded bytes now own their charge, so it is returned only when h2
-  drops them: once the upstream has taken them, or the stream or connection has
-  ended. Found in review of the fix above. Reported by
-  [@ouicate](https://github.com/ouicate).
+  shim's budget when the handler returned. At that point, all of its bytes
+  can still be in h2. An upstream can answer and then keep its
+  flow-control window shut and the stream open. Such an upstream held up to
+  4 MiB per request outside the 256 MiB budget. The forwarded bytes now own
+  their charge, so it is returned only when h2 drops them: once the upstream
+  has taken them, or the stream or connection has ended. Found in review of
+  the fix above. Reported by [@ouicate](https://github.com/ouicate).
 - A wallet that never read its responses made the shim hold the
-  indexer's data: 8 MiB for each wallet connection, so 2 GiB across the 256
-  allowed connections, the whole 2048 MB enclave. A wallet that stopped reading
-  its socket made hyper queue 400 KiB on each of 200 streams, about 80 MB for
-  each connection. The indexer leg's HTTP/2 window is now 1 MiB per connection
-  and 256 KiB per stream, the shim queues at most 16 KiB per stream (about
-  32 KiB with the frame hyper holds), and a connection carries at most 32
-  streams. A connection now holds at most 2 MiB, so 256 connections hold
-  512 MiB, and 768 MiB with the 256 MiB budget for buffered request bodies.
-  The shim serves 8,192 streams at once. The cost is `GetBlockRange`
-  throughput: at a 30 ms round trip to the indexer, one stream measured
-  6 MiB/s (was 48 MiB/s) and four streams on one connection 22 MiB/s together
-  (was 148 MiB/s). The wallet leg's request windows are unchanged. Found while
-  verifying an external report on the shim's request buffering.
+  indexer's data. That was 8 MiB for each wallet connection, so 2 GiB across
+  the maximum of 256 connections: the whole 2048 MB enclave. A wallet that
+  stopped reading its socket made hyper queue 400 KiB on each of 200 streams,
+  about 80 MB for each connection. The indexer leg's HTTP/2 window is now
+  1 MiB per connection and 256 KiB per stream. The shim queues at most
+  16 KiB per stream (about 32 KiB with the frame hyper holds). A connection
+  carries at most 32 streams. A connection now holds at most 2 MiB, so 256
+  connections hold 512 MiB. With the 256 MiB budget for buffered request
+  bodies, the total is 768 MiB. The shim serves 8,192 streams at once. The
+  cost is `GetBlockRange` throughput. At a 30 ms round trip to the indexer,
+  one stream measured 6 MiB/s (was 48 MiB/s). Four streams on one
+  connection measured 22 MiB/s together (was 148 MiB/s). The wallet leg's
+  request windows are unchanged. Found while verifying an external report on
+  the shim's request buffering.
 
 ### Changed
 
 - The shim serves gRPC-web (`application/grpc-web+proto` and
   `grpc-web-text`) beside plain gRPC on the same port, so browser and
   extension wallets can use it. Translation happens before routing, so a
-  gRPC-web `SendTransaction` is classified and diverted like any other; the
-  CORS preflight is answered by the shim; `Origin` and `Referer` are stripped
+  gRPC-web `SendTransaction` is classified and diverted like any other. The
+  shim answers the CORS preflight. The shim strips `Origin` and `Referer`
   before the indexer.
 - The shim gains a broadcast-only mode (`--broadcast-only` /
-  `ZIS_BROADCAST_ONLY`, off by default): only `SendTransaction` and
-  `GetTransaction` are relayed, and every other gRPC method is answered
-  `UNIMPLEMENTED` without reaching the indexer.
-- The hub judges admission at the boundary of the flush epoch the cadence last
-  recorded when that is above the observed tip, so an entry is no longer
-  accepted counting on a flush that was already spent (after a tip dip, or
-  after the free-running clock ran ahead of a stale tip).
-- The hub treats an indexer lookup answer with no transaction body as that
-  endpoint failing, so it is no longer served as "found, height 0, no bytes",
-  the reply reserved for a transaction the hub itself is holding.
-- The hub requires `--network` / `ZIH_NETWORK` (`mainnet`, `testnet` or
+  `ZIS_BROADCAST_ONLY`, off by default). In this mode, only `SendTransaction`
+  and `GetTransaction` are relayed. The shim answers every other gRPC method
+  with `UNIMPLEMENTED`, and the method does not reach the indexer.
+- When the boundary of the flush epoch the cadence last recorded is above the
+  observed tip, the hub judges admission at that boundary. Thus the hub no
+  longer accepts an entry that counts on a flush that was already spent. That
+  occurred after a tip dip, or after the free-running clock ran ahead of a
+  stale tip.
+- The hub treats an indexer lookup answer with no transaction body as a
+  failure of that endpoint. Thus the hub no longer serves it as "found,
+  height 0, no bytes". That reply is reserved for a transaction the hub
+  itself is holding.
+- The hub must have `--network` / `ZIH_NETWORK` (`mainnet`, `testnet` or
   `regtest`). Mainnet turns on the tip guard and refuses to start with a clock
   before the compiled anchor. `assemble-caution.sh` takes `--network`, and
   `deploy.sh` reads `NETWORK`.
-- The hub's `OPERATORS.md` and `README.md` document a known gap: any
+- The hub's `OPERATORS.md` and `README.md` document a known gap. Any
   submitter can fill the hub's queue for free, since 1024 junk payloads of 64
-  bytes fill its entry cap, and over the mixnet each refusal while it is full is
-  silent. Unparseable junk holds the queue for one flush window; forged parseable
-  junk is retried and holds it for up to nine. `OPERATORS.md` also corrects two stale claims: a hub
-  restart makes every shim lose its diverts silently, and the 1024-entry cap
-  binds before the 64 MiB byte budget. Reported by
-  [@ouicate](https://github.com/ouicate).
+  bytes fill its entry cap. Over the mixnet, each refusal while it is full is
+  silent. Unparseable junk holds the queue for one flush window; forged
+  parseable junk is retried and holds it for up to nine. `OPERATORS.md` also
+  corrects two stale claims: a hub restart makes every shim lose its diverts
+  silently, and the 1024-entry cap binds before the 64 MiB byte budget.
+  Reported by [@ouicate](https://github.com/ouicate).
 - The shim and hub parse NU7 transactions. They move to `zebra-chain` 15.
-  Before this every transaction since NU7 failed to parse, so the shim
-  diverted all of them and the hub could verify none.
+  Before this, every transaction since NU7 failed to parse. Thus the shim
+  diverted all of them, and it was not possible for the hub to verify any.
 - The hub's tip guard expects NU7's 25-second blocks, anchored at the
   activation block. It expected 75 seconds before, so it dropped the honest
   tip within about half an hour of NU7 and then refused every send as
   `tip_stale`.
 - The hub calls its tip stale after 12 target block times, 5 minutes at 25 s.
-  It was 15 minutes, which is 36 blocks now and would hold a stalled cadence
-  back for more than a flush interval. An honest gap that long comes about
-  once in 47 days, and the hub refuses submissions until the next block.
+  It was 15 minutes. That is 36 blocks now, and a stall that long holds the
+  cadence back for more than a flush interval. An honest gap that long comes
+  about once in 47 days, and the hub refuses submissions until the next
+  block.
 - A shim with a hub refuses a V1 to V4 transparent-only spend with a
-  `SendResponse` error. ZIP 2003 retired V4 at NU7, so the hub could only hold
-  one for a flush window and drop it, after the wallet had been told it was
-  sent.
-- The hub's `/healthz` follows its chain tip. It answers `503` while the hub
-  would refuse a send as `tip_stale`: until the tip warm-up ends, and whenever
-  the tip is stale. It answered `200 ok` through NU7 while it refused
+  `SendResponse` error. ZIP 2003 retired V4 at NU7. Thus the hub held such a
+  transaction for a flush window and then had to drop it. By then, the wallet
+  had been told it was sent.
+- The hub's `/healthz` follows its chain tip. It answers `503` for as long as
+  the hub refuses sends as `tip_stale`: until the tip warm-up ends, and
+  whenever the tip is stale. It answered `200 ok` through NU7 while it refused
   everything.
-- A shim with a hub answers `503` on `/healthz` once the hub has handed back a
-  transaction on a consensus branch the shim's build does not know. That is
+- When a hub hands back a transaction on a consensus branch unknown to the
+  shim's build, the shim answers `503` on `/healthz` from then on. That is
   what a shim built before a network upgrade sees, and until now only a log
   line said so. Nothing a wallet sends can set it.
 - A shim with a hub refuses a V5 or V6 transaction on a consensus branch its
   build does not know, with a `SendResponse` error. It used to divert it like
-  any bytes it could not parse, so a shim built before a network upgrade would
-  have diverted ordinary payments too, into a hub lane that holds 16 a flush
-  window. Other bytes it cannot parse are handled as before. The per-send log
-  line says `diverted_in_production=false` for it, and for a retired format
-  that is refused.
+  any other bytes it cannot parse. With that rule, a shim built before a
+  network upgrade also diverts ordinary payments, into a hub lane that holds
+  16 a flush window. Other bytes it cannot parse are handled as before. The
+  per-send log line says `diverted_in_production=false` for it, and for a
+  retired format that is refused.
 - The hub budgets each flush by ZIP 218 shielded cost. From NU7 a block holds
   330 units, and a flush carries at most 280: 248 for the proven and
   transparent lanes, and 32 for the unverified lane. Admission answers
-  `queue_full` when a transaction would take its lane over that budget. After
+  `queue_full` when a transaction takes its lane over that budget. After
   each relay, the hub holds the queue until the tip clears the reorg allowance
   and the mining margin. Set the hub's stop grace period to at least 10
   minutes, because the final flush on shutdown waits for that hold.
