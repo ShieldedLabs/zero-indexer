@@ -130,12 +130,11 @@ pub const MAX_NYM_TX_BYTES: usize = FRAME_BYTES - LOOKUP_REPLY_HEADER_BYTES;
 /// order).
 pub const MAX_LOOKUP_HASH_BYTES: usize = LOOKUP_BYTES - LOOKUP_HEADER_BYTES;
 
-/// The largest transaction a `LookupReplyV1` can serve. Nine bytes SMALLER than
-/// [`MAX_NYM_TX_BYTES`], because the reply header carries `disp` and `height`
-/// that the submit header does not; a transaction admitted near the submit cap
-/// therefore cannot be served back, and the lookup arm answers it `error`,
-/// which fails closed at the shim. Unreachable for migrations sized under both
-/// caps.
+/// The largest transaction a `LookupReplyV1` can serve. Equal to
+/// [`MAX_NYM_TX_BYTES`], which is bounded by this same reply header, so any
+/// transaction admitted over the mixnet fits a reply. A larger one, for
+/// example a mined transaction from the indexer, is answered `error`, which
+/// fails closed at the shim.
 pub const MAX_LOOKUP_REPLY_TX_BYTES: usize = FRAME_BYTES - LOOKUP_REPLY_HEADER_BYTES;
 
 /// Why a frame could not be built or read. Every decode failure means the same
@@ -226,7 +225,9 @@ pub enum AckRefusal {
     ExpiryTooTight,
     /// Larger than the fixed frame.
     TooLarge,
-    /// The hub queue is at its byte budget.
+    /// The hub cannot take it: a lane, the byte budget, the entry cap or the
+    /// flush budget is full, or every verification slot is busy. Also sent for
+    /// a draining hub and for `rejected` (see the `From` impl below).
     QueueFull,
     /// The chain tip is stale, so admission cannot be trusted.
     TipStale,
@@ -311,10 +312,6 @@ pub fn encode_submit(nonce: &Nonce, tx: &[u8]) -> Result<Zeroizing<Vec<u8>>, Wir
     Ok(frame)
 }
 
-/// Read a `SubmitV1` frame back to its nonce and transaction bytes. Strict on the
-/// header, silent on the padding (only the declared transaction region is read).
-/// The returned transaction is [`Zeroizing`] for the same reason the encode
-/// buffer is.
 /// Whether these bytes are shaped like a `SubmitV1` frame rather than a bare
 /// transaction.
 ///
@@ -327,6 +324,10 @@ pub fn is_submit_frame(bytes: &[u8]) -> bool {
     bytes.len() == FRAME_BYTES && bytes[0..4] == SUBMIT_MAGIC
 }
 
+/// Read a `SubmitV1` frame back to its nonce and transaction bytes. Strict on the
+/// header, silent on the padding (only the declared transaction region is read).
+/// The returned transaction is [`Zeroizing`] for the same reason the encode
+/// buffer is.
 pub fn decode_submit(frame: &[u8]) -> Result<(Nonce, Zeroizing<Vec<u8>>), WireError> {
     if frame.len() != FRAME_BYTES {
         return Err(WireError::WrongLength {
