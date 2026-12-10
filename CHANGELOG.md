@@ -15,6 +15,12 @@ changelog under `zero-indexer`.
   which Git LFS stores. A build needs Git LFS. After a restart, Sapling candidates get a proven
   slot at once. The runtime Sapling backfill is gone, and so is the demotion
   of Sapling candidates to the unverified lane.
+- A shim with a hub refuses `SendTransaction` bytes that do not parse as a
+  transaction, with a `SendResponse` error, instead of diverting them. No node
+  accepts them, so the hub only published junk through its unverified lane,
+  and the wallet was told "sent". Neither the hub nor the operator sees the
+  bytes. A transaction followed by more bytes is refused the same way. A shim
+  without a hub still forwards everything.
 
 ## v0.2.0 - 2026-12-09
 
