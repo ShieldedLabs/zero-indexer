@@ -1,4 +1,4 @@
-//! TLS for the hub's outbound connections to full nodes.
+//! TLS for the hub's outbound connections to indexers.
 //!
 //! **Why this is not optional.** The hub holds every migration in plaintext and
 //! then hands whole batches to the indexer. Without TLS on that hop the
