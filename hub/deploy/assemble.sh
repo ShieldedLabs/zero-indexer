@@ -117,9 +117,9 @@ else
 	mkdir -p "$DEST/hub/deploy"
 	cp "$HERE/Containerfile" "$RECIPE"
 	# Mirror the rest of deploy/ too, so the context has the same shape it will
-	# have once committed. One file compiles into the binary:
-	# deploy/SAPLING_NULLIFIERS_SHA256, through include_str! in src/spent.rs.
-	# A change to it changes the binary hash. The rest of deploy/ is inert.
+	# have once committed. None of it is compiled (cargo builds src/ and the
+	# manifest; deploy/ is inert), which is what makes the recorded hash survive
+	# committing this directory.
 	for f in "$HERE"/*; do
 		[ -f "$f" ] || continue
 		cp "$f" "$DEST/hub/deploy/"
