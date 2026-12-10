@@ -21,8 +21,8 @@
 //!    budget. See `forward_to_bootproofd`.
 //!
 //! The intercepted paths, `SendTransaction` and `GetTransaction`, are handled by
-//! [`crate::intercept`]. Both paths egress through the same [`forward`], so the
-//! intercept path cannot drift away from the pass-through path.
+//! [`crate::intercept`]. What it passes through egresses by the same [`forward`]
+//! as every other request. What it sends to the hub does not use [`forward`].
 //!
 //! The third rule, and the one this file got wrong once already:
 //!

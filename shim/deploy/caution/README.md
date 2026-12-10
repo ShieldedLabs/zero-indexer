@@ -34,9 +34,10 @@ from `ShieldedLabs/zero-indexer` and diff against the app-source repository.
 ## Design limits
 
 **Diversion is optional.** Without `--hub` or `--hub-nym`, the shim is
-forward-only. It classifies and logs `SendTransaction`, forwards every request
-to the indexer, and adds no privacy. OPERATORS.md, "Diversion", has both
-transports.
+forward-only. It classifies and logs `SendTransaction`, and forwards to the
+indexer each request that it reads in full. It refuses a `SendTransaction`
+body that it cannot buffer, as in every mode. It adds no privacy.
+OPERATORS.md, "Diversion", has both transports.
 
 **The backend is a literal IP address.** `ZIS_BACKEND` parses as a
 `SocketAddr`, so a hostname does not parse. The shim resolves no DNS names, and
