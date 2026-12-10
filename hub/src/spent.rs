@@ -636,7 +636,7 @@ pub async fn run(
                         reason,
                         synced_to = ?spent.synced_to(),
                         held = ?spent.held(),
-                        "nullifier check is off; copies of mined Orchard transactions pass"
+                        "nullifier check is off; copies of mined Orchard and Sapling transactions pass"
                     );
                 }
             }
