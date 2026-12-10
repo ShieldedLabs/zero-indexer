@@ -68,6 +68,33 @@ echo "expected: ${EXPECTED:-<none recorded>}"
 
 fail=0
 
+# The pinned Sapling nullifier file. This fetches the release asset through the
+# ADD --checksum in the recipe, and compares its hash with the pin file. A pass
+# shows that the URL, the ADD digest and the pin agree.
+echo
+echo "==> pinned Sapling nullifier file"
+pin=$(cat "$CTX/hub/deploy/SAPLING_NULLIFIERS_SHA256")
+if docker build -f "$RECIPE" "$CTX" \
+	--platform linux/amd64 \
+	--target sapling-nullifiers --no-cache \
+	--output "type=local,dest=$OUT/pinned"; then
+	hp=$(sha256sum < "$OUT/pinned/sapling-nullifiers.bin" 2>/dev/null \
+		|| shasum -a 256 < "$OUT/pinned/sapling-nullifiers.bin")
+	hp=$(echo "$hp" | cut -d' ' -f1)
+	echo "pinned file: $hp"
+	echo "pin:         $pin"
+else
+	hp=""
+fi
+if [ -n "$hp" ] && [ "$hp" = "$pin" ]; then
+	echo "PINNED FILE MATCHES: $pin"
+else
+	echo "FAIL: the fetched Sapling nullifier file differs from"
+	echo "      deploy/SAPLING_NULLIFIERS_SHA256, or the fetch failed."
+	fail=1
+fi
+echo
+
 if [ "$h1" = "$h2" ]; then
 	echo "SELF-CONSISTENT: two cold builds on this host agree."
 else

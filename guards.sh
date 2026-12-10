@@ -112,6 +112,22 @@ for comp in hub shim; do
 	fi
 done
 
+# ---------------------------------------------------------------- PIN
+# The hub image fetches the pinned Sapling nullifier file with ADD --checksum,
+# and the binary checks the same file against SAPLING_NULLIFIERS_SHA256 at
+# startup. The two digests must be one value.
+pin=$(tr -d ' \n\r\t' < hub/deploy/SAPLING_NULLIFIERS_SHA256)
+add=$(grep -oE 'ADD --checksum=sha256:[0-9a-f]{64}' hub/deploy/Containerfile \
+	| grep -oE '[0-9a-f]{64}' || true)
+if [ -n "$add" ] && [ "$add" = "$pin" ]; then
+	pass "PIN the Containerfile ADD digest equals hub/deploy/SAPLING_NULLIFIERS_SHA256"
+else
+	fail "PIN the Containerfile ADD digest differs from hub/deploy/SAPLING_NULLIFIERS_SHA256" \
+		"ADD:  ${add:-<none>}" \
+		"pin:  $pin" \
+		"The build fetches one file, and the binary accepts another."
+fi
+
 # ---------------------------------------------------------------- M4
 # The auditor recipe must name the checks that exist and require all three PCRs.
 recipe_ok=1

@@ -144,6 +144,21 @@ FROM scratch AS export
 COPY --from=builder /usr/local/bin/zero-indexer-hub /zero-indexer-hub
 
 ############################################################
+# Pinned Sapling nullifiers
+############################################################
+# The Sapling spend nullifiers of mainnet blocks 419,200 to 3,428,142, as sorted
+# 16-byte prefixes. The hub loads this file at startup and checks its SHA-256
+# against hub/deploy/SAPLING_NULLIFIERS_SHA256, which compiles into the binary.
+# The digest below must equal that pin file; guards.sh checks it.
+# hub/deploy/sapling-nullifiers.sh rebuilds the file from an indexer.
+# The export stage reads nothing from this stage, so the binary build stays
+# independent of this fetch.
+FROM scratch AS sapling-nullifiers
+ADD --checksum=sha256:a377cdc22c6157f3cccbc152253df795ecb90078a36b037a41beae95e53129d1 \
+    https://github.com/ShieldedLabs/zero-indexer/releases/download/pinned-sapling-nullifiers-v1/sapling-nullifiers.bin \
+    /sapling-nullifiers.bin
+
+############################################################
 # Runtime
 ############################################################
 FROM busybox AS runtime
@@ -182,6 +197,7 @@ RUN awk '/^(emSign ECC Root CA - G3|AAA Certificate Services)$/ { skip = 1 } \
 # Copy THROUGH the export stage, so the bytes an auditor hashes and the bytes
 # that ship are provably the same file.
 COPY --from=export /zero-indexer-hub /zero-indexer-hub
+COPY --from=sapling-nullifiers /sapling-nullifiers.bin /sapling-nullifiers.bin
 
 # Configuration is ZIH_LISTEN plus at least one ZIH_NODES entry (comma-separated
 # host:port), with optional ZIH_NODE_USER / ZIH_NODE_PASSWORD. The listen default
