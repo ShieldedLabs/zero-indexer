@@ -616,8 +616,7 @@ impl Inner {
             });
         }
         // Before the holders: a burned batch stays in flight until its guard
-        // drops. A demoted candidate has bundle keys, and its bytes may have
-        // been burned as a keyless entry, so both are read.
+        // drops. The payload hash and each bundle key are read.
         let burned = self.burned.contains(key)
             || inspected
                 .bundle_keys
@@ -639,8 +638,7 @@ impl Inner {
         }
         // Another verified transaction that spends the same note: a re-proof
         // has a new bundle key and the same nullifier. Only a candidate whose
-        // proofs the hub verifies next is checked. A demoted candidate is free
-        // to send, so a check on it would be an oracle for held notes.
+        // proofs the hub verifies next is checked.
         if inspected.needs_proof()
             && self.spends_held_note(
                 inspected
@@ -923,7 +921,7 @@ impl Queue {
 
         // A parse failure is never a refusal (REVIEW #5): such a payload is
         // admitted with no txid and no expiry, in the unverified lane.
-        let mut inspected = admission::inspect(tx_bytes);
+        let inspected = admission::inspect(tx_bytes);
 
         // A copy of a mined transaction: its proofs verify, and it can never be
         // mined again. Checked before the queue's lock, and before any proof,
@@ -936,14 +934,6 @@ impl Queue {
                 .any_sapling_revealed(&inspected.sapling_nullifiers, tip)
         {
             return Admission::Refused(Refusal::Rejected);
-        }
-
-        // Fail closed for Sapling: an old Sapling proof still verifies, so a
-        // Sapling candidate gets a proven slot only while enough views hold
-        // the Sapling nullifiers from Sapling activation. After the refusal
-        // above, so a mined Orchard nullifier is refused either way.
-        if inspected.has_sapling() && !self.revealed.sapling_check_on(tip) {
-            inspected.demote();
         }
 
         let key: [u8; 32] = Sha256::digest(tx_bytes).into();
@@ -1774,20 +1764,13 @@ mod tests {
     /// The bundle of [`SAPLING_TO_IRONWOOD`] with new signatures.
     const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] = admission::tests::SAPLING_TO_IRONWOOD_RESIGNED;
 
-    /// Live views at 100 for `endpoints` indexers, with no Sapling backfill.
+    /// Live views at 100 for `endpoints` indexers.
     fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
         let revealed = Arc::new(ChainNullifiers::new(endpoints));
         for endpoint in 0..endpoints {
             revealed.record(endpoint, 1, 100, vec![(1, mined.to_vec())]);
         }
         revealed
-    }
-
-    /// Complete the Sapling backfill of every view, with `mined` in it.
-    fn backfill(revealed: &ChainNullifiers, endpoints: usize, mined: &[[u8; 32]]) {
-        for endpoint in 0..endpoints {
-            revealed.record_backfill(endpoint, 0, 1, vec![(0, mined.to_vec())]);
-        }
     }
 
     /// `tx`'s bundles with the Sapling bundle of `sapling` added. The
@@ -1815,55 +1798,26 @@ mod tests {
     }
 
     #[test]
-    fn a_sapling_candidate_is_unverified_until_the_backfill_completes() {
-        let revealed = live_views(2, &[]);
-        let q = Queue::watching(revealed.clone());
-        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
-        assert_eq!(out[0].lane, Lane::Unverified);
-        assert!(out[0].bundle_keys.is_empty());
-
-        backfill(&revealed, 2, &[]);
-        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
-        assert_eq!(out[0].lane, Lane::Proven);
-        assert_eq!(out[0].bundle_keys.len(), 1);
-    }
-
-    #[test]
-    fn a_demoted_sapling_candidate_burns_no_bundle_key() {
-        let revealed = live_views(2, &[]);
-        let q = Queue::watching(revealed.clone());
-        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
-        let judged = q.drain_shuffled();
-        assert_eq!(judged[0].lane, Lane::Unverified);
-        q.burn(&judged);
-
-        backfill(&revealed, 2, &[]);
-        assert!(
-            admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
-            "the burn of the unverified entry left its proofs usable"
-        );
-        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
-    }
-
-    #[test]
-    fn an_orchard_candidate_is_unaffected_by_a_pending_backfill() {
-        let mined = admission::inspect(PROVEN_B).orchard_nullifiers;
-        let q = Queue::watching(live_views(2, &mined));
-        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
-        assert_eq!(
-            q.admit(PROVEN_B, 100, N, MARGIN),
-            Admission::Refused(Refusal::Rejected)
-        );
-    }
-
-    #[test]
-    fn a_queue_without_views_keeps_sapling_unverified() {
+    fn a_queue_without_views_admits_sapling_as_proven() {
         let q = Queue::new();
         assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
-        assert_eq!(q.drain_shuffled()[0].lane, Lane::Unverified);
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
+    }
+
+    #[test]
+    fn a_re_signed_pre_nu6_3_sapling_bundle_is_refused_by_the_pinned_file() {
+        use crate::spent::{encode_pinned, load_pinned};
+        let mined = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
+        assert!(!mined.is_empty());
+        let bytes = encode_pinned(mined);
+        let pinned = load_pinned(&bytes, &hex::encode(Sha256::digest(&bytes))).unwrap();
+        let q = Queue::watching(Arc::new(ChainNullifiers::new(2).with_pinned(pinned)));
+        assert_eq!(
+            q.admit(SAPLING_TO_IRONWOOD_RESIGNED, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+        assert!(admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)));
+        assert_eq!(q.drain_shuffled()[0].lane, Lane::Proven);
     }
 
     #[test]
@@ -1871,31 +1825,16 @@ mod tests {
         let mined = admission::inspect(SAPLING_TO_SAPLING).sapling_nullifiers;
         let revealed = live_views(2, &[]);
         let q = Queue::watching(revealed.clone());
-        revealed.record_backfill(0, 0, 1, vec![(0, mined.clone())]);
-        revealed.record_backfill(1, 0, 1, vec![]);
+        revealed.record(0, 1, 100, vec![(1, mined.clone())]);
         assert!(
             admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
             "one indexer alone decides nothing"
         );
         let _ = q.drain_shuffled();
 
-        revealed.record_backfill(1, 0, 1, vec![(0, mined)]);
+        revealed.record(1, 1, 100, vec![(1, mined)]);
         assert_eq!(
             q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN),
-            Admission::Refused(Refusal::Rejected)
-        );
-    }
-
-    #[test]
-    fn a_mined_orchard_nullifier_is_refused_while_sapling_is_not_ready() {
-        let both = with_sapling_of(V6_ORCHARD_ONLY, SAPLING_TO_SAPLING);
-        let mined = admission::inspect(&both).orchard_nullifiers;
-        assert!(!mined.is_empty());
-        let revealed = live_views(2, &mined);
-        assert!(!revealed.sapling_check_on(100));
-        let q = Queue::watching(revealed);
-        assert_eq!(
-            q.admit(&both, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)
         );
     }
@@ -1910,44 +1849,21 @@ mod tests {
         assert_eq!(
             q.admit(&attached, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected),
-            "the Sapling check is off, and the burned Orchard key still refuses"
+            "the burned Orchard key still refuses"
         );
     }
 
     #[test]
-    fn a_burned_sapling_bundle_re_signed_is_refused_while_the_check_is_off() {
-        let revealed = live_views(2, &[]);
-        backfill(&revealed, 2, &[]);
-        let q = Queue::watching(revealed.clone());
+    fn a_burned_sapling_bundle_re_signed_is_refused() {
+        let q = Queue::watching(live_views(2, &[]));
         assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
         let judged = q.drain_shuffled();
         assert_eq!(judged[0].lane, Lane::Proven);
         q.burn(&judged);
-        // A view falls behind, so the Sapling check turns off.
-        revealed.record(1, 1, 100 - crate::spent::RESYNC_DEPTH - 1, vec![]);
-        assert!(!revealed.sapling_check_on(100));
         assert_ne!(SAPLING_TO_IRONWOOD, SAPLING_TO_IRONWOOD_RESIGNED);
         assert_eq!(
             q.admit(SAPLING_TO_IRONWOOD_RESIGNED, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)
-        );
-    }
-
-    #[test]
-    fn a_proven_candidate_is_refused_by_a_burned_payload_hash() {
-        let revealed = live_views(2, &[]);
-        let q = Queue::watching(revealed.clone());
-        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
-        let judged = q.drain_shuffled();
-        assert!(judged[0].bundle_keys.is_empty());
-        // A keyless entry burns by its payload hash only.
-        q.burn_anchor(&judged);
-
-        backfill(&revealed, 2, &[]);
-        assert_eq!(
-            q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN),
-            Admission::Refused(Refusal::Rejected),
-            "the same bytes, now proven, are refused by their payload hash"
         );
     }
 
@@ -2030,13 +1946,6 @@ mod tests {
         }
     }
 
-    /// A queue whose Sapling check is on.
-    fn sapling_ready() -> Queue {
-        let revealed = live_views(2, &[]);
-        backfill(&revealed, 2, &[]);
-        Queue::watching(revealed)
-    }
-
     #[test]
     fn a_second_spend_of_a_held_orchard_note_is_refused() {
         let q = Queue::new();
@@ -2051,7 +1960,7 @@ mod tests {
 
     #[test]
     fn a_second_spend_of_a_held_sapling_note_is_refused() {
-        let q = sapling_ready();
+        let q = Queue::new();
         let spent = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
         q.lock().insert(note_holder(spent));
         assert_eq!(
@@ -2062,7 +1971,7 @@ mod tests {
 
     #[test]
     fn a_second_spend_of_a_held_ironwood_note_is_refused() {
-        let q = sapling_ready();
+        let q = Queue::new();
         let spent = admission::inspect(IRONWOOD_TO_SAPLING).ironwood_nullifiers;
         q.lock().insert(note_holder(spent));
         assert_eq!(
@@ -2088,42 +1997,6 @@ mod tests {
             q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)
         );
-    }
-
-    #[test]
-    fn a_demoted_candidate_stores_no_nullifier() {
-        let revealed = live_views(2, &[]);
-        let q = Queue::watching(revealed.clone());
-        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
-        {
-            let inner = q.lock();
-            assert!(inner.nullifiers.is_empty());
-            assert!(inner
-                .entries
-                .values()
-                .all(|entry| entry.nullifiers.is_empty()));
-        }
-        backfill(&revealed, 2, &[]);
-        assert!(admitted(q.admit(
-            SAPLING_TO_IRONWOOD_RESIGNED,
-            100,
-            N,
-            MARGIN
-        )));
-        let mut lanes: Vec<Lane> = q.drain_shuffled().iter().map(|entry| entry.lane).collect();
-        lanes.sort_by_key(|lane| *lane as u8);
-        assert_eq!(lanes, [Lane::Proven, Lane::Unverified]);
-    }
-
-    #[test]
-    fn a_demoted_candidate_skips_the_nullifier_check() {
-        let q = Queue::watching(live_views(2, &[]));
-        let spent = admission::inspect(SAPLING_TO_IRONWOOD).sapling_nullifiers;
-        q.lock().insert(note_holder(spent));
-        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
-        let mut lanes: Vec<Lane> = q.drain_shuffled().iter().map(|entry| entry.lane).collect();
-        lanes.sort_by_key(|lane| *lane as u8);
-        assert_eq!(lanes, [Lane::Proven, Lane::Unverified]);
     }
 
     #[test]

@@ -22,13 +22,16 @@
 //! on its own task, and reads no higher than the tracked tip plus
 //! [`RESYNC_DEPTH`]. The live read asks for the Sapling and Orchard pools.
 //!
-//! **Sapling backfill.** The Sapling verifying keys are unchanged since Sapling
-//! activation, so a mined Sapling bundle from any year, re-signed into a new
-//! transaction, still verifies, and only its old nullifiers refuse it. A second
-//! task per indexer therefore reads the Sapling nullifiers from Sapling
-//! activation up to NU6.3 once, into the view's `backfill`. A Sapling candidate counts as checked only when
-//! enough views are [`View::is_sapling_ready`]; until then the queue puts it in
-//! the unverified lane.
+//! **Pinned Sapling nullifiers.** The Sapling verifying keys are unchanged
+//! since Sapling activation, so a mined Sapling bundle from any year, re-signed
+//! into a new transaction, still verifies, and only its old nullifiers refuse
+//! it. The range from Sapling activation to NU6.3 is frozen. The hub image
+//! therefore carries its Sapling nullifiers as one file, [`PINNED_SAPLING_PATH`],
+//! pinned by [`PINNED_SAPLING_SHA256`]. On mainnet the hub loads it at startup
+//! with [`load_pinned`], and refuses to start when the file is missing or its
+//! hash differs. A nullifier in the file refuses a Sapling candidate with no
+//! quorum, because the build pins the file and no indexer takes part in it.
+//! On testnet and regtest the pinned set is empty.
 //!
 //! Admission does not wait for the first read. The check is on when at least
 //! `min(2, configured endpoints)` views are current. A full view and a view
@@ -93,14 +96,10 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// four years at that rate, and bounds what a hostile indexer can make the
 /// enclave hold: about 150 MB at the cap, 9 MB today.
 ///
-/// The live Sapling and Orchard nullifiers and the Sapling backfill all count
-/// toward it. A view that reaches it stops recording and abstains. The check refuses
-/// only while at least `min(2, configured endpoints)` views are not full and
-/// current. The hub logs a full view at error, once.
-///
-/// A full live scan clears when a reorg retreats it. A full Sapling backfill
-/// stays until the process restarts. With 2 endpoints, one such view turns
-/// off the Orchard and the Sapling checks until a restart.
+/// The live Sapling and Orchard nullifiers count toward it. A view that reaches
+/// it stops recording and abstains. The check refuses only while at least
+/// `min(2, configured endpoints)` views are not full and current. The hub logs
+/// a full view at error, once. A full view clears when a reorg retreats it.
 pub const MAX_NULLIFIERS_PER_INDEXER: usize = 1 << 22;
 
 /// A nullifier as a view holds it: its first 16 bytes. Half the memory of the
@@ -128,24 +127,65 @@ pub fn encode_pinned(nullifiers: impl IntoIterator<Item = [u8; 32]>) -> Vec<u8> 
     held.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
+/// Where the hub image carries the pinned Sapling nullifier file.
+pub const PINNED_SAPLING_PATH: &str = "/sapling-nullifiers.bin";
+
+/// The SHA-256 of the pinned Sapling nullifier file, as lowercase hex. The
+/// Containerfile fetches the file with the same digest.
+pub const PINNED_SAPLING_SHA256: &str = include_str!("../deploy/SAPLING_NULLIFIERS_SHA256");
+
+/// The Sapling nullifiers from Sapling activation to NU6.3, in the [`Held`]
+/// form, strictly ascending. Empty by default.
+#[derive(Default)]
+pub struct PinnedSapling(Box<[Held]>);
+
+impl PinnedSapling {
+    pub fn contains(&self, nullifier: &[u8; 32]) -> bool {
+        self.0.binary_search(&held(nullifier)).is_ok()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Read a pinned nullifier file that [`encode_pinned`] wrote. Refuses bytes
+/// whose SHA-256 differs from `sha256_hex`, a length that is not a multiple of
+/// 16, and values that are not strictly ascending.
+pub fn load_pinned(bytes: &[u8], sha256_hex: &str) -> Result<PinnedSapling, String> {
+    use sha2::{Digest, Sha256};
+
+    let got = hex::encode(Sha256::digest(bytes));
+    let want = sha256_hex.trim();
+    if got != want {
+        return Err(format!("pinned file SHA-256 is {got}, the pin is {want}"));
+    }
+    let (entries, remainder) = bytes.as_chunks::<16>();
+    if !remainder.is_empty() {
+        return Err(format!(
+            "pinned file length {} is not a multiple of 16",
+            bytes.len()
+        ));
+    }
+    let held: Box<[Held]> = entries.iter().copied().map(Held::from_le_bytes).collect();
+    if held.windows(2).any(|pair| pair[0] >= pair[1]) {
+        return Err("pinned file values are not strictly ascending".to_string());
+    }
+    Ok(PinnedSapling(held))
+}
+
 /// The first height whose Orchard proofs verify under the hub's key, and the
-/// start of the live read. The Sapling backfill reads the blocks below it.
+/// start of the live read. The pinned Sapling file holds the blocks below it.
 pub fn sync_from(network: Network) -> u32 {
     match network {
         Network::Mainnet => activation_heights::mainnet::NU6_3.0,
         Network::Testnet => activation_heights::testnet::NU6_3.0,
         // A regtest chain is short, and its upgrades activate where its config
         // says, so it is read from the start.
-        Network::Regtest => 1,
-    }
-}
-
-/// The first height of the Sapling backfill: Sapling activation.
-pub fn sapling_backfill_from(network: Network) -> u32 {
-    match network {
-        Network::Mainnet => activation_heights::mainnet::SAPLING.0,
-        Network::Testnet => activation_heights::testnet::SAPLING.0,
-        // `sync_from` reads a regtest chain from 1, so the backfill is empty.
         Network::Regtest => 1,
     }
 }
@@ -186,7 +226,7 @@ impl Scan {
 }
 
 /// One indexer's account of the chain's Orchard and Sapling nullifiers: the
-/// live range from [`sync_from`], and the Sapling backfill below it.
+/// live range from [`sync_from`].
 #[derive(Default)]
 struct View {
     /// The Sapling and Orchard nullifiers from [`sync_from`].
@@ -199,17 +239,12 @@ struct View {
     /// failed, or fell back, holds what it saw before and may hold a block a
     /// reorg has since taken back.
     fresh: bool,
-    /// The Sapling nullifiers below [`sync_from`]. A reorg cannot reach these
-    /// blocks, so nothing replaces them, and a retreat keeps them.
-    backfill: Scan,
-    /// The first height above the backfill. `None` before its first read.
-    backfill_until: Option<u32>,
 }
 
 impl View {
-    /// Whether either scan dropped nullifiers at the cap.
+    /// Whether the live scan dropped nullifiers at the cap.
     fn full(&self) -> bool {
-        self.live.full || self.backfill.full
+        self.live.full
     }
 
     /// Current at `tip`: within [`RESYNC_DEPTH`] of it, last read
@@ -223,32 +258,14 @@ impl View {
                 .is_some_and(|synced| synced >= tip.saturating_sub(RESYNC_DEPTH))
     }
 
-    /// Whether the backfill read its last block.
-    fn sapling_backfilled(&self) -> bool {
-        self.backfill
-            .to
-            .zip(self.backfill_until)
-            .is_some_and(|(to, until)| to.saturating_add(1) >= until)
-    }
-
-    /// Current at `tip`, with the Sapling backfill complete.
-    fn is_sapling_ready(&self, tip: u32) -> bool {
-        self.sapling_backfilled() && self.is_current(tip)
-    }
-
-    /// Whether the view holds `nullifier`, in the live range or the backfill.
+    /// Whether the view holds `nullifier` in the live range.
     fn holds(&self, nullifier: &Held) -> bool {
-        self.live.nullifiers.contains(nullifier) || self.backfill.nullifiers.contains(nullifier)
+        self.live.nullifiers.contains(nullifier)
     }
 
     /// Whether `more` nullifiers would take the view past the cap.
     fn over_cap(&self, more: usize) -> bool {
-        self.live
-            .nullifiers
-            .len()
-            .saturating_add(self.backfill.nullifiers.len())
-            .saturating_add(more)
-            > MAX_NULLIFIERS_PER_INDEXER
+        self.live.nullifiers.len().saturating_add(more) > MAX_NULLIFIERS_PER_INDEXER
     }
 
     /// Replace everything held from `start` up with `blocks`, read for
@@ -286,24 +303,6 @@ impl View {
             .split_off(&end.saturating_sub(RESYNC_DEPTH).saturating_add(1));
         self.full() && !was_full
     }
-
-    /// Add the Sapling backfill's `blocks`, read up to `end`, out of a
-    /// backfill that stops below `until`.
-    ///
-    /// Returns whether this read made the view full.
-    fn add_backfill(&mut self, end: u32, until: u32, blocks: Vec<(u32, Vec<[u8; 32]>)>) -> bool {
-        let was_full = self.full();
-        for (_, nullifiers) in blocks {
-            if self.full() || self.over_cap(nullifiers.len()) {
-                self.backfill.full = true;
-                continue;
-            }
-            self.backfill.nullifiers.extend(nullifiers.iter().map(held));
-        }
-        self.backfill.to = Some(end);
-        self.backfill_until = Some(until);
-        self.full() && !was_full
-    }
 }
 
 /// Whether the nullifier check is refusing copies, and why it is not.
@@ -327,6 +326,9 @@ impl NullifierCheck {
 pub struct ChainNullifiers {
     /// One per endpoint, in [`ChainClient::endpoints`] order.
     views: Vec<Mutex<View>>,
+    /// The Sapling nullifiers below [`sync_from`]. Empty unless
+    /// [`Self::with_pinned`] sets them.
+    pinned: PinnedSapling,
 }
 
 impl ChainNullifiers {
@@ -335,7 +337,13 @@ impl ChainNullifiers {
             views: (0..endpoints)
                 .map(|_| Mutex::new(View::default()))
                 .collect(),
+            pinned: PinnedSapling::default(),
         }
+    }
+
+    /// Refuse a Sapling candidate whose nullifier is in `pinned`.
+    pub fn with_pinned(self, pinned: PinnedSapling) -> Self {
+        Self { pinned, ..self }
     }
 
     fn view(&self, endpoint: usize) -> Option<MutexGuard<'_, View>> {
@@ -364,17 +372,6 @@ impl ChainNullifiers {
     /// voting view must contain the candidate. Fewer voting views, or no views,
     /// returns false.
     pub fn any_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
-        self.revealed_in(nullifiers, |view| view.is_current(tip))
-    }
-
-    /// [`Self::any_revealed`] for Sapling nullifiers: only views that are
-    /// [`View::is_sapling_ready`] vote.
-    pub fn any_sapling_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
-        self.revealed_in(nullifiers, |view| view.is_sapling_ready(tip))
-    }
-
-    /// The unanimity rule over the views that `votes` admits.
-    fn revealed_in(&self, nullifiers: &[[u8; 32]], votes: impl Fn(&View) -> bool) -> bool {
         if self.views.is_empty() {
             return false;
         }
@@ -382,7 +379,7 @@ impl ChainNullifiers {
         let mut candidates: Vec<Held> = nullifiers.iter().map(held).collect();
         let mut voting = 0usize;
         for view in &views {
-            if !votes(view) {
+            if !view.is_current(tip) {
                 continue;
             }
             voting += 1;
@@ -392,6 +389,15 @@ impl ChainNullifiers {
             }
         }
         voting >= voters_required(views.len())
+    }
+
+    /// [`Self::any_revealed`] for Sapling nullifiers, or true when the pinned
+    /// set holds one of them. The pinned set needs no quorum.
+    pub fn any_sapling_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
+        nullifiers
+            .iter()
+            .any(|nullifier| self.pinned.contains(nullifier))
+            || self.any_revealed(nullifiers, tip)
     }
 
     /// On, or `Quorum` when fewer than `min(2, configured endpoints)` views
@@ -416,76 +422,6 @@ impl ChainNullifiers {
             .count()
     }
 
-    /// Whether the Sapling check is on: at least `min(2, configured endpoints)`
-    /// views are [`View::is_sapling_ready`]. False with no views.
-    pub fn sapling_check_on(&self, tip: u32) -> bool {
-        !self.views.is_empty() && self.sapling_ready(tip) >= voters_required(self.views.len())
-    }
-
-    /// How many views are [`View::is_sapling_ready`] at `tip`.
-    fn sapling_ready(&self, tip: u32) -> usize {
-        self.locked()
-            .iter()
-            .filter(|view| view.is_sapling_ready(tip))
-            .count()
-    }
-
-    /// Record the Sapling backfill that `endpoint` reported for blocks up to
-    /// `end`, out of a backfill that stops below `until`. Returns whether this
-    /// read made its view full.
-    pub fn record_backfill(
-        &self,
-        endpoint: usize,
-        end: u32,
-        until: u32,
-        blocks: Vec<(u32, Vec<[u8; 32]>)>,
-    ) -> bool {
-        self.view(endpoint)
-            .is_some_and(|mut view| view.add_backfill(end, until, blocks))
-    }
-
-    /// Whether `endpoint`'s backfill over `from..until` is complete. An empty
-    /// range is complete at once.
-    pub fn sapling_backfill_done(&self, endpoint: usize, from: u32, until: u32) -> bool {
-        self.view(endpoint).is_some_and(|mut view| {
-            if from >= until && view.backfill.to.is_none() {
-                // Nothing to read: the backfill reached the height below `until`.
-                view.backfill.to = Some(until.saturating_sub(1));
-                view.backfill_until = Some(until);
-            }
-            view.sapling_backfilled()
-        })
-    }
-
-    /// Whether each indexer's Sapling backfill is complete, for the log.
-    pub fn sapling_backfilled(&self) -> Vec<bool> {
-        (0..self.views.len())
-            .map(|endpoint| {
-                self.view(endpoint)
-                    .is_some_and(|view| view.sapling_backfilled())
-            })
-            .collect()
-    }
-
-    /// Where `endpoint`'s next backfill read starts.
-    fn backfill_resume_from(&self, endpoint: usize, from: u32) -> u32 {
-        self.view(endpoint)
-            .and_then(|view| view.backfill.to)
-            .map_or(from, |done| done.saturating_add(1).max(from))
-    }
-
-    fn backfill_chunk(&self, endpoint: usize) -> u32 {
-        self.view(endpoint)
-            .map_or(SYNC_CHUNK_BLOCKS, |view| view.backfill.chunk)
-    }
-
-    /// [`Self::adapt_chunk`] for the backfill's chunk.
-    fn adapt_backfill_chunk(&self, endpoint: usize, read_ok: bool) {
-        if let Some(mut view) = self.view(endpoint) {
-            view.backfill.adapt_chunk(read_ok);
-        }
-    }
-
     /// Record what `endpoint` reported for `start..=end`, replacing whatever it
     /// reported there before. Returns whether this read made its view full.
     pub fn record(
@@ -503,8 +439,7 @@ impl ChainNullifiers {
     /// view already read. Blocks that deep have left `by_height`, so no read
     /// can replace them, and their nullifiers may be a reorg's orphans. The
     /// view's live range is then emptied, and the next round re-reads it from
-    /// `from`; until that read is current it refuses nothing. The Sapling
-    /// backfill lies below `from`, where a reorg cannot reach, so it is kept.
+    /// `from`; until that read is current it refuses nothing.
     fn retreated(&self, endpoint: usize, from: u32, tip: u32) -> bool {
         let synced = self.view(endpoint).and_then(|view| view.live.to);
         let retreated = synced.is_some() && self.resume_from(endpoint, from) > tip;
@@ -541,17 +476,12 @@ impl ChainNullifiers {
         }
     }
 
-    /// How many nullifiers each indexer's view holds, live range and backfill,
-    /// for the operator's log.
+    /// How many nullifiers each indexer's view holds, for the operator's log.
     pub fn held(&self) -> Vec<usize> {
         (0..self.views.len())
             .map(|endpoint| {
-                self.view(endpoint).map_or(0, |view| {
-                    view.live
-                        .nullifiers
-                        .len()
-                        .saturating_add(view.backfill.nullifiers.len())
-                })
+                self.view(endpoint)
+                    .map_or(0, |view| view.live.nullifiers.len())
             })
             .collect()
     }
@@ -659,63 +589,11 @@ async fn sync_endpoint(
     true
 }
 
-/// Read one chunk of `endpoint`'s Sapling backfill over `from..until`.
-/// Returns false when the read failed; the next call resumes at the same
-/// height with half the blocks. Does nothing once the backfill is complete.
-pub async fn backfill_once(
-    spent: &ChainNullifiers,
-    chain: &ChainClient,
-    endpoint: usize,
-    from: u32,
-    until: u32,
-) -> bool {
-    if spent.sapling_backfill_done(endpoint, from, until) {
-        return true;
-    }
-    let Some(addr) = chain.endpoints().get(endpoint).copied() else {
-        return false;
-    };
-    let start = spent.backfill_resume_from(endpoint, from);
-    let end = start
-        .saturating_add(spent.backfill_chunk(endpoint).saturating_sub(1))
-        .min(until.saturating_sub(1));
-    match chain
-        .nullifiers(addr, start, end, &[PoolType::Sapling])
-        .await
-    {
-        Ok(blocks) => {
-            if spent.record_backfill(endpoint, end, until, blocks) {
-                tracing::error!(
-                    %addr,
-                    cap = MAX_NULLIFIERS_PER_INDEXER,
-                    height = end,
-                    "nullifier set full for this indexer; this view abstains"
-                );
-            }
-            spent.adapt_backfill_chunk(endpoint, true);
-            true
-        }
-        Err(err) => {
-            spent.adapt_backfill_chunk(endpoint, false);
-            tracing::warn!(
-                %addr,
-                start,
-                end,
-                next_chunk = spent.backfill_chunk(endpoint),
-                reason = %err,
-                "Sapling backfill: read failed"
-            );
-            false
-        }
-    }
-}
-
 /// The pools the live range reads.
 const LIVE_POOLS: &[PoolType] = &[PoolType::Sapling, PoolType::Orchard];
 
-/// Keep the set current for the life of the process: one live task and one
-/// backfill task per indexer, and this one logging whether each check is on,
-/// at each change.
+/// Keep the set current for the life of the process: one task per indexer,
+/// and this one logging whether the check is on, at each change.
 pub async fn run(
     spent: Arc<ChainNullifiers>,
     chain: Arc<ChainClient>,
@@ -723,7 +601,6 @@ pub async fn run(
     network: Network,
 ) {
     let from = sync_from(network);
-    let backfill_from = sapling_backfill_from(network);
     for (endpoint, addr) in chain.endpoints().iter().copied().enumerate() {
         tokio::spawn(sync_forever(
             spent.clone(),
@@ -733,45 +610,13 @@ pub async fn run(
             addr,
             from,
         ));
-        tokio::spawn(backfill_forever(
-            spent.clone(),
-            chain.clone(),
-            endpoint,
-            backfill_from,
-            from,
-        ));
     }
 
     let started = Instant::now();
     let mut state: Option<NullifierCheck> = None;
-    let mut sapling_state: Option<NullifierCheck> = None;
     loop {
         let observed = tip.observed_height();
         if observed > 0 {
-            let sapling_now = if spent.sapling_check_on(observed) {
-                NullifierCheck::On
-            } else {
-                NullifierCheck::Quorum
-            };
-            if sapling_state != Some(sapling_now) {
-                sapling_state = Some(sapling_now);
-                if let Some(reason) = sapling_now.reason() {
-                    tracing::warn!(
-                        ready = spent.sapling_ready(observed),
-                        indexers = spent.views.len(),
-                        tip = observed,
-                        reason,
-                        backfilled = ?spent.sapling_backfilled(),
-                        "Sapling check is off; Sapling candidates enter the unverified lane"
-                    );
-                } else {
-                    tracing::info!(
-                        held = ?spent.held(),
-                        elapsed_s = started.elapsed().as_secs(),
-                        "Sapling check is on; copies of mined Sapling transactions are refused"
-                    );
-                }
-            }
             let current = spent.current(observed);
             let now = spent.nullifier_check(observed);
             if state != Some(now) {
@@ -781,7 +626,7 @@ pub async fn run(
                         synced_to = ?spent.synced_to(),
                         held = ?spent.held(),
                         elapsed_s = started.elapsed().as_secs(),
-                        "nullifier set synced; copies of mined Orchard transactions are refused"
+                        "nullifier set synced; copies of mined Orchard and Sapling transactions are refused"
                     );
                 } else if let Some(reason) = now.reason() {
                     tracing::warn!(
@@ -797,38 +642,6 @@ pub async fn run(
             }
         }
         tokio::time::sleep(SYNC_INTERVAL).await;
-    }
-}
-
-/// One indexer's Sapling backfill over `from..until`, for the life of the
-/// process. A failed read waits [`SYNC_INTERVAL`] and resumes at its cursor.
-/// Once complete, it checks the flag every [`SYNC_INTERVAL`].
-async fn backfill_forever(
-    spent: Arc<ChainNullifiers>,
-    chain: Arc<ChainClient>,
-    endpoint: usize,
-    from: u32,
-    until: u32,
-) {
-    let addr = chain.endpoints().get(endpoint).copied();
-    loop {
-        if spent.sapling_backfill_done(endpoint, from, until) {
-            tokio::time::sleep(SYNC_INTERVAL).await;
-            continue;
-        }
-        let started = Instant::now();
-        while !spent.sapling_backfill_done(endpoint, from, until) {
-            if !backfill_once(&spent, &chain, endpoint, from, until).await {
-                tokio::time::sleep(SYNC_INTERVAL).await;
-            }
-        }
-        tracing::info!(
-            addr = ?addr,
-            from,
-            to = until.saturating_sub(1),
-            elapsed_s = started.elapsed().as_secs(),
-            "Sapling backfill complete for this indexer"
-        );
     }
 }
 
@@ -1142,107 +955,68 @@ mod tests {
     }
 
     #[test]
-    fn the_sapling_backfill_starts_at_sapling_activation() {
-        assert_eq!(sapling_backfill_from(Network::Mainnet), 419_200);
-        assert_eq!(sapling_backfill_from(Network::Testnet), 280_000);
-        assert_eq!(sapling_backfill_from(Network::Regtest), 1);
-    }
-
-    #[test]
-    fn a_backfill_sets_sapling_ready_only_when_done_and_current() {
-        let set = ChainNullifiers::new(1);
-        set.record_backfill(0, 19, 50, vec![(15, vec![nf(7)])]);
-        set.record(0, 50, 100, vec![]);
-        assert!(set.any_revealed(&[nf(7)], 100), "the backfill is read");
-        assert!(!set.sapling_check_on(100), "the backfill is not done");
-        assert!(!set.any_sapling_revealed(&[nf(7)], 100));
-
-        set.record_backfill(0, 49, 50, vec![]);
-        assert_eq!(set.sapling_backfilled(), vec![true]);
-        assert!(set.sapling_check_on(100));
-        assert!(set.any_sapling_revealed(&[nf(7)], 100));
-        assert!(
-            !set.sapling_check_on(100 + RESYNC_DEPTH + 1),
-            "the live view must be current too"
-        );
-    }
-
-    #[test]
-    fn a_backfill_is_kept_when_the_live_range_re_reads_the_reorg_window() {
-        let set = ChainNullifiers::new(1);
-        set.record_backfill(0, 49, 50, vec![(15, vec![nf(7)])]);
-        set.record(0, 50, 100, vec![(95, vec![nf(1)])]);
-        set.record(0, 91, 101, vec![]);
-        assert!(set.any_sapling_revealed(&[nf(7)], 101));
-        assert!(!set.any_sapling_revealed(&[nf(1)], 101));
-    }
-
-    #[test]
-    fn a_retreat_keeps_the_backfill() {
-        let set = ChainNullifiers::new(1);
-        set.record_backfill(0, 49, 50, vec![(15, vec![nf(7)])]);
+    fn a_retreat_keeps_the_pinned_set() {
+        let set = ChainNullifiers::new(1).with_pinned(pinned(&[nf(7)]));
         set.record(0, 50, 1000, vec![]);
         assert!(set.retreated(0, 50, 900));
-        assert!(!set.sapling_check_on(900), "the live view is gone");
-        assert_eq!(set.sapling_backfilled(), vec![true]);
-        set.record(0, 50, 900, vec![]);
         assert!(set.any_sapling_revealed(&[nf(7)], 900));
     }
 
-    #[test]
-    fn a_backfill_counts_toward_the_cap() {
-        let set = ChainNullifiers::new(1);
-        let flood: Vec<[u8; 32]> = (0..MAX_NULLIFIERS_PER_INDEXER as u32)
-            .map(|i| {
-                let mut nullifier = [0; 32];
-                nullifier[..4].copy_from_slice(&i.to_le_bytes());
-                nullifier
-            })
-            .collect();
-        assert!(!set.record_backfill(0, 1, 50, vec![(1, flood)]));
-        assert!(set.record(0, 50, 50, vec![(50, vec![nf(0xff)])]), "full");
-        assert!(!set.sapling_check_on(50));
-        assert!(!set.any_revealed(&[nf(0xff)], 50), "a full view abstains");
+    fn pinned(nullifiers: &[[u8; 32]]) -> PinnedSapling {
+        let bytes = encode_pinned(nullifiers.iter().copied());
+        load_pinned(&bytes, &sha(&bytes)).unwrap()
+    }
+
+    fn sha(bytes: &[u8]) -> String {
+        hex::encode(<sha2::Sha256 as sha2::Digest>::digest(bytes))
     }
 
     #[test]
-    fn a_backfill_cut_at_the_cap_stays_not_ready_after_a_retreat() {
-        let set = ChainNullifiers::new(1);
-        let flood: Vec<[u8; 32]> = (0..=MAX_NULLIFIERS_PER_INDEXER as u32)
-            .map(|i| {
-                let mut nullifier = [0; 32];
-                nullifier[..4].copy_from_slice(&i.to_le_bytes());
-                nullifier
-            })
-            .collect();
-        assert!(set.record_backfill(0, 49, 50, vec![(1, flood)]), "full");
-        set.record(0, 50, 1000, vec![]);
-        assert!(set.retreated(0, 50, 900));
-        set.record(0, 50, 900, vec![]);
-        assert!(
-            !set.sapling_check_on(900),
-            "a sparse backfill is never ready"
-        );
-        assert_eq!(set.current(900), 0, "a full view abstains for Orchard too");
+    fn the_loader_refuses_a_wrong_hash() {
+        let bytes = encode_pinned([nf(1), nf(2)]);
+        assert!(load_pinned(&bytes, &sha(b"other")).is_err());
     }
 
     #[test]
-    fn an_empty_backfill_range_is_done_at_once() {
-        let set = ChainNullifiers::new(1);
-        assert!(set.sapling_backfill_done(0, 1, 1));
-        assert_eq!(set.sapling_backfilled(), vec![true]);
-    }
-
-    #[test]
-    fn sapling_check_needs_the_quorum_of_ready_views() {
-        assert!(!ChainNullifiers::new(0).sapling_check_on(100));
-        let set = ChainNullifiers::new(3);
-        for endpoint in 0..3 {
-            set.record(endpoint, 50, 100, vec![]);
+    fn the_loader_reads_what_the_encoder_writes() {
+        let bytes = encode_pinned([nf(3), nf(1), nf(2), nf(1)]);
+        assert_eq!(bytes, encode_pinned([nf(1), nf(2), nf(3)]));
+        let set = load_pinned(&bytes, &format!("{}\n", sha(&bytes))).unwrap();
+        assert_eq!(set.len(), 3);
+        for seed in 1..=3 {
+            assert!(set.contains(&nf(seed)));
         }
-        set.record_backfill(0, 49, 50, vec![]);
-        assert!(!set.sapling_check_on(100));
-        set.record_backfill(1, 49, 50, vec![]);
-        assert!(set.sapling_check_on(100));
+        assert!(!set.contains(&nf(4)));
+    }
+
+    #[test]
+    fn the_loader_refuses_a_partial_entry() {
+        let bytes = [0u8; 17];
+        assert!(load_pinned(&bytes, &sha(&bytes)).is_err());
+    }
+
+    #[test]
+    fn the_loader_refuses_unsorted_bytes() {
+        let sorted = encode_pinned([nf(1), nf(2)]);
+        let mut bytes = sorted[16..].to_vec();
+        bytes.extend_from_slice(&sorted[..16]);
+        assert!(load_pinned(&bytes, &sha(&bytes)).is_err());
+    }
+
+    #[test]
+    fn the_pin_is_64_lowercase_hex() {
+        let pin = PINNED_SAPLING_SHA256.trim();
+        assert_eq!(pin.len(), 64);
+        assert!(pin
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    }
+
+    #[test]
+    fn a_pinned_nullifier_refuses_with_no_current_view() {
+        let set = ChainNullifiers::new(2).with_pinned(pinned(&[nf(7)]));
+        assert!(set.any_sapling_revealed(&[nf(1), nf(7)], 100));
+        assert!(!set.any_sapling_revealed(&[nf(1)], 100));
+        assert!(!set.any_revealed(&[nf(1)], 100));
     }
 }

@@ -118,8 +118,7 @@ pub struct Inspected {
     pub expiry: Option<u32>,
     pub lane: Lane,
     /// One per Orchard, Ironwood and Sapling bundle, in that order, for a
-    /// candidate whose proofs the hub can read. A demoted candidate keeps
-    /// them for the screen.
+    /// candidate whose proofs the hub can read.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard bundle's nullifiers, for a [`Lane::Proven`] candidate only:
     /// what [`crate::spent`] checks against the chain. Empty when the
@@ -140,26 +139,10 @@ pub struct Inspected {
     /// The ZIP 218 shielded cost: Sapling spends and outputs, Orchard and
     /// Ironwood actions, and two per JoinSplit. 0 when the bytes do not parse.
     pub shielded_cost: u32,
-    /// Whether the [`Lane::Proven`] candidate carries a Sapling bundle.
-    sapling: bool,
     pending: Option<Pending>,
 }
 
 impl Inspected {
-    /// Whether the candidate was proven-eligible with a Sapling bundle: the
-    /// queue demotes it while the Sapling check is off.
-    pub fn has_sapling(&self) -> bool {
-        self.sapling
-    }
-
-    /// Move the candidate to [`Lane::Unverified`] with nothing to verify. The
-    /// bundle keys stay, so a burned or held proof still refuses it, but the
-    /// queue stores no key for an unverified entry, so it never burns one.
-    pub fn demote(&mut self) {
-        self.lane = Lane::Unverified;
-        self.pending = None;
-    }
-
     /// Whether [`Self::verify`] has work to do.
     pub fn needs_proof(&self) -> bool {
         self.pending.is_some()
@@ -216,7 +199,6 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         spends: Vec::new(),
         transparent_outputs: 0,
         shielded_cost: 0,
-        sapling: false,
         pending: None,
     };
 
@@ -267,7 +249,6 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .map(|spend| spend.nullifier().0)
                 .collect();
             inspected.lane = Lane::Proven;
-            inspected.sapling = pending.sapling.is_some();
             inspected.pending = Some(pending);
         }
     } else if is_transparent_only_spend(&tx) {
