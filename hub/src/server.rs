@@ -8,9 +8,9 @@
 //!
 //! Safety rails from `REVIEW.md` that bind on this path:
 //!
-//! * **A parse failure is never a refusal (#5).** A transaction the hub cannot
-//!   parse is precisely one the shim deliberately diverted because it could not
-//!   read it either, so it is queued, in the small unverified lane. Amended
+//! * **A parse failure is never a refusal (#5).** The rule dates from a shim
+//!   that diverted what it could not read. The shim now refuses those bytes.
+//!   The hub still queues them, in the small unverified lane. Amended
 //!   2026-10-28: a submission that touches Orchard or Sapling must carry Halo2
 //!   or Groth16 proofs that verify ([`crate::admission`]), so junk costs its
 //!   sender a proof. Everything

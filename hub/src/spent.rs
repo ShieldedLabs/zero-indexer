@@ -15,7 +15,7 @@
 //! indexer nothing about what arrives (the same rule REVIEW.md sets against
 //! `testmempoolaccept`). Each indexer is read on its own, through
 //! `GetBlockRangeNullifiers` filtered to Sapling and Orchard, from NU6.3 activation (no
-//! older proof verifies under the hub's key) to that indexer's tip, about 15 s
+//! older Orchard proof verifies under the hub's key) to that indexer's tip, about 15 s
 //! of reads on mainnet, inside the 5-minute tip warm-up. Then every
 //! [`SYNC_INTERVAL`] it re-reads from [`RESYNC_DEPTH`] blocks back, so a reorg
 //! inside the tip tracker's allowance replaces what it saw. Each indexer runs
@@ -91,8 +91,8 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// Nullifiers one indexer's view may hold. Mainnet had revealed 251,421
 /// Orchard nullifiers since NU6.3 on 2026-10-29 (about 2.35 a block, so about
 /// 2,700 a day), read in 67 s from a public lightwalletd. The cap leaves about
-/// four years at that rate, and bounds what a hostile indexer can make the
-/// enclave hold: about 150 MB at the cap, 9 MB today.
+/// four years at that Orchard rate. With Sapling the headroom is smaller and
+/// is not measured. The cap bounds a hostile indexer to about 150 MB held.
 ///
 /// The live Sapling and Orchard nullifiers and the Sapling backfill all count
 /// toward it. A view that reaches it stops recording and abstains. The check refuses

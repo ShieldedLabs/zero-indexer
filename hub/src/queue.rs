@@ -238,7 +238,7 @@ pub enum Refusal {
     /// `UnknownRefusal` for the length of any rolling deploy.
     Draining,
     /// A proof or signature did not verify, this hub already published these
-    /// proofs to a verdict, or the chain already holds the transaction, or
+    /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
     /// same note. Over HTTP the reason is `rejected`; on the wire it
     /// shares `Full`'s code for the reason [`Refusal::Draining`] gives.

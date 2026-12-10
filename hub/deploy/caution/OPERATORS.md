@@ -92,7 +92,7 @@ own small lane.
 | `queue_full` | A lane, the byte budget, the entry cap or the lane's flush budget is full, or no proof-verification or HTTP admission slot is free. |
 | `tip_stale` | The hub does not trust its chain tip (see "Tip guard"). |
 | `draining` | The hub is shutting down. |
-| `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, the chain already holds the transaction, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
+| `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, every current view reports one of the transaction's Orchard or Sapling nullifiers mined, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
 
 Over Nym, `draining` and `rejected` go on the wire as `queue_full`
 (`hub/src/wire.rs`). A Nym shim does not wait for the answer, so no refusal
