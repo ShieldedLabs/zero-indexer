@@ -407,8 +407,8 @@ async fn send_transaction_reaches_the_indexer_byte_for_byte() {
     let trailers = collected.trailers().cloned();
     let bytes = collected.to_bytes();
 
-    // The backing indexer's real SendResponse is relayed, not synthesized: the
-    // proof of concept is non-destructive.
+    // The backing indexer's real SendResponse is relayed, not synthesized: this
+    // shim has no hub, so it forwards every verdict.
     let send_response = SendResponse::decode(&bytes[5..]).unwrap();
     assert_eq!(send_response.error_code, 0);
     assert_eq!(send_response.error_message, "ok");
@@ -456,8 +456,8 @@ async fn a_compressed_send_transaction_is_still_forwarded_unchanged() {
     let mut sender = connect(shim).await;
 
     // Compression flag set: the shim must not try to parse this. It logs
-    // MIGRATION-FAILSAFE and, because this proof of concept is non-destructive,
-    // still forwards the original bytes.
+    // MIGRATION-FAILSAFE and, because this shim has no hub, still forwards the
+    // original bytes.
     let mut body = grpc_frame(b"not really gzip").to_vec();
     body[0] = 1;
     let body = Bytes::from(body);
@@ -545,8 +545,8 @@ async fn an_oversized_send_transaction_is_refused_and_never_forwarded() {
     let (shim, _backend, state) = spawn_stack().await;
     let mut sender = connect(shim).await;
 
-    // The over-limit branch is the ONLY place this non-destructive proof of
-    // concept refuses to forward a request, and nothing exercised it.
+    // The over-limit branch is one of the few places a shim with no hub refuses
+    // to forward a request, and nothing exercised it.
     let request = grpc_request(shim, SEND_TRANSACTION, Bytes::from(vec![0u8; OVERSIZED]));
     let response = bounded(sender.send_request(request)).await.unwrap();
 

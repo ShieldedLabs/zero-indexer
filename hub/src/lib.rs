@@ -1,6 +1,6 @@
 //! zero-indexer-hub (ZIH): broadcasts diverted migration transactions.
 //!
-//! Shims divert Orchard-touching transactions here instead of handing them to
+//! Shims divert Orchard- and Sapling-touching transactions here instead of handing them to
 //! their operator's indexer, so the operator's indexer never sees a migration's
 //! contents. That is **content privacy**, and it is the first of two properties.
 //!
@@ -33,7 +33,7 @@
 //! * [`batcher`] drives the flush cadence and owns the hub's view of the tip.
 //! * [`tip_guard`] bounds which mainnet heights that view may adopt.
 //! * [`server`] is the inbound serving path: receive a migration, admit it.
-//! * [`spent`] holds the Orchard nullifiers the chain has revealed.
+//! * [`spent`] holds the Orchard and Sapling nullifiers the chain has revealed.
 
 #![forbid(unsafe_code)]
 

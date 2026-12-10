@@ -1,251 +1,265 @@
 # CompactTxStreamer endpoint classification
 
-How the diverting shim must handle each gRPC method so the operator cannot link a
-wallet/IP to its migration. This is the design for the FULL shim; the current PoC
-only classifies + logs `SendTransaction` and forwards everything.
+This file lists how the shim handles each gRPC method and each of its own
+paths. It has two parts:
 
-Derived from an adversarial pass over all 20 methods (classify, then attack every
-"safe" verdict to construct a leak), then curated. The raw pass, told to maximise
-leak-finding, said "intercept almost everything." It was right that most methods
-can leak and wrong about the fix: it assumed intercepting meant serving from
-inside the enclave (the 400-500 GB design the project rejects). The **project
-indexer** is a full lightwalletd or zaino, run by the project beside the hub and
-separate from the shim and the hub. The decision on it, below, resolves that: the
-leaky methods are served from a full indexer that runs *outside* the enclave, so
-the aggressive read is largely vindicated without bloating the enclave.
+- The behaviour that the code has at this time, in `src/proxy.rs` (`route_for`,
+  `handle`), `src/intercept.rs` and `src/classify.rs`.
+- The planned INTERCEPT design. It is not built.
+
+`THREAT-MODEL.md` owns what is and is not protected.
 
 ## The one distinction that matters
 
-A method is a leak in one of two fundamentally different ways:
+A method leaks a migration in one of two ways:
 
-- **By argument** - the request *names* the migration: its txid, an address it
+- **By argument.** The request names the migration: its txid, an address it
   touches, its confirmation height, or a prevout that spends one of its outputs.
-  The operator reads the reference directly. These the shim recognises and routes
-  away from the operator. A `SendTransaction` that spends a migration's output is
-  the case the shim cannot recognise without state, so it diverts by shape: see
-  the transparent-only arm below.
-- **By timing/pattern** - the request names nothing, but *when* or *how* the
-  wallet calls it, while a migration is pending, correlates. These the shim cannot
-  fix by inspecting one request; they are closed only by routing whole method
-  classes to the project indexer (see the routing decision) or left as residuals.
+  The operator reads the reference directly. The shim can recognise and route
+  these requests. A `SendTransaction` that spends a migration's output is
+  diverted by its shape (the transparent-only arm).
+- **By timing or pattern.** The request names nothing, but the time or the
+  pattern of the calls during a pending migration correlates. The shim cannot
+  fix this by reading one request. Only routing of whole method classes closes
+  it. Otherwise it is a residual.
 
-Do not treat these the same. The first is a bounded recognition-and-route table;
-the second is a routing-breadth choice and honesty in the threat model.
+The first is a recognition-and-route table. The second is a choice of routing
+breadth, and the threat model must state it.
 
-## Three handling classes
+## Handling classes
 
-- **FORWARD** - pass to the operator's indexer unchanged.
-- **DIVERT** - do not forward; encrypt and send to the hub over Nym.
-- **INTERCEPT** - do not forward to the operator; answer from the **project
-  indexer** instead (see below), reached over the same Nym channel as the hub.
+- **FORWARD.** Send to the operator's indexer unchanged.
+- **DIVERT.** Send to the hub, over clearnet HTTP (`--hub`) or the Nym mixnet
+  (`--hub-nym`). The operator's indexer gets no connection.
+- **REFUSE.** Answer the wallet with an error. Neither the operator nor the
+  hub gets the request.
+- **INTERCEPT** (planned, not built). Answer from the project indexer.
 
-## The project indexer changes what INTERCEPT can do
+On every forwarded request the shim removes `Host` and these client-address
+headers: `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`,
+`X-Forwarded-Port`, `X-Real-IP`, `Forwarded`, `Via`, `Origin` and `Referer`. On
+every response from the indexer, the shim rewrites `grpc-accept-encoding` to
+`identity`. Thus a wallet does not compress `SendTransaction` bodies.
 
-The original plan for INTERCEPT was for the shim to answer from the tiny state it
-holds: the buffered migration bytes plus the hub's `Confirmed{txid, height}`.
-That was enough to fake a confirmation reply but not much else, and it left three
-problems open: a **reused** tainted address (the shim holds only the migration's
-own vout/vin, not the address's other history), the **durability gap** (the shim
-is diskless and drops migration state at confirmation, so a later query cannot be
-answered), and an **isolating** block/tree-state request (the shim does not hold
-arbitrary block data).
+## Built: the methods
 
-**Decision (Mark, 2026-08-05): run a project-operated, non-enclaved indexer
-alongside the hub, and route the INTERCEPT queries to it over Nym.** It is a
-normal lightwalletd/zaino with the full chain, so it can answer *completely*:
-full address history for a reused address, any block for an isolating request,
-tree state, a real confirmation. INTERCEPT stops meaning "fake it from held
-bytes" and starts meaning "serve it from a full indexer the operator does not
-run." All three open problems above close.
+`route_for` reads the request path only. The HTTP method has no effect. A path
+whose last segment spells `sendtransaction` in a different case, or with
+trailing slashes, goes to the `SendTransaction` handler too.
 
-Why this is not "the indexer in the enclave" (the 400-500 GB design the project
-rejects): the project indexer is **outside** the enclave. The enclave stays
-small. The indexer is not attested, and it does not need to be, because of where
-it sits in the trust model:
-
-- The **operator** never sees these queries: they leave the shim over Nym, not
-  toward the operator's own indexer. That is the leak this closes.
-- The **project indexer operator** sees the query *content* (which address, which
-  txid) but **not the source IP** (Nym blinds it), exactly the posture the hub
-  already has for migration content. So this shifts migration-follow-up-query
-  visibility from the untrusted operator to the same semi-trusted, IP-blinded
-  project boundary that already holds migration content. It is a real trust
-  shift, not a free lunch (see residuals).
-- The enclave (which sees migration *content*) and the indexer (which sees
-  *queries*) are separate services and must stay that way; if they shared state,
-  the project could join a migration to its follow-up queries. Neither alone can.
-
----
-
-## FORWARD
-
-Bulk chain data, identical for every client, argument is a block id/range or
-nothing. The operator already knows the source IP is a syncing light wallet;
-these add no migration reference.
-
-| method | note |
-|---|---|
-| `GetBlock`, `GetBlockRange` | The block-range sync stream is the SAFE channel by which a wallet legitimately receives its own migration's block once the hub publishes it. A wide range spanning the confirmation height H is fine; intercepting it would break sync. |
-| `GetBlockNullifiers`, `GetBlockRangeNullifiers` | Deprecated twins. Still guard the isolating case below, because a backend that routes them acts on them. |
-| `GetTreeState` | Tree frontier at a block; response identical for all callers. |
-| `GetSubtreeRoots` | Structural roots. See the first-fetch residual. |
-| `GetLatestBlock`, `GetLightdInfo` | Chain tip. See the tip-poll residual. |
-| `Ping` | The only method with no argument leak, no reaction leak, and no place in any sync-or-confirm loop. Unconditionally safe. |
-
-**Guard on the block/tree methods: refuse or widen a degenerate *isolating*
-request.** A lone `GetBlock(H)`, a narrow `GetBlockRange` bracketing H, or a
-`GetTreeState(H)` where H is a *diverted confirmation height for this session*
-singles out the wallet's interest in that one block. At ~0.77 Orchard tx/block an
-observer can enumerate H's Orchard actions down to a tiny set. Near-term the shim
-cannot serve these locally (it does not hold arbitrary block data), so it
-**refuses or normalises to a wide range**; it does not forward the isolating form.
-Normal wide sync forwards untouched. State needed: `DivertedHeights` (per session,
-from hub `Confirmed`).
-
----
-
-## DIVERT to the hub
-
-| method | predicate |
-|---|---|
-| `SendTransaction` | **Content-conditional, not txid-conditional.** Strip the 5-byte gRPC frame, decode `RawTransaction`, run the pure `classify()` (`shim/src/classify.rs`). Divert iff `is_orchard_touching(tx)` (`has_orchard_shielded_data()`, a bundle with >=1 action), `is_sapling_touching(tx)` (`has_sapling_shielded_data()`, a bundle with >=1 spend or output) or `is_transparent_only_spend(tx)` (spends a prevout, transparent parts only: the second leg of a ZIP 320 TEX payment, whose prevout names the first). Everything else (**Ironwood**, Sprout, with or without transparent parts, and coinbase) forwards. Ironwood is deliberately not a divert arm: new pool, time-sensitive commerce. A V1 to V4 transaction that would divert (a V4 Sapling transaction included) is refused instead with a `SendResponse` error: ZIP 2003 retired those formats at NU7, so no node accepts one. A V5 or V6 transaction on a consensus branch the build does not know is refused the same way, since after a network upgrade that is what a shim built before it is sent. Other transaction bytes that do not parse are refused the same way: no node accepts them, and diverting them only published junk. So are a transaction followed by more bytes, since a retired format with one extra byte would otherwise reach the hub. **Fail safe toward divert**, never forward: gRPC compression flag set, `grpc-encoding != identity`, frame shorter than 5 bytes, length over/under-running the body. A single false negative here defeats the whole system. |
-
-The divert arm is also where the shim's interception state is seeded: it buffers
-the exact raw migration bytes, computes the txid, and records the tx's transparent
-addresses. That write feeds `DivertedMigrations` and `TaintedAddrs` below.
-
----
-
-## INTERCEPT: route to the project indexer
-
-These name the migration by argument. Forwarding hands the operator the exact link
-hub + Nym removed, so instead the shim routes them over Nym to the project indexer
-(above), which answers in full. All are **conditional**: forward to the operator
-for ordinary arguments, route to the project indexer only when the argument
-references a diverted migration.
-
-The `leak if forwarded` column is why each must not go to the operator. The
-project indexer answers all of them completely, including the cases the old
-held-bytes approach could not (reused addresses, arbitrary blocks).
-
-| method | flip predicate | leak if forwarded to the operator |
+| method | with a hub (`--hub` or `--hub-nym`) | with no hub (forward-only) |
 |---|---|---|
-| `GetTransaction` | `TxFilter` references a diverted txid, in **both** forms: `hash` in `DivertedMigrations`, or `block{height}+index` resolving to one. | "IP C wants migration T's full details" the instant the wallet checks confirmation. The canonical follow-up leak. |
-| `GetTaddressTransactions`, `GetTaddressTxids` | queried address in `TaintedAddrs`. | Names the migration's transparent leg; the operator joins IP C to the on-chain batched tx once the hub publishes. Guard the deprecated `...Txids` too. |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | queried address in `TaintedAddrs`. | The deshield-confirmation poll: the wallet checks the destination for the arriving UTXO. |
-| `GetTaddressBalance`, `GetTaddressBalanceStream` | any queried address in `TaintedAddrs`; **split** a mixed list, route tainted addresses to the project indexer and forward only clean ones. | The sharpest amount leak: a balance poll bracketing the flush yields post-minus-pre = the exact deshielded amount, turning "operator learns *that* a client migrated" into "amount Y". |
-| `GetMempoolTx` | a `exclude_txid_suffixes` entry tail-matches a diverted txid. Handling is **surgical**: strip the offending suffix, forward the sanitised request. | Once the hub broadcasts, the migration enters the operator's own mempool; a matching exclude suffix says "IP C already holds T". |
-| `GetMempoolStream` | content-conditional (arg is Empty). Forward the bulk stream, but source the diverted-migration element from the project indexer (or the held bytes) and suppress the operator-sourced copy. | Forwarding places the wallet's reaction to its own migration in the operator's view. |
-| `GetLatestTreeState` | **INTERCEPT for all callers**, served from the project indexer on a shared cadence. | Anchor correlation, the strongest non-argument leak: this supplies the Orchard anchor the wallet spends against, and that anchor root is a public field of the published tx. Serving one shared, cadence-refreshed tree state to every wallet means they share an anchor and the operator sees no per-wallet anchor. This is the mechanism behind the aligned-anchor requirement already in the design (see the problem chapter). |
+| `SendTransaction` | Classify, then DIVERT, REFUSE or FORWARD. See below. | Classify, log, FORWARD. |
+| `GetTransaction` | Answer from the hub. The operator's indexer gets no connection. See below. | FORWARD, unbuffered. |
+| The other 18 methods | FORWARD. | FORWARD. |
 
-The isolating block/range/tree-state cases guarded under FORWARD also become
-fully serveable now: rather than refuse or normalise, the shim routes the
-isolating request to the project indexer, which returns the real block. Refusal
-stays only as the fallback if the project indexer is unreachable.
+The other 18 methods are `GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`,
+`GetBlockRange`, `GetBlockRangeNullifiers`, `GetTaddressTxids`,
+`GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+`GetMempoolTx`, `GetMempoolStream`, `GetTreeState`, `GetLatestTreeState`,
+`GetSubtreeRoots`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetLightdInfo`
+and `Ping`. Unknown methods and other services are forwarded too.
 
-### State the shim must keep
+### `SendTransaction`
 
-The project indexer supplies the *answers*, but the shim still has to *recognise*
-which queries to route, so the recognition state stays; only the buffered bytes
-become a fallback rather than the source of truth.
+The shim strips the 5-byte gRPC prefix, decodes `RawTransaction`, and runs
+`classify()` on its `data`. The classifier marks a transaction if one of these
+is true:
 
-- `DivertedMigrations`: txid, plus hub `Confirmed{txid,height}`. Raw migration
-  bytes still buffered (for the pre-publish window before the project indexer has
-  the tx on-chain, and as a fallback).
-- `TaintedAddrs`: address -> migration txid, from the tx's transparent vouts and
-  vin-derived addresses (parsed with `zebra-chain` at divert time).
-- `DivertedHeights`, `PendingMigration` (per session): from hub `Confirmed`.
+- It has an Orchard bundle (`is_orchard_touching`).
+- It has Sapling data and fits its hub lane in one flush
+  (`is_divertible_sapling`). The proven lane has 216 units of ZIP 218 cost, the
+  unverified lane 64.
+- It spends a transparent output and has transparent parts only
+  (`is_transparent_only_spend`). This is the second leg of a ZIP 320 (TEX)
+  payment, whose prevout names the first leg.
 
-All in RAM (the enclave is diskless). Recognition state is held for the retain
-window; the project indexer, being a full node, has no such durability limit,
-which is what closes the durability gap.
+Ironwood-only, Sprout and coinbase transactions are not marked. A Sapling
+transaction too large for its lane is not marked. `README.md` gives the
+rationale for each arm.
 
----
+| condition | with a hub | with no hub |
+|---|---|---|
+| Marked | DIVERT | FORWARD |
+| Marked, and version V1 to V4 | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
+| A consensus branch this build does not know | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
+| Other bytes that do not parse as one transaction, a transaction followed by more bytes included | REFUSE: `SendResponse` with `error_code` -1 | FORWARD |
+| Body cannot be unwrapped: frame under 5 bytes, compression flag set, `grpc-encoding` other than `identity`, declared length over or under the body, `RawTransaction` does not decode | REFUSE: UNAVAILABLE (14) | FORWARD |
+| Empty `data` | REFUSE: INVALID_ARGUMENT (3) | FORWARD |
+| Too large for the hub frame | REFUSE: RESOURCE_EXHAUSTED (8) | FORWARD |
+| Hub unreachable | REFUSE: UNAVAILABLE (14) | not applicable |
+| Not marked | FORWARD | FORWARD |
+
+These refusals apply in both modes:
+
+| condition | answer |
+|---|---|
+| Body over 4 MiB (`MAX_SEND_TX_BYTES`) | RESOURCE_EXHAUSTED (8) |
+| The client's body stream fails | CANCELLED (1) |
+| Body read takes more than 30 s (`BODY_READ_TIMEOUT`) | DEADLINE_EXCEEDED (4) |
+| The shared 256 MiB request-body budget is spent | UNAVAILABLE (14) |
+
+After a divert, the wallet gets a `SendResponse`. On acceptance, `error_code` is
+0 and `error_message` is the txid, as lightwalletd answers. On a hub refusal,
+`error_code` is -1 and `error_message` is the hub's reason. Over Nym, the shim
+answers when the frame is dispatched, with a txid that it computes locally.
+
+### `GetTransaction` with a hub
+
+The shim keeps no record of what it diverted. Thus it sends every
+`GetTransaction` to the hub.
+
+| condition | answer |
+|---|---|
+| `TxFilter` body over 1 KiB, or the client's body stream fails | CANCELLED (1) |
+| Body read takes more than 30 s | DEADLINE_EXCEEDED (4) |
+| The shared request-body budget is spent | UNAVAILABLE (14) |
+| Compressed, not one identity-coded frame, or does not decode | INVALID_ARGUMENT (3) |
+| `hash` is empty, or its length is not 32 bytes | INVALID_ARGUMENT (3) |
+| Hub has the transaction in its queue | `RawTransaction` with no bytes and `height` 0 |
+| Hub returns bytes whose txid matches the query | `RawTransaction` with the bytes and height |
+| Hub returns bytes whose txid does not match | NOT_FOUND (5) |
+| Hub does not know the txid | NOT_FOUND (5) |
+| Hub unreachable | UNAVAILABLE (14) |
+
+The txid match accepts both byte orders of the queried hash. Bytes on a
+consensus branch this build does not know also get NOT_FOUND, and `/healthz`
+then answers 503.
+
+## Built: the shim's own paths
+
+| path | handling |
+|---|---|
+| `/healthz` | Answered locally. 200 `ok`. 503 when a configured mixnet client is not connected, or when the hub returned a transaction on an unknown consensus branch. |
+| `/nym-status` | Answered locally, as JSON. |
+| `/nym-diag` | Answered locally, as JSON, when `ZIS_DIAG=true`. Otherwise forwarded, as an unknown path is. |
+| `/.well-known/caution/health` | Answered locally with 200 when `ZIS_CAUTION_ATTESTATION=true` (the default). Otherwise forwarded. |
+| `/attestation` | Relayed to bootproofd at `ZIS_CAUTION_BOOTPROOFD_ADDR` (default `127.0.0.1:49502`) when `ZIS_CAUTION_ATTESTATION=true`. Otherwise forwarded. |
+
+The `/attestation` relay answers with HTTP status codes:
+
+- 405 for a method other than `GET` or `POST`.
+- 415 for a gRPC content type.
+- 413 for a body over 64 KiB.
+- 400 when the client's body stream fails.
+- 408 for a body read over 30 s.
+- 503 when the shared body budget is spent, or when 16 relays are in flight.
+- 504 when bootproofd misses a deadline.
+- 502 when the relay fails.
 
 ## Wire dialects
 
-Every method above is reachable as plain gRPC or as gRPC-web (binary or
-`grpc-web-text`), on the same port, for browser and extension wallets. The shim
-translates gRPC-web to gRPC before routing, so each class applies identically
-in both dialects and the indexer only ever sees gRPC. A browser also sends
-`Origin` (an extension's names the extension) and `Referer`; the shim strips
-both with the client-address headers.
+Every method is reachable as plain gRPC or as gRPC-web (binary or
+`grpc-web-text`), on the same port. The shim translates gRPC-web to gRPC before
+`route_for`, so each class applies the same way in both dialects. The indexer
+gets gRPC only. The shim answers the CORS preflight itself.
 
-gRPC-web over browser `fetch` carries unary and server-streaming calls only, so
-a browser wallet cannot call `GetTaddressBalanceStream`, the one
-client-streaming method; it calls the unary `GetTaddressBalance` instead. The
-shim relays a client stream unchanged, so the limit sits in the browser.
+gRPC-web over the browser `fetch` API carries unary and server-streaming calls
+only. Thus a browser wallet uses the unary `GetTaddressBalance`, because it
+cannot call `GetTaddressBalanceStream`, the one client-streaming method. The
+shim relays a client stream unchanged.
 
 ### Broadcast-only mode
 
-With `--broadcast-only true` (`ZIS_BROADCAST_ONLY=true`, off by default) the
-shim relays only `SendTransaction` and `GetTransaction`, handled exactly as
-described above. Every other method, in any service, is answered `UNIMPLEMENTED`
-(gRPC status 12) by the shim and is not relayed to the indexer. The same holds
-in both dialects; over gRPC-web the status arrives in the response headers.
+With `--broadcast-only true` (`ZIS_BROADCAST_ONLY=true`, off by default), the
+shim relays only `SendTransaction` and `GetTransaction`, with the handling
+above. The shim answers every other method, in any service, with
+`UNIMPLEMENTED` (gRPC status 12), and the indexer gets no connection. A path
+that only spells `sendtransaction` is also refused. Over gRPC-web the status
+is in the response headers.
 
-## Residual leaks (state them, do not pretend)
+The shim's own paths stay as above, with two exceptions. The Caution paths get
+`UNIMPLEMENTED` when the relay is off, and `/nym-diag` gets `UNIMPLEMENTED`
+when `ZIS_DIAG` is off.
 
-The project indexer closed the three that used to sit here (reused address,
-durability gap, isolating request), because it holds the full chain. What remains
-is timing, wallet behaviour, the new trust shift, and batch size.
+## Planned: INTERCEPT to the project indexer
 
-- **The project indexer sees query content (new, from this decision).** Routing
-  the INTERCEPT queries to the project indexer moves their content out of the
-  operator's view but into the indexer operator's. Nym blinds the source IP, so
-  the indexer learns "someone asked about address A / txid T", never "IP C did".
-  This is the same IP-blinded, content-visible posture the hub already has for
-  migration content, and it is only a gain versus the operator (who additionally
-  sees the on-chain publication and could correlate). It is real, not free: it
-  relies on the enclave (migration content) and the indexer (queries) staying
-  separate services that do not pool state, and on the Nym cover holding.
-- **Tip-poll and first-fetch timing.** `GetLatestBlock`/`GetLightdInfo` cadence
-  speeds up while a migration is pending; a transparent-only wallet migrating into
-  its first Orchard note starts fetching `GetSubtreeRoots` for the first time.
-  Both are behavioural tells the operator can see even though the payloads are
-  identical for everyone. Routing them to the project indexer during the pending
-  window removes them from the operator; the residual is then only whether to do
-  that always (see open decisions).
-- **A shielded transaction that spends a migration's transparent output.** The
-  transparent-only arm diverts every second TEX leg, and the Sapling arm diverts
-  every transaction with Sapling data. A transaction that spends a migration's
-  output and also carries an Ironwood bundle still forwards, and its prevout
-  names the migration. Example: a wallet deshields
-  Orchard to its own t-address, then auto-shields that output into Ironwood.
-  Catching it needs the parent, which the stateless shim does not hold. It sits
-  with the conceded transparent-pool leak in `THREAT-MODEL.md`.
-- **Fresh-address pre-announcement.** A wallet that queries a brand-new deshield
-  destination *before* the migration confirms leaks the address and near-real
-  submission time. Wallet-behaviour requirement (do not pre-announce), not a shim
-  fix, unless the wallet is routing every address query to the project indexer.
-- **Batch size.** Every intercept above is correct and the migrant's cover is
-  still only the flush's batch size. A size-1 flush is no cover at all. This is the
-  hub's problem (see `hub/REVIEW.md`), restated here so the shim's
-  correctness is not mistaken for sufficiency.
+None of this section is built. At this time the shim forwards all of these
+methods to the operator.
+
+**Decision (2026-08-05).** The project runs a full lightwalletd or Zaino beside
+the hub, outside the enclave. The shim sends the INTERCEPT queries to it over
+Nym. This indexer has the full chain, so it answers in full: the history of a
+reused address, any block, tree state, and a real confirmation.
+
+The project indexer is not attested. Its position in the trust model is as
+follows:
+
+- The operator does not see these queries. They leave the shim over Nym.
+- The project indexer operator sees the query content (address, txid). Nym
+  hides the source IP. The hub has the same posture for migration content.
+- The enclave (migration content) and the project indexer (queries) are
+  separate services. If they share state, the project can join a migration to
+  its follow-up queries.
+
+Each INTERCEPT is conditional. The shim forwards ordinary arguments to the
+operator. It routes a query to the project indexer only when the argument
+refers to a diverted migration.
+
+| method | flip predicate | leak if forwarded to the operator |
+|---|---|---|
+| `GetTransaction` | `TxFilter` refers to a diverted txid, by `hash` or by `block{height}+index`. | The wallet's IP asks for migration T when it checks confirmation. (Built today in a different form: with a hub, every `GetTransaction` goes to the hub.) |
+| `GetTaddressTransactions`, `GetTaddressTxids` | The queried address is in `TaintedAddrs`. | The query names the migration's transparent leg. The operator joins the IP to the batched transaction after publication. |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | The queried address is in `TaintedAddrs`. | The wallet polls the deshield destination for the new UTXO. |
+| `GetTaddressBalance`, `GetTaddressBalanceStream` | An address in the list is in `TaintedAddrs`. Split a mixed list: tainted addresses go to the project indexer, clean ones to the operator. | A balance poll before and after the flush gives the exact deshielded amount. |
+| `GetMempoolTx` | An `exclude_txid_suffixes` entry matches the end of a diverted txid. Remove that entry and forward the rest. | After the hub broadcasts, a matching suffix shows that the IP already has T. |
+| `GetMempoolStream` | The argument is `Empty`. Forward the stream, but supply the diverted migration from the project indexer and remove the operator's copy. | The operator sees the wallet react to its own migration. |
+| `GetLatestTreeState` | All callers. Serve one shared tree state on a fixed cadence. | The tree state gives the Orchard anchor, and the anchor is public in the published transaction. A shared anchor removes the per-wallet link. |
+
+**Planned guard on the block and tree methods.** Let H be a diverted
+confirmation height for this session. A lone `GetBlock(H)`, a narrow
+`GetBlockRange` around H, or `GetTreeState(H)` isolates the wallet's interest
+in one block. The shim sends this isolating request to the project indexer. It
+refuses the request when the project indexer is unreachable. A wide sync range
+forwards unchanged.
+
+State that the shim must keep for this design, all in RAM:
+
+- `DivertedMigrations`: the txid, the raw bytes (a fallback before
+  publication), and the hub's `Confirmed{txid, height}`.
+- `TaintedAddrs`: address to migration txid, from the transaction's
+  transparent outputs and inputs, parsed at divert time.
+- `DivertedHeights` and `PendingMigration`, per session, from hub `Confirmed`.
+
+This state conflicts with the stateless shim that is built at this time.
+
+## Residual leaks
+
+`THREAT-MODEL.md` owns these. This list gives the endpoint view only.
+
+- **Transparent-address queries.** The shim forwards them, so the operator can
+  recover a diverted transaction's txid and value.
+- **A shielded transaction that spends a migration's transparent output.** Such
+  a spend forwards when its only shielded bundle is Ironwood. Example: a wallet
+  deshields Orchard to its own t-address, then auto-shields that output into
+  Ironwood. The second transaction forwards, and its prevout names the
+  migration. The stateless shim does not have the parent.
+- **Tip-poll and first-fetch timing.** The `GetLatestBlock` and `GetLightdInfo`
+  cadence can increase while a migration is pending. A wallet can call
+  `GetSubtreeRoots` for the first time after its first Orchard note. The
+  operator sees both.
+- **Fresh-address pre-announcement.** A wallet that queries a new deshield
+  destination before confirmation leaks the address and the send time. This is
+  a wallet requirement.
+- **The project indexer sees query content** (after INTERCEPT is built). This is
+  a gain against the operator only while the enclave and the indexer stay
+  separate.
+- **Batch size.** The migrant's cover is the flush's batch size. A flush of one
+  gives no cover. See `hub/REVIEW.md`.
 
 ## Open decisions for humans
 
-- **Precise routing vs broad routing (the big one the project indexer opens).**
-  *Precise:* route to the project indexer only queries the shim *recognises* as
-  migration-referencing (`TaintedAddrs`/`DivertedMigrations` hits). Keeps the
-  drop-in model, minimal project-indexer load, but depends on recognition being
-  complete, and recognition of a reused address is imperfect. *Broad:* route
-  **every** query of the sensitive methods (all `GetTransaction`, all
-  transparent-address methods, tree/tip) to the project indexer regardless, and
-  forward only the bulk block sync to the operator. Closes the recognition problem
-  and the tip-poll/first-fetch timing tells outright, at the cost of more
-  project-indexer load and less of the operator's indexer being used. The far end
-  of broad routing is "the operator serves only block sync", which starts to
-  undo the drop-in premise (operator provides the infrastructure) and centralise
-  cost onto the project. Pick a point on this axis; it is the load-bearing choice now.
-- **Does routing follow-up queries over the same Nym channel as the migration
-  create a project-side correlation?** The enclave sees the migration, the indexer
-  sees the query, close in time. Only a link if the two services pool state.
-  Confirm they stay separate, and decide whether that separation is enforced or
-  merely intended.
+- **Precise routing or broad routing.** Precise routing sends only the queries
+  that the shim recognises to the project indexer. It keeps the drop-in model
+  and the load low, but reused-address recognition is incomplete. Broad routing
+  sends every query of the sensitive methods to the project indexer. It closes
+  the recognition gap and the timing tells, at more project cost. At the far
+  end, the operator serves only block sync.
+- **Project-side correlation.** The enclave sees the migration and the project
+  indexer sees the follow-up query, close in time. Decide if the separation of
+  the two services is enforced or only intended.
 - **Deprecated methods** (`GetBlockNullifiers`, `GetBlockRangeNullifiers`,
-  `GetTaddressTxids`): confirm the backend actually routes them, then guard-and-
-  route vs hard-block at the shim.
-- The tunable predicates here (the "narrow range" threshold, the retain window)
-  are exactly the parameters the Taylor + Zooko threat-model sign-off must ratify;
-  the build is gated on that doc.
+  `GetTaddressTxids`). Find out if each backend routes them. Then guard and
+  route them, or block them at the shim.
+- **Tunable predicates.** The narrow-range threshold and the retain window need
+  sign-off in the threat-model review before the build.

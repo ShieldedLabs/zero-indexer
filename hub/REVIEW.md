@@ -1,222 +1,435 @@
 # Adversarial review of the hub batching design
 
-Run before implementing the queue and the flush, on the reasoning that the flush
-logic **is** the anonymity mechanism: getting it wrong is not a bug that shows up
-as a failure, it is a privacy loss that shows up as nothing at all.
+This review was done before the queue and the flush were written. The flush
+logic is the anonymity mechanism, so an error in it is a silent privacy loss.
 
-Method: five independent attackers over separate lenses (timing and cadence, an
-active attacker who can submit and run their own shim, metadata left in the
-clear, Rust implementation pitfalls, and failure or low-volume degradation),
-then a refutation pass in which a skeptic argued each serious finding was wrong,
-defaulting to refuted when uncertain. Only what survived is recorded here.
+Five independent attackers each used one lens: timing and cadence; an active
+attacker who runs a shim; metadata in the clear; Rust pitfalls; and failure at
+low volume. Then a skeptic refuted each serious finding when uncertain. This
+file records the findings that survived, in the reviewers' words:
 
     30 raw findings -> 27 critical/high -> 14 survived refutation
 
-The findings are the reviewers' and are recorded as given, lightly ordered. They
-have not all been independently re-derived; where one contradicts something in
-the book, the contradiction is the point and is flagged for humans below.
+Each design change has a **Status** line that compares it with the code at
+this time.
 
 ## Read this first
 
-The lead finding is not a bug to fix. At the measured mainnet rate the modal
-published batch is 0 or 1 transactions, and at batch size 1 the anonymity set is
-the transaction itself, which makes the shuffle, the simultaneous publish, Nym
-and the TEE all irrelevant *to that transaction*. It is a property of volume,
-not of code, and no amount of implementation care removes it. (The numbers below
-assume the reviewed `N = 10`; shipping `N = 20` doubles the window and so
-roughly doubles the expected batch, which helps and does not change the
-conclusion. See the note under finding 3.) It changes what
-the product may honestly claim, so it belongs in front of Mark, Zooko and Taylor
-rather than in an engineering backlog.
+The lead finding is a property of volume, and no code change removes it. At
+the measured mainnet rate, the modal published batch is 0 or 1 transactions.
+At batch size 1, the anonymity set is the transaction itself. The shuffle, the
+simultaneous publish, Nym and the TEE then give that transaction no
+protection.
+
+The numbers below use the reviewed window of `N = 10` blocks at 75 s. The
+shipped window is 60 blocks at 25 s, that is 25 minutes, twice the reviewed
+window. This roughly doubles the expected batch and does not change the
+conclusion (see finding 3). The finding limits what the product can honestly
+claim. Thus it is a decision for Mark, Zooko and Taylor.
 
 ## Design changes required before implementing
 
 ### 1. Change the wire message to `SubmitMigration { ciphertext }` and nothing else. The sealed plaintext is `{ request_nonce: [u8;16], tx_bytes }`. The hub recomputes the txid with `zebra_chain::transaction::Transaction::hash()` (transaction.rs:220) and reads expiry with `tx.expiry_height() -> Option<Height>` (transaction.rs:510). The Ack echoes `request_nonce`, never a txid.
 
-**Why.** Every cleartext field the submitter supplies is a control input the adversary writes. `txid` in the clear is a dedup-poisoning key and a metric-inflation lever; `expiry_height` in the clear is a scheduling oracle. Both are recomputable from bytes the hub already parses, so carrying them buys nothing and creates two attack classes. Echoing a computed txid instead of the submitter's would also break the shim's Ack correlation whenever the two disagree, which is exactly the version-skew case that ends in direct broadcast; a request nonce cannot disagree.
+**Why.** Each cleartext field from the submitter is a control input that the
+adversary writes. A cleartext `txid` is a key to poison dedup and to inflate
+metrics. A cleartext `expiry_height` is a scheduling oracle. The hub can
+compute both from the bytes. An Ack that echoes a computed txid breaks the
+shim's correlation when the two txids disagree. A request nonce cannot
+disagree.
 
-**Replaces.** `SubmitMigration { ciphertext, txid, expiry_height }` with txid and expiry_height in the clear, and `Ack { txid }`.
+**Status.** Implemented as `SubmitV1` and `AckV1` in `src/wire.rs`. The Ack
+echoes the 16-byte nonce. The Nym mixnet encrypts the frame, and the code has
+no separate sealing layer. Over HTTP, the hub returns the txid that it
+computes from the bytes.
 
 ### 2. Delete the early-expiry flush trigger entirely. Replace it with admission control at Ack time: admit iff `expiry.is_none() || expiry >= next_flush_height(H) + mining_margin`, where `next_flush_height(h) = ((h / N) + 1) * N`. Refuse with a typed `ExpiryTooTight` so the shim holds and retries rather than broadcasting.
 
-**Why.** `any queued expiry <= H + margin` plus `flush ALL pending` is a one-transaction, zero-fee, attacker-operated flush clock: the hub's re-validation is stateless so consensus-invalid Orchard-touching junk passes every check, and one such tx per block collapses every window network-wide, permanently. Admission control makes the trigger unreachable rather than rate-limited: if every admitted entry provably survives the next scheduled flush, no entry can ever be urgent. Bounding against `next_flush_height(H)` rather than `H + N` is strictly more permissive (the wait is uniform 0..N, not always N) and equally safe, which matters because Brave's 20-block expiry is the binding constraint.
+**Why.** The trigger `any queued expiry <= H + margin`, with "flush ALL
+pending", is a flush clock that an attacker operates with one zero-fee
+transaction per block. It collapses every window on the network. Admission
+control makes the trigger unreachable: if each admitted entry survives the
+next scheduled flush, no entry is ever urgent. A bound against
+`next_flush_height(H)` is more permissive than `H + N` and equally safe.
 
-**Replaces.** "flush at every multiple of N, OR earlier if any queued migration has expiry_height <= H + safety_margin", and the "take all pending" early-flush action.
+**Status.** Implemented in `src/queue.rs`. The flush height also waits for the
+holdoff: `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks after each non-empty
+flush. Over the mixnet the shim does not read the Ack. Thus a refusal reaches
+neither the shim nor the wallet.
 
 ### 3. Fix the parameters against the expiry ceiling explicitly: `N = 10`, `mining_margin = 4`, and enforce the invariant `N + mining_margin + max_delivery_lag <= min_wallet_expiry (20)`, which leaves 6 blocks (~7.5 min) for wallet-to-shim lag, Nym round trips (measured 9-10 s unary), Ack retries and hub failover. Write the inequality into the code as a startup assertion over the configured values.
 
-**Why.** The 20-block ceiling is real and every mitigation in this space silently spends it. Making the budget an explicit assertion means a future N or margin change fails at startup instead of quietly pushing a percentage of real traffic into last-resort direct broadcast.
+**Why.** Each mitigation in this space spends the expiry ceiling silently. An
+assertion makes a future change to N or to the margin fail at startup.
 
-**Replaces.** N and safety_margin as independently chosen constants (N=10, margin~5) with no stated arithmetic against the 20-block wallet expiry.
+**Status.** The invariant stands, with new inputs. The review took Brave's
+20-block expiry as the wallet expiry. The floor is now
+`NU7_DEFAULT_TX_EXPIRY_DELTA` (120 blocks) from `zcash_primitives`, the ZIP 218
+default from NU7. NU7 blocks are 25 s, so the shipped values keep the
+wall-clock times of the 75-second schedule with three times the blocks:
 
-**SUPERSEDED IN ITS INPUTS, 2026-08-03: ship `N = 20`.** The invariant is exactly
-right and stands; the numbers fed into it were wrong, because the review took 20
-blocks to be *the* wallet expiry when it is only Brave's. The librustzcash
-default is 40 (`DEFAULT_TX_EXPIRY_DELTA`, zcash_primitives/src/transaction/builder.rs:54,
-following ZIP 203's Blossom change) and Zingo uses 100, so 20 was the lowest
-value in the ecosystem rather than the norm.
+    N (60) + mining_margin (12) + delivery_lag (18) = 90 <= 120
 
-Brave is out of scope for v1 (Mark, 2026-08-03), and the ask to them is to raise
-their default to 40. So `min_wallet_expiry` is 40, not 20, and the budget
-becomes:
-
-    N (20) + mining_margin (4) + delivery_lag (6) = 30 <= 40
-
-That leaves 14 blocks of headroom instead of zero, so the constraint is no
-longer tight. Keep the startup assertion, keep `mining_margin = 4`, and keep the
-admission rule unchanged: only the constant moves.
-
-This is not merely more comfortable, it is the cheapest available improvement to
-the k=1 problem below, and it costs no wallet any change. A 20-block window
-accumulates twice what a 10-block window does: roughly 15 Orchard-touching
-transactions network-wide per window instead of 8, at the measured 0.77 per
-block. It does not solve k=1 at low adoption, because the limiting factor is the
-participating fraction rather than the window, but it doubles the batch for
-free. If Brave later raises to 40 and stays in scope, nothing here changes; if a
-wallet with an expiry below 40 comes into scope, N must come back down and the
-startup assertion is what will say so.
-
-**AMENDED 2026-11-23: the floor is the NU7 default.** `min_wallet_expiry` is
-`NU7_DEFAULT_TX_EXPIRY_DELTA` (120) from zcash_primitives 0.31, the ZIP 218
-default from NU7. NU7 blocks are 25 s, so the schedule keeps its wall-clock
-times with three times the blocks: `N (60) + mining_margin (12) + delivery_lag (18) = 90 <= 120`.
+`BatchParams::validate` in `src/batcher.rs` checks this at compile time and at
+startup, with room for the reorg allowance (10 blocks) and the staleness
+window (12 blocks). A 25-minute window holds about 15 Orchard-touching
+transactions on the network. This does not solve k=1 at low adoption. If a
+wallet with an expiry below 120 blocks comes into scope, N must come down.
 
 ### 4. Key the queue on `sha256(decrypted tx_bytes)`, not on the txid. Keep the computed txid as a separate `Option<transaction::Hash>` field used only for confirmation tracking.
 
-**Why.** Under ZIP 244 the v5/v6 txid is a digest over transaction effects and deliberately excludes authorizing data, so two different byte strings can legitimately share a txid with no hash break; v4 has classic malleability besides. A txid is therefore the wrong identity for a byte-level dedup, and any rule asserting "same txid with different bytes is impossible" would enshrine a false invariant. Payload-hash keying also makes the entry key unforgeable by the submitter, which kills the poison-suppression variant outright. Honest resends and cross-hub duplicates still collapse, because identical bytes hash identically.
+**Why.** Under ZIP 244, a v5 or v6 txid excludes authorizing data, so two
+different byte strings can share a txid. A v4 txid is also malleable. Thus a
+txid is the wrong key for a byte-level dedup. The submitter cannot forge a
+payload-hash key, and this stops the poison-suppression variant. Honest
+resends and cross-hub duplicates still collapse.
 
-**Replaces.** "Queue: in-RAM, keyed by txid for dedup."
+**Status.** Implemented: the queue key is the SHA-256 of the bytes. The queue
+also keys each bundle on a hash of its proof's public inputs, so one proof
+buys one entry (`src/admission.rs`).
 
 ### 5. The hub's re-parse and re-classification are telemetry, never a drop reason. The only permitted refusals are: AEAD authentication failure, frame not exactly `FRAME_BYTES` after unpad, byte budget exhausted (refused strictly before Ack), and the expiry admission rule. Unparseable payloads are queued with `expiry = None` and published; `sendrawtransaction` at the node is the only authority on validity.
 
-**Why.** The shim fail-safes for privacy: `Class::Unparseable` routes exactly like `Migration` (classify.rs:99-101), and the shim's trailing-bytes check (classify.rs:248-257) makes its "parses" strictly stricter than the node's. So the transactions most likely to fail a hub parse are precisely the ones the shim deliberately diverted because it could not read them. A "reject malformed" rule inverts the shim's fail-safe into a leak, and an adversary who characterises the parser skew gets an on-demand direct-broadcast primitive. The cost of publishing junk is one wasted batch slot.
+**Why.** When this rule was written, the shim routed `Class::Unparseable` the
+same as `Migration`, and its parse is stricter than the node's. Thus the
+transactions most likely to fail a hub parse were the ones that the shim
+diverted for that reason. A "reject malformed" rule turned that fail-safe into
+a leak. The cost of publishing junk is one wasted batch slot. A shim with a hub
+now refuses unparseable bytes (`send_transaction` in `shim/src/intercept.rs`).
+The hub rule is unchanged.
 
-**Replaces.** "Hub decrypts in-enclave, re-parses with zebra-chain, re-runs the classifier, rejects malformed or already-expired transactions."
+**Amended: a failed proof is a refusal.** An external report showed the cost
+of this rule: free junk filled the entry cap for a flush window. The leak
+argument assumed a shim that falls back to direct broadcast on a refusal. The
+shim now fails closed (finding 11), so a refusal costs only availability. The
+changes are in `src/admission.rs` and `src/queue.rs`:
 
-**AMENDED 2026-10-28: a failed proof is a refusal.** An external report showed the cost of this rule: junk is free, so anyone could fill the queue's entry cap for a flush window, and forged parseable bytes did it as well as unparseable ones. The leak argument above assumed a shim that falls back to direct broadcast on a refusal; the shim now fails closed (#11), so a refusal now costs availability alone. Two changes, both in `src/admission.rs` and `src/queue.rs`:
+- A submission that touches Orchard must carry Orchard and Ironwood Halo2
+  proofs and signatures that verify under the NU6.3 key.
+- A submission that touches Sapling must also carry Groth16 proofs and
+  signatures that verify under the Sapling keys. A Sapling-only submission
+  must have one or more Sapling spends.
+- A failure is the refusal `rejected`.
+- A submission with transparent inputs goes to the unverified lane. Its
+  sighash commits to the prevouts, and only the chain knows them.
+- The anchor, the nullifiers and each other check that needs chain state stay
+  with the node. Thus a proof against the sender's own tree verifies here. It
+  still costs the sender a proof, and that is the purpose.
+- The entry cap has three lanes, by the cost to forge an entry: proven (896),
+  transparent-only (112) and unverified (16). The unverified lane holds
+  unparseable bytes, an unknown circuit era and a class that no honest shim
+  sends.
 
-- A submission that touches Orchard must carry Orchard and Ironwood Halo2 proofs and signatures that verify under the NU6.3 key. A submission that touches Sapling must also carry Sapling Groth16 proofs and signatures that verify under the Sapling keys, and a Sapling-only one needs one or more Sapling spends. A failure is the refusal `rejected`. One with transparent inputs goes to the unverified lane: its sighash commits to the prevouts, which only the chain knows, and without the signatures nothing binds the proofs to the transaction. The anchor, the nullifiers and every other check that needs chain state stay with the node, so a proof against the sender's own tree verifies here; it still costs the sender a proof, which is the point.
-- The entry cap splits into three lanes by what an entry costs to forge. Unparseable bytes are still queued, in a 16-entry lane of their own, beside anything else the hub cannot verify: a circuit era this build has no key for (which must degrade to queueing, because over the mixnet a refusal is silent) and a class no honest shim sends.
+The refusals at this time are these (the reason string, then the wire
+refusal if it is different):
 
-The permitted refusals are now: AEAD or frame failure, byte budget or lane full, the expiry admission rule, a failed proof, a proof this hub already published to a verdict, and (added 2026-10-29) a transaction whose Orchard nullifier every indexer reports mined. That last check reads the indexers on the hub's own clock (`src/spent.rs`), never per submission, so it keeps the rule against `testmempoolaccept` below.
+- a frame that does not decode (`bad_frame`, wire only);
+- a transaction larger than the frame (`too_large`);
+- a full lane, byte budget, entry cap or flush budget, or busy verification
+  or HTTP admission slots (`queue_full`);
+- the expiry admission rule (`expiry_too_tight`);
+- a stale tip (`tip_stale`, finding 8);
+- a hub that drains for shutdown (`draining`; `queue_full` on the wire);
+- a failed proof or signature, a proof that this hub already published to a
+  verdict, a nullifier that the chain already revealed, or a verified
+  candidate that spends a note a verified entry holds, resident or in flight
+  (`rejected`; `queue_full` on the wire).
+
+The nullifier check reads the indexers on the hub's own clock
+(`src/spent.rs`), never per submission. It refuses an Orchard or Sapling
+nullifier only when at least `min(2, configured endpoints)` current views all
+report it.
 
 ### 6. Delete the primary/standby asymmetry. Every shim submits every migration to ALL hubs. Combined with the unconditional deterministic cadence, both hubs hold the same queue and publish the same set at the same height, so a duplicate is a duplicate of the whole batch rather than an intersection of two disjoint ones. `ChainClient::broadcast` already classifies already-known as success (chain.rs:141, 196-217).
 
-**Why.** Preferring a primary "for batch density" is exactly what creates the isolation oracle: a brief, targeted outage of the primary during one migration's retry window pushes that migration onto a standby that is otherwise idle, and it publishes in a batch of one. Send-to-all gives every hub the full density, which is a better answer to the density argument than concentration, and removes failover as an observable event. Cost is 2x Nym bandwidth and 2 channels per shim, negligible at two hubs. Do not replace it with height-derived hub rotation: the schedule is public so it mitigates no DoS, it makes density hostage to config consistency across independently-run operators, and it manufactures straggler batches of one at every boundary.
+**Why.** A primary hub creates the isolation oracle. A targeted outage of the
+primary pushes one migration onto an idle standby, and the standby publishes
+it in a batch of one. Send-to-all gives each hub the full density and makes
+failover unobservable, for twice the Nym bandwidth. Do not use
+height-derived hub rotation. The schedule is public, so it stops no DoS. It
+also makes density depend on config agreement between operators, and makes a
+batch of one at each boundary.
 
-**Replaces.** "Shims prefer a primary hub for batch density and fail over to a standby only when primary is unreachable."
-
-**AMENDED 2026-11-02: the two hubs no longer hold identical queues.** Admission now reads per-hub state: the burn set (which each hub's own publish verdicts fill and each restart empties), the verification slots, and how full each lane is. Every shim still submits to every hub, so each hub still sees every migration and the reasoning above stands. The published sets can differ by the entries one hub refused, so a duplicate is no longer always a duplicate of the whole batch.
+**Status.** Implemented: the shim submits to every hub address, with no
+liveness condition (`shim/src/nym.rs`). Each hub's admission reads its own
+state: the burn set, the verification slots and the lane fill. The burn set
+fills from that hub's own verdicts, and a restart empties it. Thus the
+published sets can differ by the entries that one hub refused.
 
 ### 7. Add a hub-to-shim `Confirmed { request_nonce, txid, height }` message over the existing Nym tunnel. The shim must never issue a txid-specific query to its backing indexer for a diverted migration, and must additionally intercept `GetTransaction`, `GetTaddressTxids` and `GetMempoolTx(Exclude)` for diverted txids and serve them from the bytes it already holds, including after confirmation.
 
-**Why.** "Retain until confirmed on chain" with no specified mechanism leads any engineer to `GetTransaction(txid)` against the operator's indexer, which hands the operator the one fact the whole system withholds. The operator already knows IP C submitted a migration at time T (the single request the shim does not forward); the txid completes the link and bypasses Nym, the TEE and the batch in one query. Post-confirmation matters too: `TransactionDataRequest::Enhancement(txid)` (librustzcash zcash_client_backend/src/data_api.rs:1112) fires once the wallet's compact-block scan sees the tx mined, so a shim that drops the txid on confirmation leaks it later. Do not implement passive compact-block matching instead: it violates the no-body-reading rules proxy.rs is built around, puts an operator-controlled parser inside the enclave, and has no coverage guarantee on a quiet endpoint.
+**Why.** "Retain until confirmed", with no mechanism, leads an engineer to
+`GetTransaction(txid)` against the operator's indexer. The operator already
+knows that IP C sent a migration at time T, and the txid completes the link.
+The risk continues after confirmation:
+`TransactionDataRequest::Enhancement(txid)` in librustzcash fires when the
+wallet's scan sees the transaction mined. Do not use passive compact-block
+matching. It breaks the no-body-reading rules of `proxy.rs` and puts an
+operator-controlled parser in the enclave.
 
-**Replaces.** An unspecified "shim retains each migration until it observes the transaction confirmed on-chain".
+**Status.** Implemented in a different shape. The hub has no `Confirmed`
+message. The shim holds no state and sends every `GetTransaction` to the hub.
+The hub answers from its queue (found, height 0, no body) or from its own
+indexers (`Hub::lookup` in `src/server.rs`). The shim passes other queries,
+for example `GetTaddressTxids`, to the operator. `THREAT-MODEL.md` lists that
+exposure.
 
 ### 8. Rewrite tip acquisition: query all nodes concurrently and take the MAX of the successes; enforce monotonicity with a small reorg allowance; record `last_advance` wall-clock. Declare the tip stale only when no node has advanced for 15 minutes. On a stale tip, stop admitting (typed `Unavailable`, wired into the shim's failover predicate) and keep the cadence running off a free-running wall-clock clock at 75 s/block from the last known good height. Never flush early because the tip is stale.
 
-**Why.** `tip_height` today returns the first node that answers (chain.rs:98-113), so one lagging or hostile node is a second, independent lever on the flush clock: a stalled tip freezes flushes (everything falls out to shim direct broadcast) and an advanced tip drains the queue. Requiring agreement between nodes is the wrong fix, because tips legitimately differ by a block during propagation and a lagging node would then stall scheduling. A 3-block (~4 min) staleness threshold is also wrong: block arrivals are Poisson at 75 s, so P(gap > 225 s) = e^-3 ~ 5%, roughly 57 false stalls per day. 15 minutes gives e^-12 ~ 6e-6, about one false positive every 140 days. And flushing on a stale tip hands the adversary the trigger back: a few minutes of packet interference against the hub's node endpoint would force a near-empty batch containing the targeted transaction. The wall-clock fallback keeps batches whole and errs early relative to true expiry, since during a real stall blocks arrive slower than 75 s.
+**Why.** At review time, `tip_height` used the first node that answered, so
+one lagging or hostile node was a lever on the flush clock. Agreement between
+nodes is the wrong fix: tips differ by a block during propagation. A short
+staleness threshold is also wrong, because block arrivals are Poisson. At
+25-second blocks, a 3-block threshold fires about 170 times a day, and a
+12-block threshold about once in 47 days. A flush on a stale tip gives the
+trigger back to the adversary. The wall-clock fallback keeps batches whole,
+and errs early against true expiry during a real stall.
 
-**Replaces.** "Hub tracks chain height H from a full node", implemented as first-answer-wins with no staleness notion.
+**Status.** Implemented in `src/batcher.rs`. The tip is stale after 12 blocks,
+that is 5 minutes at the 25-second NU7 target. The free-running clock uses
+25 s a block, and the reorg allowance is 10 blocks. A stale tip refuses
+admission as `tip_stale`. On mainnet, `src/tip_guard.rs` also drops
+implausible heights. The module doc of `src/batcher.rs` lists what a lying
+indexer can still do.
 
 ### 9. Do not implement a k-anonymity floor as a runtime gate. Compute `achieved_batch_size` per flush, export the distribution to the hub operator, and gate LAUNCH on a measured distribution rather than gating each batch.
 
-**Why.** A floor has exactly three possible behaviours and all three are worse than publishing. Holding is impossible: at 0.77 Orchard-touching tx/block network-wide and single-digit operator adoption you would need roughly 100 blocks to accumulate k=8, and the expiry budget gives you one window plus a fragment. Padding requires decoys, which do not work (see the decoy item). Refusing routes the migration to the shim's direct broadcast, which is strictly worse than a size-1 batch because the operator then publishes it itself, or to a wallet error, which hands any DoS-capable attacker a total availability kill. A floor met by attacker fill is also worse than no floor: at k=8 an attacker supplies 7 for 7 ZIP-317 fees, cheaper than the 99 that got count-based flushing rejected.
+**Why.** A floor has three possible behaviors, and each is worse than
+publishing:
 
-**Replaces.** Proposed hard `k_min` batch-size floors with hold-or-pad fallbacks.
+- **Hold.** At 0.77 Orchard-touching transactions per 75-second block and
+  single-digit adoption, k=8 takes about 100 blocks. The expiry budget gives
+  one window and a fragment.
+- **Pad.** This needs decoys, and decoys do not work (finding 10).
+- **Refuse.** This routes the migration to a direct broadcast by the operator.
+  Or it routes it to a wallet error, a total availability kill for any DoS
+  attacker.
+
+A floor met by attacker fill is worse than no floor. At k=8 an attacker
+supplies 7 transactions for 7 ZIP 317 fees.
+
+**Status.** Implemented: there is no runtime floor. Each flush logs
+`flush_size` and `achieved_batch_size` to the hub operator. The hub has no
+metrics endpoint.
 
 ### 10. Drop hub-generated decoys from v1 and say so in the docs, correcting the stated reason. The cheap decoy (an all-dummy Orchard bundle; orchard/src/builder.rs:1243-1246 pads a dummy spend with a zero-valued output to the dummy's own address) is not blocked by cost: it is blocked because it necessarily carries `orchard_value_balance == 0`, and orchard_vb is public on every diverted transaction.
 
-**Why.** An observer partitions any batch by orchard_vb. Real Orchard exits have orchard_vb > 0; all-dummy decoys have orchard_vb == 0, so they cover only the net-zero-shuffle subclass and give exits, the class that most needs cover, nothing. Making a decoy with orchard_vb > 0 means spending a real Orchard note, and NU6.3 closes the pool to new value, so that stock is finite and unreplenishable. A transparent-funded decoy is additionally linkable by funding provenance. The one sustainable design is an all-dummy Orchard bundle whose fee is paid from Ironwood (refillable, shielded, no transparent trail), and it still only covers the zero-balance class, and it still needs commitment-tree and witness state rebuilt on every cold boot inside a diskless enclave. That is a subsystem, not a fallback, and it is not the ~Aug 10 deliverable.
+**Why.** An observer partitions any batch by `orchard_vb`. Real exits have
+`orchard_vb > 0`, and all-dummy decoys have `orchard_vb == 0`. Thus decoys
+give exits, the class that most needs cover, nothing. A decoy with
+`orchard_vb > 0` spends a real Orchard note, and NU6.3 makes that stock
+finite. A transparent-funded decoy is linkable by its funding. The one
+sustainable design, an all-dummy bundle with its fee paid from Ironwood, still
+covers only the zero-balance class. It needs tree and witness state rebuilt at
+each cold boot, so it is a subsystem, out of scope for v1.
 
-**Replaces.** "Decoys cost real on-chain value, so they are a last resort" as the stated reason, and every mitigation that leans on decoys to make a floor reachable.
+**Status.** The hub makes no decoys.
 
 ### 11. Make the shim's last-resort direct broadcast off by default, behind an explicitly named config flag, and make hub REJECTION never a trigger for it (only hub unreachability, after retries and after all hubs have been tried). When enabled it must go over Nym, must not wait for a cadence boundary, and must be counted and reported.
 
-**Why.** Nearly every attack in this set converges on the same final step: get the shim to broadcast directly. That is only possible because the shim fails OPEN on privacy. Making it fail closed removes the whole class in one change, whereas each hub-side fix removes one route into it. Waiting for a flush boundary is actively wrong: the fallback fires when expiry is close and the next multiple of N can be up to 10 blocks out, so aligning converts a privacy degradation into a lost transaction; during a hub outage there is also no other traffic on that cadence, so the alignment creates no cover and just makes the fallback more fingerprintable.
+**Why.** Almost every attack in this set ends in the same step: make the shim
+broadcast directly. Fail-closed removes the whole class in one change. A
+fallback that waits for a flush boundary turns a privacy loss into a lost
+transaction, and during a hub outage it gives no cover.
 
-**Replaces.** "LAST-RESORT DIRECT BROADCAST by the shim before expiry" as unconditional default behaviour.
+**Status.** Implemented in a stronger form. The shim has no direct-broadcast
+path. Each failure on the divert or lookup path fails closed
+(`shim/src/intercept.rs`).
 
 ### 12. Pad every SubmitMigration record to a fixed 64 KiB frame at the shim, before the STEVE/AEAD layer. Emit Acks on a fixed 5 s tick per session, one fixed-ciphertext-length response per tick regardless of how many messages arrived. Correct the trust document: the hub host sees ciphertext plus its exact length and arrival time, not "only ciphertext".
 
-**Why.** Without padding the parent host at the Nym exit defeats the shuffle and the simultaneous publish with no decryption at all: inbound record length is |tx| plus a constant, the outbound sendrawtransaction body is ~2|tx| hex, Orchard transaction sizes are highly variable (this repo's own fixtures are 11,994 and 6,010 bytes) and batches are single-digit, so the size match is a deterministic bijection. Shuffling permutes order, not sizes. Do not use a size ladder (it leaks the one bit) and do not pad to 2 MB (Nym is metered via ticketbooks and measured ~10x slower than clearnet). The Ack payload can carry the nonce and disposition freely since it is under AEAD; only ciphertext length and emission time need to be constant, and a contentless Ack would break the shim's retry and failover decision. Once inbound is padded there is no join key left, so the outbound needs no change and must NOT be dripped out.
+**Why.** Without padding, the parent host at the Nym exit matches each inbound
+record to a published transaction by size, with no decryption. Orchard
+transaction sizes vary (this repository's fixtures are 11,994 and 6,010
+bytes), and batches are single-digit. A shuffle changes the order and keeps
+the sizes. Do not use a size ladder, because it leaks one bit. Do not pad to
+2 MB, because Nym is metered and slow. With padded inbound records no join key
+is left, so the outbound path must NOT be dripped out.
 
-**Replaces.** Unpadded records, immediate per-message Acks, and the claim that the hub host sees only ciphertext.
+**Status.** The 64 KiB frame (`FRAME_BYTES`) is implemented for mixnet and
+HTTP submissions. The fixed 5-second Ack tick is not implemented. Over the
+mixnet, the hub gives each Ack to the driver at once, and the shim does not
+wait for it. `THREAT-MODEL.md` states what the hub host sees.
 
 ## Implementation rules
 
-- Keep expiry as `Option<Height>` end to end and never `unwrap_or(0)`. `expiry_height() == None` means NO expiry, i.e. infinitely far away, not maximally urgent. Under a naive `expiry <= H + margin` comparison a `None` folded to 0 pins the hub into permanent early flush, and under `expiry >= bound` it rejects every legal no-expiry transaction. The same rule must reach the confirmation set, whose drop-when-expired arm otherwise never terminates for such an entry.
+- Keep expiry as `Option<Height>` end to end, and never `unwrap_or(0)`.
+  `expiry_height() == None` means no expiry, that is infinitely far away. A
+  `None` folded to 0 pins a naive `expiry <= H + margin` check into permanent
+  early flush.
 
-- `fn next_flush_height(h: u32, n: u32) -> u32 { ((h / n) + 1) * n }` with saturating arithmetic. Admission: `entry.expiry.map_or(true, |e| e.0 >= next_flush_height(tip, N) + MINING_MARGIN)`. Unit-test the boundaries at `h % N == 0` and `h % N == N - 1`.
+- `fn next_flush_height(h: u32, n: u32) -> u32 { ((h / n) + 1) * n }`, with
+  saturating arithmetic. Admission:
+  `entry.expiry.map_or(true, |e| e.0 >= next_flush_height(tip, N) + MINING_MARGIN)`.
+  Unit-test the boundaries at `h % N == 0` and `h % N == N - 1`. The shipped
+  flush height also waits for the holdoff (finding 2).
 
-- Queue entry: `{ key: [u8;32], txid: Option<transaction::Hash>, expiry: Option<Height>, tx_bytes: Vec<u8>, received_at: Instant, received_height: u32 }`. There is NO channel, session or contributor identifier on the entry, and there must never be one: an operator-to-migration mapping inside the enclave is precisely the linkage the system exists to destroy, and it becomes exposure to enclave compromise, side channels and legal compulsion.
+- A queue entry has NO channel, session or contributor identifier, and must
+  never have one. An operator-to-migration map in the enclave is the linkage
+  that the system exists to destroy.
 
-- Account BYTES, not entries, with variable-size entries and a per-entry cap. Do not pre-allocate 2 MB slots: real Orchard migrations are 2-16 KB, so fixed 2 MB slots waste ~99% of the budget and hand the attacker a cheaper occupancy attack than the memory attack. `MAX_TX_BYTES = FRAME_BYTES - AEAD_AND_HEADER_OVERHEAD`; do not reuse the shim's `MAX_SEND_TX_BYTES = 4 * 1024 * 1024` (intercept.rs:53), which bounds a wallet's HTTP body into a shim and is unrelated.
+- Count the budget in bytes, with variable-size entries and a per-entry cap.
+  Real Orchard migrations are 2 to 16 KB, so fixed 2 MB slots waste about 99%
+  of the budget. They also give the attacker a cheap occupancy attack. Do not reuse
+  the shim's `MAX_SEND_TX_BYTES` (4 MiB). **Status:** `MAX_TX_BYTES` equals
+  `FRAME_BYTES`, 64 KiB. A mixnet frame carries at most `MAX_NYM_TX_BYTES`,
+  that is `FRAME_BYTES` less the 33-byte lookup-reply header. The lanes also
+  cap the queue at 1024 entries.
 
-- Reserve the byte budget and insert the entry BEFORE queuing the Ack. An Ack is a promise; never emit one for an entry that is not resident. Correspondingly, never evict an already-admitted entry: refuse at admission instead. Oldest-first eviction is the worst possible policy here because it evicts the entries closest to expiry, which is exactly the attacker's selection lever.
+- Reserve the byte budget and insert the entry BEFORE the Ack. An Ack is a
+  promise. Never evict an admitted entry; refuse at admission. Oldest-first
+  eviction removes the entries closest to expiry, and that is the attacker's
+  selection lever.
 
-- Give the awaiting-confirmation set its own byte budget and a hard deadline (`received_height + 2N`), then drop and stop resubmitting. That set does not drain at flush and is the structure that actually accumulates. Entries with `expiry == None` need this deadline as their only GC path.
+- Give the awaiting-confirmation set its own byte budget and a hard deadline
+  (`received_height + 2N`). Then drop the entry and stop resubmitting.
+  **Status:** the hub has no confirmation set. It puts an entry with no verdict
+  back into the next flush, at most `MAX_REQUEUE_ATTEMPTS` (8) times. It drops
+  the entry when the entry can no longer be mined before its expiry.
 
-- Resubmit unconfirmed entries by folding them into the NEXT cadence flush's shuffle, never as their own event. A standalone resubmission is a singleton publish tied to one transaction, which is a fresh timing signal for exactly the transaction being protected.
+- Resubmit an unconfirmed entry in the shuffle of the NEXT cadence flush,
+  never as its own event. A publish of one transaction is a timing signal.
 
-- Shuffle with `rand::rngs::OsRng` via `SliceRandom::shuffle` on a `Vec` drained from the map. Do not iterate a `HashMap` and call it shuffled, do not `sort_by_key`, do not seed a `StdRng` from anything reproducible. `rand` is already declared a security dependency in hub/Cargo.toml:53-55; keep that comment true.
+- Shuffle with a CSPRNG through `SliceRandom::shuffle`, on a `Vec` drained
+  from the map. Do not iterate a `HashMap` and call it shuffled. Do not
+  `sort_by_key`. Do not seed from anything reproducible. **Status:**
+  `Queue::drain_shuffled` uses `rand::rng()`, a ChaCha CSPRNG seeded from the
+  operating system.
 
-- Rewrite `ChainClient::broadcast` (chain.rs:122-149) to be concurrent. It currently loops `for node in &self.nodes` sequentially with a 10 s `RPC_TIMEOUT` per call, and the flush would loop over transactions on top of that; k transactions x n nodes with one hung node exceeds a 75 s block interval and reintroduces the ordering the shuffle removes. Spawn the full (tx, node) product with `join_all`, keep the per-call timeout, and assert total flush wall time stays well under one block.
+- Make `ChainClient::broadcast` concurrent. Sequential calls with a 10 s
+  `RPC_TIMEOUT`, and one hung node, overrun a block interval and bring back
+  the order that the shuffle removes. Keep the total flush time well under one
+  block. **Status:** `broadcast_batch` in `src/chain.rs` sends to each endpoint
+  in its own window of `MAX_PUBLISHES_IN_FLIGHT` (24) calls. The 10 s timeout
+  covers the whole call, the handshakes included.
 
-- Rewrite `tip_height` (chain.rs:98-113): concurrent queries, `max()` over successes, monotonic with a small reorg allowance (10 blocks, logged loudly if hit), and a stored `(height, Instant)` so staleness is a wall-clock fact rather than an absence of answers.
+- Speak TLS to the full nodes. Without it, the parent host reads the whole
+  batch before publication. **Status:** the hub speaks gRPC to indexers over
+  TLS. It does not start without `--indexer-tls`, unless
+  `--allow-plaintext-indexer` is set.
 
-- Speak TLS to the full nodes. `chain.rs:166` builds `http://{addr}/`, so today the parent host reads every `getblockchaininfo` and every `sendrawtransaction` body in the clear, which includes the whole batch before it is published. The shim already proves the rustls stack builds under StageX musl.
+- Never log a txid, a transaction body or a per-entry identifier at any
+  level. In a Nitro enclave the tracing output reaches the parent through the
+  console. Log counts, reasons and aggregate timings only.
 
-- Never log a txid, a transaction body, or a per-entry identifier at any level. In a Nitro enclave the tracing output reaches the parent via the console, so `tracing::info!(txid = %h, ...)` hands the host exactly what STEVE exists to withhold. Log counts, reasons and aggregate timings only.
+- Add `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` to
+  the queue and flush modules. A panic in a diskless enclave destroys the
+  queue, and is a fleet-wide privacy event.
 
-- Add `#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]` to the queue and flush modules. A panic in a diskless enclave destroys the queue and the confirmation set, and every shim then walks its retry-failover-fallback ladder simultaneously; an enclave panic is a fleet-wide privacy event, not a crash.
+- Zeroize decrypted transaction bytes on drop, the decrypt scratch buffer
+  included.
 
-- Zeroize decrypted transaction bytes on drop (`zeroize::Zeroizing<Vec<u8>>` or an explicit `Drop`), including the decrypt scratch buffer.
+- Do NOT call `testmempoolaccept`, or any per-submission node query, at
+  admission. It gives the node operator each transaction at its arrival time.
 
-- Do NOT call `testmempoolaccept` (or any per-submission node query) at admission time to filter junk. It leaks each transaction to a node individually at arrival, which is precisely the per-transaction timing signal the batch exists to destroy, handed to the node operator.
+- Count `achieved_batch_size` as node-accepted OR already-known. With
+  send-to-all-hubs, the second hub's publish is already-known.
 
-- Count `achieved_batch_size` as node-accepted OR already-known, using the existing `Publish::AlreadyKnown` arm. With send-to-all-hubs the second hub's publish is already-known by construction, so counting only `Accepted` would report zero on one side of every honest batch.
+- Export metrics to the hub operator only, aggregated and delayed. Never
+  return a batch size or a queue depth down the shim channel. That is a live
+  anonymity-set-size oracle for any party that runs a shim.
 
-- Export metrics to the hub operator only, aggregated and delayed: `flush_size`, `admission_refused{reason}`, `tip_stale_seconds`, `direct_broadcast_events` (reported by shims). Never return a batch-size or queue-depth number down the shim channel: that is a live anonymity-set-size oracle for any party running a shim, and a real-time "the fleet is unprotected right now" feed helps the adversary time the correlation.
+- Keep the shim and hub workspaces separate. Each lockfile is authoritative
+  for its own reproducible build, and a merge couples the attestation
+  measurements. Pin the parse-critical crates identically across both
+  lockfiles. Add a differential test that runs the classifiers of both
+  binaries over one corpus and fails on a disagreement. **Status:** both
+  lockfiles pin `orchard` 0.16.0, `halo2_proofs` 0.4.1 and `zebra-chain`
+  15.0.0.
 
-- Do not merge the shim and hub workspaces. Both are standalone on purpose so each lockfile is authoritative for its own reproducible StageX build, and merging couples the attestation measurements (a shim TLS change would move the hub's build hash) while linking dependencies the hub must not carry. Instead pin the parse-critical crates identically across both lockfiles (they currently drift at orchard 0.15.4/0.15.5 and halo2_proofs 0.3.4/0.3.5) and add a differential test that runs both binaries' classifiers over one corpus and fails on any disagreement.
-
-- Do not make attested build-id equality a runtime gate on the shim side. "Refuse a hub whose classifier build differs" is the unreachable-hub condition, so it converts a version skew into a fleet-wide fallback. Use a monotone compatibility epoch (hub epoch >= shim epoch), log mismatches, and fail closed rather than falling through to broadcast.
+- Do not make attested build-id equality a runtime gate on the shim side.
+  That gate is the unreachable-hub condition, and it turns a version skew into
+  a fleet-wide fallback. Use a monotone compatibility epoch (hub epoch >= shim
+  epoch), log mismatches, and fail closed. **Status:** the shim has no
+  compatibility epoch at this time.
 
 ## Inherent limits: state these, do not paper over them
 
-- At the measured mainnet rate of 0.77 Orchard-touching transactions per block (144-block sample at tip 3,433,105, 2026-08-01) and realistic launch adoption of one to a few operators, batch size at N=10 is Poisson with lambda well under 1. The modal published batch is 0 or 1. For a size-1 batch the anonymity set is the transaction itself and shuffle, simultaneous publish, Nym and the TEE are all irrelevant to it. There is no fix at v1: holding needs a window the 20-block expiry does not permit, decoys do not cover the class that matters, and refusing to publish routes the transaction to a worse leak. State that the anonymity claim does not hold below a stated adoption threshold rather than presenting the batch property as unconditional.
+- **Batch size.** The measured rate is 0.77 Orchard-touching transactions per
+  75-second block (144-block sample at tip 3,433,105, 2026-08-01). With one to
+  a few operators, batch size at N=10 is Poisson with lambda well under 1
+  ("Read this first"). v1 has no fix: holding needs more expiry, decoys miss
+  the class that matters, and a refusal routes to a worse leak. State the
+  adoption threshold below which the anonymity claim does not hold.
 
-- The batch is publicly identifiable. Simultaneous submission to a small set of known full nodes at a publicly known cadence is exactly what an observer clusters on, so anyone can enumerate batch membership and cardinality from public data. This is not fixable by jitter: the simultaneity is what hides intra-batch ordering, and at k=1 there is no ordering to hide, so a randomized offset is pure cost against an adversary who can already see the burst.
+- **The batch is publicly identifiable.** Simultaneous submission to a small
+  set of known full nodes, on a public cadence, is what an observer clusters
+  on. Thus anyone can list the members and the size of a batch from public
+  data. Jitter does not fix this. Simultaneity hides the order in a batch, and
+  at k=1 there is no order to hide.
 
-- Set subtraction is unfixable without a scarce, Sybil-resistant contributor identity. Any adversary who submits j migrations of their own into a window knows which members are theirs and subtracts them; the effective anonymity set is (batch minus attacker's own), and rejecting count-based flushing does not touch this. Under one-way STEVE over Nym the hub also cannot count contributors at all, so "distinct contributors" is not a computable metric and must not gate a privacy decision or be published as one.
+- **Set subtraction** has no fix without a scarce, Sybil-resistant
+  contributor identity. An adversary who submits j migrations into a window
+  subtracts them, so the effective anonymity set is the batch less the
+  attacker's own. Over one-way STEVE on Nym, the hub cannot count
+  contributors. Do not gate a privacy decision on "distinct contributors" or
+  publish it.
 
-- The operator still learns that client IP C submitted an Orchard-touching transaction at time T. It is the one SendTransaction the shim does not forward, so the absence is the signal. The system removes the txid from that link, not the link's existence. Intercepting per-txid queries for diverted migrations adds a second observable of the same kind ("this client polled for its migration"), which is within the same residual.
+- **The operator still learns that client IP C sent a diverted transaction at
+  time T.** This is the one `SendTransaction` that the shim does not forward, so
+  the absence is the signal. The system removes the txid from that link, and
+  the link stays. A lookup for a diverted migration adds a second observable
+  of the same kind.
 
-- The hub sees every migration in plaintext. Enclave compromise, a side channel, or legal compulsion against the hub is total for every migration in flight, and both hub instances share one key so there is no compartmentalisation between them.
+- **The hub sees every migration in plaintext.** Enclave compromise, a side
+  channel or legal compulsion against the hub exposes every migration in
+  flight. Each shim sends each migration to every hub, so one compromised hub
+  exposes all of them.
 
-- Nym is a hard availability dependency and its availability is a privacy property, not a liveness one. Any party who can degrade the shim-to-hub path for the length of a migration's expiry slack chooses the moment that migration is published, and chooses whether it is published in a batch at all.
+- **Nym availability is a privacy property.** A party that can degrade the
+  shim-to-hub path for a migration's expiry slack chooses when that migration
+  is published. It also chooses if the migration goes out in a batch at all.
 
-- The hub host sees ciphertext length and arrival time. Padding to a fixed frame reduces that to per-session record COUNTS, which remain: a session that sent one record owns one member of the batch. That residual is the intended anonymity-set-equals-batch property, so it is acceptable, but it must be written down rather than assumed away.
+- **The hub host sees ciphertext length and arrival time.** A fixed frame
+  reduces this to per-session record counts: a session that sent one record
+  owns one member of the batch. That residual is the intended
+  anonymity-set-equals-batch property, so it is acceptable.
 
-- Sustainable decoys and indistinguishable decoys are disjoint. An all-dummy Orchard bundle is cheap (one ZIP-317 fee, no Orchard notes) but necessarily carries orchard_value_balance == 0, which is public, so it covers only the net-zero-shuffle subclass. Covering an exit requires orchard_vb > 0, which requires spending a real legacy Orchard note, and NU6.3 makes that stock finite and unreplenishable. The diverted population is also heterogeneous in shape (deshields, Orchard-to-Sapling, Orchard-to-Ironwood, V5 and V6, varying action counts), so any batch member with a unique shape has its anonymity set collapse to 1 regardless of k.
+- **Sustainable decoys and indistinguishable decoys are disjoint** (finding
+  10). The diverted population also has many shapes: deshields, Orchard to
+  Sapling, Orchard to Ironwood, V5 and V6, and different action counts. A
+  batch member with a unique shape has an anonymity set of 1 at any k.
 
-- Transactions larger than the fixed 64 KiB frame cannot be privately batched. That is the price of leaking zero bits of length. It is a rare tail (64 KiB accommodates roughly 75 Orchard actions), and the shim must surface it as an error to the wallet rather than falling back to a direct broadcast.
+- **A transaction larger than the 64 KiB frame cannot be privately batched.**
+  That is the price of leaking zero bits of length. It is a rare tail: 64 KiB
+  holds about 19 Orchard actions with their proofs. The shim must return an
+  error to the wallet for it, and must not fall back to a direct broadcast.
 
 ## Decisions for humans
 
-- The single highest-value lever is widening the migration expiry, and it is not a hub decision. 20 blocks is Brave's wallet default, not a consensus constant (librustzcash uses 40, Zingo 100). Widening it would let N grow past 10 and make batch size a real function of adoption instead of a fixed loss. But it must be an EPOCH-CANONICAL change adopted by all wallets in the epoch, in the ZIP 318 sense: a Zeronym-only longer expiry stamps a distinguishing expiryHeight permanently on chain on exactly the transactions being protected, which is worse than the problem it solves. Needs Zooko and the wallet consortium, not the hub team.
+- **Widen the migration expiry.** This is the single highest-value lever, and
+  the hub team does not own it. It must be an epoch-canonical change that all
+  wallets in the epoch adopt, in the ZIP 318 sense. A longer expiry for
+  zero-indexer alone stamps a distinguishing `expiryHeight` on chain, on the
+  transactions that the system protects. **Status:** the hub uses the ZIP 218
+  NU7 default of 120 blocks as its floor (finding 3).
 
-- Mutual STEVE plus consortium-issued shim enrollment. It is the only thing that makes contributor counting, per-contributor share limits, or a j-distinct-channels floor mean anything, because a Nitro attestation document attests the CODE, not the instance, so every shim running the published image produces an equally valid one. This is a governance and admissions question (who gets a credential, who revokes) on an ~Aug 10 deadline; decide it as governance or explicitly defer it, do not design around it.
+- **Mutual STEVE and consortium-issued shim enrollment.** Only this makes
+  contributor counts, per-contributor share limits or a j-distinct-channels
+  floor mean anything. A Nitro attestation document attests the code, and
+  every shim that runs the published image makes an equally valid one. Decide
+  who gets a credential and who revokes it, as governance, or defer it
+  explicitly. **Status:** STEVE is not implemented, and the hub has no
+  submitter ACL.
 
-- Fail-closed is a product decision with a real cost. Making the shim's direct broadcast off by default means a permanent on-chain privacy leak is never traded for a recoverable availability failure, which is right on the merits, but it hands any DoS-capable attacker a total availability kill against every participating operator. Mark and Zooko should sign this off explicitly rather than letting it fall out of a hub-side flag, and the wallet-facing error text is part of the decision.
+- **Fail-closed has a real cost.** It never trades a permanent on-chain
+  privacy leak for a recoverable availability failure. But it gives any DoS
+  attacker a total availability kill against every operator that takes part.
+  Mark and Zooko must sign this off explicitly, with the error text that the
+  wallet shows. **Status:** the shim fails closed (finding 11).
 
-- Whether to gate launch on a measured batch-size distribution rather than on the date. The engineering answer is yes; the ~Aug 10 deadline is a business constraint. If the answer is ship anyway, the adoption threshold below which the anonymity claim does not hold must be stated publicly in the same release.
+- **Gate launch on a measured batch-size distribution, or on the date.** The
+  engineering answer is the distribution. To ship anyway, state publicly in
+  the same release the adoption threshold below which the anonymity claim does
+  not hold.
 
-- Correct the public threat table before anything ships. "Timing correlatable: No" and "does not learn which on-chain transaction or what amount" are false at k=1 and contradict what the trust chapter already concedes. Taylor and Anton should review the corrected wording; an overclaim here is worse than the underlying limit.
+- **Correct the public threat table before anything ships.** "Timing
+  correlatable: No" and "does not learn which on-chain transaction or what
+  amount" are false at k=1. Taylor and Anton must review the corrected
+  wording. `THREAT-MODEL.md` owns that table.
 
-- Whether to fund a v2 decoy subsystem at all, knowing its ceiling: an Ironwood-funded all-dummy Orchard bundle is the only sustainable and unlinkable decoy, and it covers only the orchard_vb == 0 class. It needs Ironwood note, witness and commitment-tree state rebuilt on every cold boot in a diskless enclave, plus a per-hub note partition rule the shared-hub-key design does not currently have.
+- **Fund a v2 decoy subsystem, or do not.** Its ceiling is in finding 10. It
+  also needs a per-hub note partition rule.
 
-- Whether the hub's added chain load is acceptable to the wider community if decoys ever do land: a few thousand extra transactions per day is a visible externality that should be costed and disclosed rather than discovered.
-
+- **Chain load.** If decoys ever land, the hub adds a few thousand
+  transactions per day. Cost and disclose that externality.
