@@ -1,0 +1,32 @@
+# nym-sphinx-chunking from nym 451c2aa (tag nym-binaries-v2026.15-bydgoszcz),
+# substituted via [patch] in hub/Cargo.toml. Why it exists: upstream keeps
+# every incomplete fragment set for 30 minutes with no count or byte cap, and
+# the sender chooses the set id, the total and the position. Anyone who has
+# the hub's Nym address could hold enclave memory at a low packet rate. This
+# copy caps the incomplete sets by count and by bytes (see
+# src/reconstruction.rs, MAX_INCOMPLETE_SETS and MAX_INCOMPLETE_BYTES). The
+# rest is verbatim; workspace dependencies are written out.
+
+[package]
+name = "nym-sphinx-chunking"
+version = "1.21.5-rc.1"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+log = "0.4"
+rand = "0.8.6"
+thiserror = "2.0"
+dashmap = { version = "5.5.3", features = ["serde"] }
+serde = { version = "1.0.219", features = ["derive"] }
+utoipa = "5.2"
+
+nym-sphinx-addressing = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
+nym-sphinx-params = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
+nym-sphinx-types = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
+nym-metrics = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
+nym-crypto = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz", default-features = false, features = ["asymmetric"] }
+
+[target."cfg(target_arch = \"wasm32\")".dependencies.wasmtimer]
+version = "0.4.1"
