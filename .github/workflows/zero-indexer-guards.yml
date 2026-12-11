@@ -324,10 +324,11 @@ jobs:
         working-directory: shim
         run: cargo test --all-targets --features mixnet-driver
 
-  # Kani proof harnesses in the hub (`kani_proofs` modules): the AckV1 and
-  # LookupV1 decoders and both nonce peeks never panic on any input up to 72
-  # bytes, decode_submit never panics on any frame, and both small frames
-  # round-trip for every input; BatchParams::validate is Ok exactly when every
+  # Kani proof harnesses in the hub and the shim (`kani_proofs` modules).
+  # The shim's: decode_ack and decode_lookup_reply never panic, and the ack
+  # round-trips. The hub's: the AckV1 and LookupV1 decoders and both
+  # nonce peeks never panic on any input up to 72 bytes, decode_submit never
+  # panics on any frame, and both small frames round-trip for every input; BatchParams::validate is Ok exactly when every
   # check it documents holds; the tip_guard bounds never panic or overflow
   # for any clock value. The saturation sweep: flush_at, survives_flush_at
   # and the hold check agree with u64 sums except at the one u32::MAX input
@@ -385,3 +386,8 @@ jobs:
       - name: Kani proofs
         working-directory: hub
         run: cargo kani --lib -Z stubbing
+
+      # The shim needs no LFS objects and no stubs.
+      - name: Kani proofs (shim)
+        working-directory: shim
+        run: cargo kani --lib

@@ -205,6 +205,7 @@ impl std::error::Error for WireError {}
 /// The disposition an `AckV1` carries: the hub took responsibility for the
 /// submission, or it refused it with a typed reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AckKind {
     /// The hub holds the bytes and will publish them. Covers both a fresh
     /// admission and a duplicate, exactly as the HTTP path does.
@@ -218,6 +219,7 @@ pub enum AckKind {
 /// own `queue::Refusal` reasons, plus `bad_frame` for a frame the hub could not
 /// decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AckRefusal {
     /// The transaction would expire on or before the flush that would publish it.
     ExpiryTooTight,
@@ -994,5 +996,78 @@ mod tests {
     fn regenerate_wire_vectors() {
         std::fs::write("tests/fixtures/wire_v1_vectors.bin", build_vectors())
             .expect("write the golden vectors");
+    }
+}
+
+/// Kani proof harnesses for the decoders of the frames the shim reads from its
+/// Nym address, `AckV1` and `LookupReplyV1`. Run with `cargo kani --lib` from
+/// `shim`. Each harness covers every input within its stated bound, not a
+/// sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Larger than an ack, so the wrong-length arm is reached from both sides.
+    const MAX_INPUT: usize = 72;
+
+    const _: () = assert!(MAX_INPUT > ACK_BYTES);
+
+    /// `decode_ack` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_ack_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let decoded = decode_ack(&buf[..len]);
+        kani::cover!(decoded.is_ok(), "an ack decodes");
+        kani::cover!(
+            matches!(decoded, Ok((_, AckKind::Refused(_)))),
+            "a refusal decodes"
+        );
+    }
+
+    /// Every nonce and every disposition survives encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn ack_round_trips() {
+        let nonce: Nonce = kani::any();
+        let kind: AckKind = kani::any();
+        assert_eq!(decode_ack(&encode_ack(&nonce, kind)), Ok((nonce, kind)));
+    }
+
+    /// `decode_lookup_reply` returns (never panics) on every `FRAME_BYTES`
+    /// frame and on every shorter prefix of one. When it decodes a `Found`,
+    /// the transaction is exactly the declared length and within the budget;
+    /// a `NotFound` or `Error` carries a zero height and length.
+    #[kani::proof]
+    fn decode_lookup_reply_never_panics() {
+        let buf: Box<[u8; FRAME_BYTES]> = Box::new(kani::any());
+        let len: usize = kani::any();
+        kani::assume(len <= FRAME_BYTES);
+        let frame = &buf[..len];
+        if let Ok((nonce, reply)) = decode_lookup_reply(frame) {
+            assert_eq!(nonce[..], frame[4..20]);
+            let height = u64::from_be_bytes([
+                frame[21], frame[22], frame[23], frame[24], frame[25], frame[26], frame[27],
+                frame[28],
+            ]);
+            let declared = u32::from_be_bytes([frame[29], frame[30], frame[31], frame[32]]);
+            match reply {
+                LookupReply::Found { height: got, tx } => {
+                    assert_eq!(got, height);
+                    assert_eq!(tx.len(), declared as usize);
+                    assert!(tx.len() <= MAX_LOOKUP_REPLY_TX_BYTES);
+                    kani::cover!(tx.len() == MAX_LOOKUP_REPLY_TX_BYTES, "a full-budget reply");
+                    // Skip the zeroizing drop: it wipes up to the budget one
+                    // byte at a time, which Kani unrolls.
+                    std::mem::forget(tx);
+                }
+                LookupReply::NotFound | LookupReply::Error => {
+                    assert!(height == 0 && declared == 0);
+                    kani::cover!(true, "a not_found or error decodes");
+                }
+            }
+        }
     }
 }
