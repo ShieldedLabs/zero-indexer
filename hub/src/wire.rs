@@ -1048,3 +1048,104 @@ mod tests {
             .expect("write the golden vectors");
     }
 }
+
+/// Kani proof harnesses for the `AckV1` and `LookupV1` codecs. Run with
+/// `cargo kani --lib` from `hub`. Each harness covers every input within its
+/// stated bound, not a sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Larger than any frame the codecs accept, so the wrong-length arm is
+    /// reached from both sides.
+    const MAX_INPUT: usize = 72;
+
+    // The never-panic proofs reach the wrong-length arms from both sides only
+    // while the input bound exceeds both frame sizes.
+    const _: () = assert!(MAX_INPUT > ACK_BYTES && MAX_INPUT > LOOKUP_BYTES);
+
+    /// Compile error here when `AckRefusal` gains a variant, so the round-trip
+    /// proof cannot silently skip it. There is deliberately no wildcard arm.
+    fn every_refusal_is_listed(refusal: AckRefusal) {
+        match refusal {
+            AckRefusal::ExpiryTooTight
+            | AckRefusal::TooLarge
+            | AckRefusal::QueueFull
+            | AckRefusal::TipStale
+            | AckRefusal::BadFrame => {}
+        }
+    }
+
+    /// Any disposition: `Accepted`, or `Refused` with every code `from_code`
+    /// accepts.
+    fn any_ack_kind() -> AckKind {
+        if kani::any() {
+            AckKind::Accepted
+        } else {
+            let code: u8 = kani::any();
+            kani::assume(AckRefusal::from_code(code).is_some());
+            let refusal = AckRefusal::from_code(code).unwrap();
+            every_refusal_is_listed(refusal);
+            AckKind::Refused(refusal)
+        }
+    }
+
+    /// `decode_ack` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_ack_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let _ = decode_ack(&buf[..len]);
+    }
+
+    /// Every nonce and every disposition survives encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn ack_round_trips() {
+        let nonce: Nonce = kani::any();
+        let kind = any_ack_kind();
+        assert_eq!(decode_ack(&encode_ack(&nonce, kind)), Ok((nonce, kind)));
+    }
+
+    /// `decode_lookup` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_lookup_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let _ = decode_lookup(&buf[..len]);
+    }
+
+    /// Every nonce and every hash of 0..=MAX_LOOKUP_HASH_BYTES bytes survives
+    /// encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_round_trips() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_LOOKUP_HASH_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_LOOKUP_HASH_BYTES);
+        let hash = &buf[..len];
+        let frame = encode_lookup(&nonce, hash).expect("a hash within the cap encodes");
+        let (got_nonce, got_hash) = decode_lookup(&frame).expect("an encoded frame decodes");
+        assert_eq!(got_nonce, nonce);
+        assert_eq!(got_hash.as_slice(), hash);
+    }
+
+    /// Every hash of MAX_LOOKUP_HASH_BYTES + 1 up to MAX_INPUT bytes is refused
+    /// by `encode_lookup`. The guard is a single `len > cap` comparison, so
+    /// longer hashes take the same branch; the proof itself covers only this
+    /// bounded range.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_over_cap_is_err() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len > MAX_LOOKUP_HASH_BYTES && len <= MAX_INPUT);
+        assert!(encode_lookup(&nonce, &buf[..len]).is_err());
+    }
+}
