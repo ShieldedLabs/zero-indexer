@@ -294,10 +294,12 @@ jobs:
   # Kani proof harnesses in the hub (`kani_proofs` modules): the AckV1 and
   # LookupV1 decoders and both nonce peeks never panic on any input up to 72
   # bytes, decode_submit never panics on any frame, and both small frames
-  # round-trip for every input. About a minute of proving, most of it
-  # decode_submit; the rest is installing Kani and compiling the hub. It runs code fetched at run time
-  # (cargo install), so it gets a read-only token and a pinned checkout. Kani is
-  # pinned to the version the harnesses were written against.
+  # round-trip for every input; BatchParams::validate is Ok exactly when every
+  # check it documents holds; the tip_guard bounds never panic or overflow
+  # for any clock value. About a minute of proving, most of it decode_submit;
+  # the rest is installing Kani and compiling the hub. It runs code fetched at
+  # run time (cargo install), so it gets a read-only token and a pinned
+  # checkout. Kani is pinned to the version the harnesses were written against.
   kani:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
