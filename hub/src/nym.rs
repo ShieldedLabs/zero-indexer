@@ -511,10 +511,18 @@ async fn build_ack(hub: &Hub, frame: &[u8]) -> Option<Vec<u8>> {
 mod kani_proofs {
     use super::*;
 
-    /// The lookup arm's `expect("dispatch checked the header")` cannot fire:
-    /// for every byte string of 0 to 72 bytes that `is_lookup` sends to that
-    /// arm and `decode_lookup` refuses, `peek_lookup_nonce` still recovers a
-    /// nonce.
+    /// The lookup dispatch, for every byte string of 0 to 72 bytes:
+    ///
+    /// * Only an exact `LOOKUP_BYTES` frame takes the lookup arm, so no
+    ///   shorter message earns a full-frame reply (the amplifier `is_lookup`
+    ///   documents).
+    /// * The lookup arm's `expect("dispatch checked the header")` cannot
+    ///   fire: every frame `is_lookup` dispatches that `decode_lookup` refuses
+    ///   still has a nonce from `peek_lookup_nonce`.
+    ///
+    /// The `cover!` shows that such a frame exists, so the second check is
+    /// not vacuous. This covers the gate the listener's `if is_lookup` takes,
+    /// not the async handler behind it.
     #[kani::proof]
     #[kani::unwind(80)]
     fn a_dispatched_lookup_that_fails_to_decode_still_has_a_nonce() {
@@ -522,8 +530,12 @@ mod kani_proofs {
         let len: usize = kani::any();
         kani::assume(len <= buf.len());
         let frame = &buf[..len];
-        if is_lookup(frame) && wire::decode_lookup(frame).is_err() {
-            assert!(wire::peek_lookup_nonce(frame).is_some());
+        if is_lookup(frame) {
+            assert_eq!(frame.len(), wire::LOOKUP_BYTES);
+            if wire::decode_lookup(frame).is_err() {
+                kani::cover!(true, "a dispatched lookup fails to decode");
+                assert!(wire::peek_lookup_nonce(frame).is_some());
+            }
         }
     }
 }
