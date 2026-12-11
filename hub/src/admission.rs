@@ -121,8 +121,9 @@ pub struct Inspected {
     /// `None` means no expiry (ZIP 203 `nExpiryHeight == 0`) or no parse.
     pub expiry: Option<u32>,
     pub lane: Lane,
-    /// One per Orchard, Ironwood and Sapling bundle, in that order, for a
-    /// candidate whose proofs the hub can read.
+    /// One per Orchard and Ironwood bundle, then one per Sapling spend and
+    /// output description, in that order, for a candidate whose proofs the hub
+    /// can read.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard bundle's nullifiers, for a [`Lane::Proven`] candidate only:
     /// what [`crate::spent`] checks against the chain. Empty when the
