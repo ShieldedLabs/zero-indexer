@@ -197,7 +197,7 @@ audit-as-crates-io = true
 audit-as-crates-io = true
 
 [policy.nym-sphinx-chunking]
-audit-as-crates-io = true
+audit-as-crates-io = false
 
 [policy.nym-sphinx-cover]
 audit-as-crates-io = true
@@ -1735,10 +1735,6 @@ version = "1.21.5-rc.1@git:451c2aa3692fc4dc00041b74a352d4158176d9c0"
 criteria = "safe-to-deploy"
 
 [[exemptions.nym-sphinx-anonymous-replies]]
-version = "1.21.5-rc.1@git:451c2aa3692fc4dc00041b74a352d4158176d9c0"
-criteria = "safe-to-deploy"
-
-[[exemptions.nym-sphinx-chunking]]
 version = "1.21.5-rc.1@git:451c2aa3692fc4dc00041b74a352d4158176d9c0"
 criteria = "safe-to-deploy"
 
