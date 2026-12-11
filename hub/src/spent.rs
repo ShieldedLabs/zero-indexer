@@ -1094,4 +1094,79 @@ mod kani_proofs {
         assert_eq!(view.is_current(tip), expected);
         kani::cover!(expected && tip < RESYNC_DEPTH, "current below RESYNC_DEPTH");
     }
+
+    /// A nullifier with this 16-byte prefix. Only the prefix is symbolic:
+    /// `held` reads nothing past it.
+    fn nullifier(prefix: [u8; 16]) -> [u8; 32] {
+        let mut nullifier = [0xa5; 32];
+        nullifier[..16].copy_from_slice(&prefix);
+        nullifier
+    }
+
+    /// `encode_pinned` writes the `held` form of its input, 16 bytes an
+    /// entry, strictly ascending, holding every input and nothing else.
+    /// `N` is fixed per harness: a symbolic length sends Kani through the
+    /// whole of `sort_unstable`. Only `N = 1` finishes: from two inputs on,
+    /// the file's length is symbolic after `dedup`, and the solver does not
+    /// finish in ten minutes. The sort and the dedup are the standard
+    /// library's; the unit test `the_pinned_encoding_sorts_dedups_and_writes_the_held_form`
+    /// covers them.
+    fn check_encode<const N: usize>() {
+        let prefixes: [[u8; 16]; N] = kani::any();
+        let pinned = encode_pinned(prefixes.map(nullifier));
+        let (entries, rest) = pinned.as_chunks::<16>();
+        assert!(rest.is_empty());
+        let entries: Vec<Held> = entries
+            .iter()
+            .map(|entry| Held::from_le_bytes(*entry))
+            .collect();
+        assert!(
+            entries.windows(2).all(|pair| pair[0] < pair[1]),
+            "not strictly ascending"
+        );
+        // A nullifier's held form is its first 16 bytes, little-endian.
+        let expected = prefixes.map(Held::from_le_bytes);
+        assert!(
+            expected.iter().all(|value| entries.contains(value)),
+            "an input is missing"
+        );
+        assert!(
+            entries.iter().all(|entry| expected.contains(entry)),
+            "an entry that is no input"
+        );
+        kani::cover!(N == 1 || entries.len() < N, "a duplicate prefix is removed");
+        kani::cover!(entries.len() == N, "every prefix distinct");
+    }
+
+    /// `pinned_holds` on a file of `N` strictly ascending entries, the form
+    /// `encode_pinned` writes, finds a nullifier exactly when its prefix is an
+    /// entry. The file has a fixed length, so the solver finishes.
+    fn check_holds<const N: usize>() {
+        let entries: [Held; N] = kani::any();
+        kani::assume(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut pinned = Vec::with_capacity(N * 16);
+        for entry in entries {
+            pinned.extend_from_slice(&entry.to_le_bytes());
+        }
+        let prefix: [u8; 16] = kani::any();
+        let found = pinned_holds(&pinned, &nullifier(prefix));
+        // A nullifier's held form is its first 16 bytes, little-endian.
+        assert_eq!(found, entries.contains(&Held::from_le_bytes(prefix)));
+        kani::cover!(found, "a query is found");
+        kani::cover!(!found, "a query is absent");
+    }
+
+    /// [`check_encode`] with one nullifier.
+    #[kani::proof]
+    #[kani::unwind(34)]
+    fn encode_pinned_writes_one_prefix() {
+        check_encode::<1>();
+    }
+
+    /// [`check_holds`] on a file of three entries.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn pinned_holds_finds_exactly_three_entries() {
+        check_holds::<3>();
+    }
 }
