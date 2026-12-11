@@ -51,7 +51,7 @@ jobs:
           # the source of truth and no history is needed.
           fetch-depth: 1
 
-      # hub/data/sapling-nullifiers.bin is in Git LFS. The checkout leaves LFS
+      # hub/data/sapling-nullifiers-*.bin are in Git LFS. The checkout leaves LFS
       # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
       - name: List the LFS objects
         run: git lfs ls-files -l > .lfs-objects

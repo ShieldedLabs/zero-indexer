@@ -37,22 +37,25 @@ fi
 export DOCKER_BUILDKIT=1
 export SOURCE_DATE_EPOCH=1
 
-# The pinned Sapling nullifier file is in Git LFS. Without LFS the checkout and
-# the context hold a short pointer file, and the build stops on a length check.
+# The pinned Sapling nullifier files are in Git LFS. Without LFS the checkout
+# and the context hold short pointer files, and the build stops on a length
+# check.
 if ! git lfs version >/dev/null 2>&1; then
-	echo "FAIL: git lfs is not installed. The build needs the Git LFS file"
-	echo "      hub/data/sapling-nullifiers.bin. Install git-lfs, then run"
+	echo "FAIL: git lfs is not installed. The build needs the Git LFS files"
+	echo "      hub/data/sapling-nullifiers-*.bin. Install git-lfs, then run"
 	echo "      git lfs install and git lfs pull."
 	exit 1
 fi
 
 sh "$HERE/assemble.sh" "$CTX"
 
-if grep -q '^version https://git-lfs' "$CTX/hub/data/sapling-nullifiers.bin"; then
-	echo "FAIL: hub/data/sapling-nullifiers.bin is a Git LFS pointer, not the"
-	echo "      file. Run git lfs pull, then run this script again."
-	exit 1
-fi
+for pinned in "$CTX"/hub/data/sapling-nullifiers-*.bin; do
+	if grep -q '^version https://git-lfs' "$pinned"; then
+		echo "FAIL: $pinned is a Git LFS pointer, not the file."
+		echo "      Run git lfs pull, then run this script again."
+		exit 1
+	fi
+done
 rm -rf "$OUT"
 mkdir -p "$OUT"
 

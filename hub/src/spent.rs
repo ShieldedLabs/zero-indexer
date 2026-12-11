@@ -26,11 +26,11 @@
 //! since Sapling activation, so a mined Sapling bundle from any year, re-signed
 //! into a new transaction, still verifies, and only its old nullifiers refuse
 //! it. The range from Sapling activation to NU6.3 is frozen. The hub binary
-//! therefore carries its mainnet Sapling nullifiers as [`PINNED`], compiled in
-//! from `hub/data/sapling-nullifiers.bin`. Thus `EXPECTED_SHA256` covers them.
-//! A nullifier in the file refuses a Sapling candidate with no quorum, because
-//! the build pins the file and no indexer takes part in it. On testnet and
-//! regtest the pinned set is empty.
+//! therefore carries the Sapling nullifiers of mainnet and testnet, compiled in
+//! from `hub/data/sapling-nullifiers-<network>.bin`. Thus `EXPECTED_SHA256`
+//! covers them. [`pinned`] gives the set of a network. A nullifier in the set
+//! refuses a Sapling candidate with no quorum, because the build pins the file
+//! and no indexer takes part in it. On regtest the pinned set is empty.
 //!
 //! Admission does not wait for the first read. The check is on when at least
 //! `min(2, configured endpoints)` views are current. A full view and a view
@@ -127,18 +127,39 @@ pub fn encode_pinned(nullifiers: impl IntoIterator<Item = [u8; 32]>) -> Vec<u8> 
     held.iter().flat_map(|value| value.to_le_bytes()).collect()
 }
 
-/// Entries in [`PINNED`].
-const PINNED_ENTRIES: usize = 2_125_756;
+/// Entries in [`PINNED_MAINNET`].
+const PINNED_MAINNET_ENTRIES: usize = 2_125_756;
+
+/// Entries in [`PINNED_TESTNET`].
+const PINNED_TESTNET_ENTRIES: usize = 40_075;
 
 /// The Sapling spend nullifiers of mainnet blocks 419,200 to 3,428,142, as
 /// [`encode_pinned`] writes them. Git LFS stores the file.
-pub static PINNED: &[u8] = include_bytes!("../data/sapling-nullifiers.bin");
+static PINNED_MAINNET: &[u8] = include_bytes!("../data/sapling-nullifiers-mainnet.bin");
 
-// When Git LFS is absent, the checkout holds a short pointer file in place of the data.
+/// The Sapling spend nullifiers of testnet blocks 280,000 to 4,133,999, as
+/// [`encode_pinned`] writes them. Git LFS stores the file.
+static PINNED_TESTNET: &[u8] = include_bytes!("../data/sapling-nullifiers-testnet.bin");
+
+// When Git LFS is absent, the checkout holds short pointer files in place of the data.
 const _: () = assert!(
-    PINNED.len() == PINNED_ENTRIES * 16,
-    "hub/data/sapling-nullifiers.bin has the wrong length: run `git lfs pull`"
+    PINNED_MAINNET.len() == PINNED_MAINNET_ENTRIES * 16,
+    "hub/data/sapling-nullifiers-mainnet.bin has the wrong length: run `git lfs pull`"
 );
+const _: () = assert!(
+    PINNED_TESTNET.len() == PINNED_TESTNET_ENTRIES * 16,
+    "hub/data/sapling-nullifiers-testnet.bin has the wrong length: run `git lfs pull`"
+);
+
+/// The pinned Sapling nullifiers of `network`, below [`sync_from`]. Empty on
+/// regtest.
+pub fn pinned(network: Network) -> &'static [u8] {
+    match network {
+        Network::Mainnet => PINNED_MAINNET,
+        Network::Testnet => PINNED_TESTNET,
+        Network::Regtest => &[],
+    }
+}
 
 /// Whether `pinned`, bytes that [`encode_pinned`] wrote, holds `nullifier`.
 fn pinned_holds(pinned: &[u8], nullifier: &[u8; 32]) -> bool {
@@ -948,42 +969,62 @@ mod tests {
         assert!(!pinned_holds(&[], &nf(1)));
     }
 
-    #[test]
-    fn the_pinned_file_is_the_reviewed_file() {
-        let sha = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(PINNED));
-        assert_eq!(
-            sha,
-            "a377cdc22c6157f3cccbc152253df795ecb90078a36b037a41beae95e53129d1"
-        );
-    }
+    /// The two pinned files, with their reviewed SHA-256 and entry count.
+    const PINNED_FILES: [(Network, &str, usize); 2] = [
+        (
+            Network::Mainnet,
+            "a377cdc22c6157f3cccbc152253df795ecb90078a36b037a41beae95e53129d1",
+            PINNED_MAINNET_ENTRIES,
+        ),
+        (
+            Network::Testnet,
+            "c8309dbdd81ff3d0ab866da34ea53dd597f0a3f6204a6921ad5533238ca6ff7f",
+            PINNED_TESTNET_ENTRIES,
+        ),
+    ];
 
     #[test]
-    fn the_pinned_file_is_strictly_ascending() {
-        let (entries, rest) = PINNED.as_chunks::<16>();
-        assert!(rest.is_empty());
-        assert_eq!(entries.len(), PINNED_ENTRIES);
-        assert!(entries
-            .windows(2)
-            .all(|pair| Held::from_le_bytes(pair[0]) < Held::from_le_bytes(pair[1])));
-    }
-
-    #[test]
-    fn the_pinned_file_holds_its_entries_and_no_other_value() {
-        let (entries, _) = PINNED.as_chunks::<16>();
-        for entry in [
-            entries[0],
-            entries[PINNED_ENTRIES / 2],
-            entries[PINNED_ENTRIES - 1],
-        ] {
-            let mut nullifier = [0xa5; 32];
-            nullifier[..16].copy_from_slice(&entry);
-            assert!(pinned_holds(PINNED, &nullifier));
+    fn the_pinned_files_are_the_reviewed_files() {
+        for (network, sha, _) in PINNED_FILES {
+            let got = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(super::pinned(
+                network,
+            )));
+            assert_eq!(got, sha, "{network:?}");
         }
-        // One below the smallest entry.
-        let below = Held::from_le_bytes(entries[0]) - 1;
-        let mut outside = [0; 32];
-        outside[..16].copy_from_slice(&below.to_le_bytes());
-        assert!(!pinned_holds(PINNED, &outside));
+        assert!(super::pinned(Network::Regtest).is_empty());
+    }
+
+    #[test]
+    fn the_pinned_files_are_strictly_ascending() {
+        for (network, _, count) in PINNED_FILES {
+            let (entries, rest) = super::pinned(network).as_chunks::<16>();
+            assert!(rest.is_empty(), "{network:?}");
+            assert_eq!(entries.len(), count, "{network:?}");
+            assert!(
+                entries
+                    .windows(2)
+                    .all(|pair| Held::from_le_bytes(pair[0]) < Held::from_le_bytes(pair[1])),
+                "{network:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_pinned_files_hold_their_entries_and_no_other_value() {
+        for (network, _, count) in PINNED_FILES {
+            let bytes = super::pinned(network);
+            let (entries, _) = bytes.as_chunks::<16>();
+            for entry in [entries[0], entries[count / 2], entries[count - 1]] {
+                let mut nullifier = [0xa5; 32];
+                nullifier[..16].copy_from_slice(&entry);
+                assert!(pinned_holds(bytes, &nullifier), "{network:?}");
+            }
+            // One below the smallest entry.
+            let below = Held::from_le_bytes(entries[0]) - 1;
+            let mut outside = [0; 32];
+            outside[..16].copy_from_slice(&below.to_le_bytes());
+            assert!(!pinned_holds(bytes, &outside), "{network:?}");
+        }
     }
 
     #[test]

@@ -86,14 +86,11 @@ async fn main() -> Result<(), BoxError> {
         "built the Halo2 verifying key and loaded the Sapling verifying keys"
     );
 
-    // The pinned Sapling nullifiers compile into this binary. They are mainnet
-    // nullifiers, so only mainnet uses them.
-    let pinned: &'static [u8] = match config.network {
-        Network::Mainnet => spent::PINNED,
-        Network::Testnet | Network::Regtest => &[],
-    };
-    let revealed =
-        Arc::new(spent::ChainNullifiers::new(chain.endpoint_count()).with_pinned(pinned));
+    // The pinned Sapling nullifiers of the network compile into this binary.
+    let revealed = Arc::new(
+        spent::ChainNullifiers::new(chain.endpoint_count())
+            .with_pinned(spent::pinned(config.network)),
+    );
     let queue = Arc::new(Queue::watching(revealed.clone()));
     queue.set_schedule(params.flush_budget, params.hold_span());
     let tip = Arc::new(TipTracker::new(guard));

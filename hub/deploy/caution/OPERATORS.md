@@ -49,11 +49,11 @@ is a single-hub procedure, and failover is the wrong design.
   `reason=quorum`.
 - **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
   still verifies, so the hub needs the Sapling history. The binary carries the
-  mainnet Sapling nullifiers from Sapling activation up to NU6.3. They compile
-  in from `hub/data/sapling-nullifiers.bin`, so `EXPECTED_SHA256` covers them.
-  On mainnet, the hub refuses a Sapling candidate whose nullifier is in this
-  set at all times, with no quorum. For the live range, Sapling follows the
-  Orchard rule above.
+  mainnet and testnet Sapling nullifiers from Sapling activation up to NU6.3.
+  They compile in from `hub/data/sapling-nullifiers-<network>.bin`, so
+  `EXPECTED_SHA256` covers them. The hub refuses a Sapling candidate whose
+  nullifier is in the set of its network at all times, with no quorum. For
+  the live range, Sapling follows the Orchard rule above.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
   units. The hub keeps a reserve of 50, so a flush carries at most 280: 216 for
   the proven and transparent lanes, and 64 for the unverified lane. A
@@ -75,7 +75,7 @@ Orchard must carry Halo2 proofs that verify, and one that touches Sapling must
 carry Groth16 proofs that verify. Both must carry signatures that verify when
 they have no transparent inputs. Thus each junk entry costs its sender a proof:
 about 2.6 core-seconds for the smallest Halo2 bundle. While its check is on, the
-hub refuses a copy of a mined Orchard or Sapling transaction. On mainnet, the
+hub refuses a copy of a mined Orchard or Sapling transaction. The
 pinned set refuses a copy of a Sapling transaction mined before NU6.3 at all
 times. The hub also refuses a proof that it already published to a verdict.
 Anchors, fees and mempool double spends need chain state that the enclave does
