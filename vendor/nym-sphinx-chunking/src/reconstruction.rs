@@ -341,6 +341,15 @@ impl MessageReconstructor {
         let set_id = fragment.id();
         let set_len = fragment.total_fragments();
 
+        // The first fragment of a set sizes its buffer. A later fragment that
+        // declares another total would index past it.
+        if let Some(buf) = self.reconstructed_sets.get(&set_id) {
+            if buf.fragments.len() != set_len as usize {
+                warn!("fragment for set id {set_id} declares another set size; dropping it");
+                return None;
+            }
+        }
+
         let is_new = !self.reconstructed_sets.contains_key(&set_id);
         if is_new {
             while self.reconstructed_sets.len() >= Self::MAX_INCOMPLETE_SETS {
@@ -666,6 +675,23 @@ mod message_reconstructor {
             out = insert(&mut reconstructor, fragment);
         }
         assert_eq!(out.unwrap().0, message, "a whole message still comes through");
+    }
+
+    #[test]
+    fn a_fragment_with_another_set_size_is_dropped() {
+        let mut reconstructor = MessageReconstructor::default();
+        let small = incomplete_set(3);
+        let first = reconstructor.recover_fragment(small[0].clone()).unwrap();
+        let set_id = first.id();
+        assert!(reconstructor.insert_new_fragment(first).is_none());
+
+        // Same set id, a larger total and a position past the first buffer.
+        let mut raw = incomplete_set(200)[150].clone();
+        raw[..4].copy_from_slice(&small[0][..4]);
+        let other = reconstructor.recover_fragment(raw).unwrap();
+        assert_eq!((other.id(), other.total_fragments()), (set_id, 200));
+        assert!(reconstructor.insert_new_fragment(other).is_none());
+        assert_eq!(reconstructor.reconstructed_sets[&set_id].fragments.len(), 3);
     }
 
     #[test]
