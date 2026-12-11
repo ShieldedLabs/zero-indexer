@@ -47,14 +47,13 @@ is a single-hub procedure, and failover is the wrong design.
   current and not full. With one indexer, its single view is sufficient. The
   log shows `nullifier set synced`, or `nullifier check is off` with
   `reason=quorum`.
-- **Backfills the Sapling nullifiers** once per indexer and after each
-  restart, from Sapling activation up to NU6.3. A Sapling proof from any year
-  still verifies, so this history is necessary. Its mainnet duration is not
-  measured yet. The log shows `Sapling backfill complete for this indexer`.
-- **Fails closed for Sapling.** A Sapling candidate gets a proven slot only when
-  two or more views (or the single view) are current and have the complete
-  backfill. Until then it goes to the unverified lane. The log shows `Sapling
-  check is on` or `Sapling check is off` with `reason=quorum`.
+- **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
+  still verifies, so the hub needs the Sapling history. The binary carries the
+  mainnet and testnet Sapling nullifiers from Sapling activation up to NU6.3.
+  They compile in from `hub/data/sapling-nullifiers-<network>.bin`, so
+  `EXPECTED_SHA256` covers them. The hub refuses a Sapling candidate whose
+  nullifier is in the set of its network at all times, with no quorum. For
+  the live range, Sapling follows the Orchard rule above.
 - **Budgets** each flush by ZIP 218 shielded cost. From NU7 a block holds 330
   units. The hub keeps a reserve of 50, so a flush carries at most 280: 216 for
   the proven and transparent lanes, and 64 for the unverified lane. A
@@ -76,11 +75,12 @@ Orchard must carry Halo2 proofs that verify, and one that touches Sapling must
 carry Groth16 proofs that verify. Both must carry signatures that verify when
 they have no transparent inputs. Thus each junk entry costs its sender a proof:
 about 2.6 core-seconds for the smallest Halo2 bundle. While its check is on, the
-hub refuses a copy of a mined Orchard or Sapling transaction. It also refuses a
-proof that it already published to a verdict. Anchors, fees and mempool double
-spends need chain state that the enclave does not hold, so the network decides
-them. The hub also queues and broadcasts bytes that it cannot parse, in their
-own small lane.
+hub refuses a copy of a mined Orchard or Sapling transaction. The
+pinned set refuses a copy of a Sapling transaction mined before NU6.3 at all
+times. The hub also refuses a proof that it already published to a verdict.
+Anchors, fees and mempool double spends need chain state that the enclave does
+not hold, so the network decides them. The hub also queues and broadcasts bytes
+that it cannot parse, in their own small lane.
 
 **Refusal reasons.** Over HTTP, a refusal is a JSON reply with
 `"disposition": "rejected"` and one of these `reason` values:
@@ -430,8 +430,7 @@ queue holds 64 MiB or 1024 entries
 - **Unverified** (16 entries), free to fill. It takes:
   - unparseable bytes, and a circuit era that this build has no key for;
   - an Orchard or Sapling transaction with transparent inputs;
-  - Sapling outputs with no spend and no Halo2 bundle;
-  - a Sapling transaction while the Sapling check is off.
+  - Sapling outputs with no spend and no Halo2 bundle.
 
 A full lane refuses its own submissions with `queue_full`, and the other lanes
 stay open. `queue_full` also means that the lane's flush budget is spent. A

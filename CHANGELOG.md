@@ -10,6 +10,12 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- The hub binary carries the mainnet and testnet Sapling nullifiers from
+  Sapling activation to NU6.3. They compile in from
+  `hub/data/sapling-nullifiers-<network>.bin`, which Git LFS stores. A build
+  needs Git LFS. After a restart, Sapling candidates get a proven slot at
+  once. The runtime Sapling backfill is gone, and so is the demotion of
+  Sapling candidates to the unverified lane.
 - A shim with a hub refuses `SendTransaction` bytes that do not parse as a
   transaction, with a `SendResponse` error, instead of diverting them. No node
   accepts them, so the hub only published junk through its unverified lane,

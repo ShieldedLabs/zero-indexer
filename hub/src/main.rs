@@ -69,7 +69,28 @@ async fn main() -> Result<(), BoxError> {
         Network::Mainnet => TipGuard::Mainnet,
         Network::Testnet | Network::Regtest => TipGuard::Unguarded,
     };
-    let revealed = Arc::new(spent::ChainNullifiers::new(chain.endpoint_count()));
+    // The Halo2 verifying key, built before any listener opens so no submission
+    // pays for it. Deterministic, under a second on the enclave's four cores.
+    // The Sapling keys load from embedded bytes next to it.
+    let started = std::time::Instant::now();
+    tokio::task::spawn_blocking(|| {
+        std::sync::LazyLock::force(&admission::VERIFYING_KEY);
+        std::sync::LazyLock::force(&admission::SAPLING_VERIFYING_KEYS);
+    })
+    .await?;
+    if let Err(err) = &*admission::SAPLING_VERIFYING_KEYS {
+        return Err(format!("the embedded Sapling verifying keys do not load: {err}").into());
+    }
+    tracing::info!(
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "built the Halo2 verifying key and loaded the Sapling verifying keys"
+    );
+
+    // The pinned Sapling nullifiers of the network compile into this binary.
+    let revealed = Arc::new(
+        spent::ChainNullifiers::new(chain.endpoint_count())
+            .with_pinned(spent::pinned(config.network)),
+    );
     let queue = Arc::new(Queue::watching(revealed.clone()));
     queue.set_schedule(params.flush_budget, params.hold_span());
     let tip = Arc::new(TipTracker::new(guard));
@@ -101,23 +122,6 @@ async fn main() -> Result<(), BoxError> {
             "no tip at startup; refusing admissions until a node answers"
         ),
     }
-
-    // The Halo2 verifying key, built before any listener opens so no submission
-    // pays for it. Deterministic, under a second on the enclave's four cores.
-    // The Sapling keys load from embedded bytes next to it.
-    let started = std::time::Instant::now();
-    tokio::task::spawn_blocking(|| {
-        std::sync::LazyLock::force(&admission::VERIFYING_KEY);
-        std::sync::LazyLock::force(&admission::SAPLING_VERIFYING_KEYS);
-    })
-    .await?;
-    if let Err(err) = &*admission::SAPLING_VERIFYING_KEYS {
-        return Err(format!("the embedded Sapling verifying keys do not load: {err}").into());
-    }
-    tracing::info!(
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "built the Halo2 verifying key and loaded the Sapling verifying keys"
-    );
 
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
 
@@ -151,9 +155,10 @@ async fn main() -> Result<(), BoxError> {
         });
     }
 
-    // The Orchard and Sapling nullifiers the chain has revealed, read on the hub's own
-    // clock. Its first full read took about 15 s on mainnet (2026-11-23),
-    // inside the tip warm-up; admission does not wait for it.
+    // The Orchard and Sapling nullifiers the chain has revealed since NU6.3,
+    // read on the hub's own clock. Its first full read took about 15 s on
+    // mainnet (2026-11-23), inside the tip warm-up; admission does not wait
+    // for it. The pinned file holds the Sapling nullifiers below NU6.3.
     tokio::spawn(spent::run(
         revealed,
         chain.clone(),
