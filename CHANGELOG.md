@@ -23,6 +23,13 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The hub carries a patched copy of `nym-sphinx-chunking` in `vendor/`. It
+  holds at most 1024 incomplete fragment sets and 64 MiB, and evicts the set
+  with the oldest fragment first. Before, any sender to the hub's Nym address
+  could keep incomplete sets in memory for 30 minutes each, with no cap.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed
