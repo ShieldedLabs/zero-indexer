@@ -1042,7 +1042,10 @@ mod tests {
             "failed to verify ZIP-317 transaction rules",
             "block unpaid action limit exceeded",
         ] {
-            assert!(matches!(classify_publish_error(m), Publish::Retryable { .. }), "{m}");
+            assert!(
+                matches!(classify_publish_error(m), Publish::Retryable { .. }),
+                "{m}"
+            );
         }
     }
 
