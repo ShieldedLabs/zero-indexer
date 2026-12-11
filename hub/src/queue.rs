@@ -327,6 +327,7 @@ pub struct Entry {
 struct InFlight {
     cost: u32,
     lane: Lane,
+    bytes: usize,
     bundle_keys: Vec<[u8; 32]>,
     /// Cleared when a burn judges the entry, so the note is free again.
     nullifiers: Vec<[u8; 32]>,
@@ -600,6 +601,22 @@ impl Inner {
         resident.saturating_add(in_flight).saturating_add(new)
     }
 
+    /// Lane counts, entry count and bytes of the batch in flight, less the
+    /// entries resident again and `key`. Admission charges them, as
+    /// [`Self::group_cost`] charges their cost, so a requeue stays within
+    /// the caps.
+    fn flight_load(&self, key: &[u8; 32]) -> ([usize; 3], usize, usize) {
+        let mut lanes = [0; 3];
+        let mut bytes = 0usize;
+        for (held, flight) in &self.in_flight {
+            if held != key && !self.entries.contains_key(held) {
+                lanes[lane_index(flight.lane)] += 1;
+                bytes = bytes.saturating_add(flight.bytes);
+            }
+        }
+        (lanes, lanes.iter().sum(), bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn screen(
         &self,
@@ -683,12 +700,15 @@ impl Inner {
 
         // Reserve the budget and insert BEFORE the caller acknowledges. An
         // acknowledgement is a promise; never emit one for an entry that is not
-        // resident. Full by bytes, by the lane's count, and by the total count
-        // (a requeue may overrun a lane); the same refusal for each, because the
-        // shim reacts to "this hub cannot take it" identically.
-        if self.bytes.saturating_add(len) > max_bytes
-            || self.lanes[lane_index(lane)] >= lane_cap(lane)
-            || self.entries.len() >= MAX_QUEUE_ENTRIES
+        // resident. Full by bytes, by the lane's count, and by the total count,
+        // each with the batch in flight charged, because a requeue puts that
+        // batch back; the same refusal for each, because the shim reacts to
+        // "this hub cannot take it" identically.
+        let (flight_lanes, flight_len, flight_bytes) = self.flight_load(key);
+        let i = lane_index(lane);
+        if self.bytes.saturating_add(flight_bytes).saturating_add(len) > max_bytes
+            || self.lanes[i] + flight_lanes[i] >= lane_cap(lane)
+            || self.entries.len() + flight_len >= MAX_QUEUE_ENTRIES
         {
             return Err(Admission::Refused(Refusal::Full));
         }
@@ -1081,6 +1101,7 @@ impl Queue {
                     InFlight {
                         cost: entry.shielded_cost,
                         lane: entry.lane,
+                        bytes: entry.tx_bytes.len(),
                         bundle_keys: entry.bundle_keys.clone(),
                         nullifiers: entry.nullifiers.clone(),
                         txid: entry.txid.clone(),
@@ -1174,14 +1195,10 @@ impl Queue {
     /// Put back entries a flush drained but could not get a verdict on, so the
     /// next flush offers them again. Returns how many were reinserted.
     ///
-    /// The byte budget and the lane counts are charged again, and may be
-    /// overrun: the queue refilled while the batch was out, and these entries
-    /// were admitted (and their admission acknowledged) BEFORE anything now
-    /// resident. An admission is a promise and this honours the older one;
-    /// `admit` refuses `Full` until the next flush brings the counts back under
-    /// their caps. Resident memory is not made worse by this, because a drained
-    /// batch is already held alongside a refilling queue for the whole flush
-    /// window.
+    /// The byte budget and the lane counts are charged again. They stay
+    /// within their caps: admission during the flight charged this batch
+    /// (see `Inner::flight_load`), so the queue refilled only into the room
+    /// the batch left.
     ///
     /// Same bytes or same proofs already resident (a shim resent during the
     /// window) win, and the returning copy is dropped, so no key is ever counted
@@ -1987,6 +2004,7 @@ mod tests {
             InFlight {
                 cost: 0,
                 lane: Lane::Proven,
+                bytes: 0,
                 bundle_keys: vec![[0xEE; 32]],
                 nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
                 txid: Some("held".into()),
@@ -3130,5 +3148,40 @@ mod tests {
             }
         );
         assert_eq!(q.len(), 1);
+    }
+
+    /// Free junk admitted while a batch is out, and the batch put back, stay
+    /// within every lane cap, so the proven lane keeps its room.
+    #[test]
+    fn requeued_junk_stays_within_the_lane_caps() {
+        let q = Queue::new();
+        let (mut leg, mut seed) = (1u64, 0u32);
+        for _ in 0..10 {
+            let (batch, flight) = q.begin_flight(100, None);
+            while admitted(q.admit(&second_leg(V6_ORCHARD_ONLY, leg), 100, N, MARGIN)) {
+                leg += 1;
+            }
+            leg += 1;
+            loop {
+                let mut junk = vec![0xffu8; 64];
+                junk[..4].copy_from_slice(&seed.to_le_bytes());
+                seed += 1;
+                if !admitted(q.admit(&junk, 100, N, MARGIN)) {
+                    break;
+                }
+            }
+            q.requeue(batch, 100, N, MARGIN);
+            drop(flight);
+            let lanes = q.lock().lanes;
+            assert!(
+                lanes[lane_index(Lane::Transparent)] <= TRANSPARENT_LANE_ENTRIES,
+                "{lanes:?}"
+            );
+            assert!(
+                lanes[lane_index(Lane::Unverified)] <= UNVERIFIED_LANE_ENTRIES,
+                "{lanes:?}"
+            );
+        }
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
     }
 }

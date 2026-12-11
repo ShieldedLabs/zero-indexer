@@ -23,6 +23,13 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The hub queue counts the batch in flight against its entry, lane and byte
+  caps, as it already did for cost. Before, free transparent and unverified
+  entries that the nodes did not judge came back over the caps at each flush,
+  until the queue was full and refused proven entries too.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed
