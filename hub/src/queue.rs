@@ -3132,3 +3132,116 @@ mod tests {
         assert_eq!(q.len(), 1);
     }
 }
+
+/// Kani proof harnesses for the queue's saturating arithmetic. Run with
+/// `cargo kani --lib` from `hub`. Each one checks that a comparison made on
+/// saturated `u32` or `usize` values decides as the same arithmetic in `u64`
+/// or `u128` does, for every input within its stated bound.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use std::sync::PoisonError;
+
+    /// `flush_at`, for every tip, hold, spent boundary and mode, at interval
+    /// `n`, is the schedule computed in `u64` and clamped to `u32::MAX`: the
+    /// next multiple of `n` above the floor (the tip, raised to the spent
+    /// boundary while admitting), or the hold's end if that is later; while
+    /// draining, the hold's end alone.
+    ///
+    /// Then `survives_flush_at` on it decides as `expiry >= schedule +
+    /// margin` in `u64` does, except for one input: an expiry of `u32::MAX`
+    /// against a schedule plus margin past `u32::MAX`, which the saturated
+    /// sum admits and the wide sum refuses.
+    ///
+    /// The interval is fixed per harness: a symbolic divisor is beyond what
+    /// the solver finishes here.
+    fn check_flush_at(n: u32) {
+        // Not through `set_schedule`: a lock calls into pthreads on macOS,
+        // which Kani does not model. `flush_at` reads only these fields.
+        let mut queue = Queue::new();
+        let q = queue
+            .inner
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        q.hold_span = kani::any();
+        q.hold_from = kani::any();
+        q.spent_boundary = kani::any();
+        let tip: u32 = kani::any();
+        let draining: bool = kani::any();
+        let admission: bool = kani::any();
+
+        let at = q.flush_at(tip, n, draining, admission);
+
+        // The schedule in u64: the next multiple of `n` above the floor, or
+        // the hold's end if later; while draining, the hold's end alone.
+        // `n` is a constant, so the u64 division and product stay cheap.
+        let wide = u64::from;
+        let max = wide(u32::MAX);
+        let floor = match q.spent_boundary {
+            Some(boundary) if admission => tip.max(boundary),
+            _ => tip,
+        };
+        let next = (wide(floor) / wide(n) + 1) * wide(n);
+        let hold = q.hold_from.map(|from| wide(from) + wide(q.hold_span));
+        let exact = match hold {
+            None => next,
+            Some(until) if draining => until,
+            Some(until) => next.max(until),
+        };
+        assert_eq!(
+            wide(at),
+            exact.min(max),
+            "flush_at is not the u64 schedule, clamped"
+        );
+        if !draining {
+            assert!(
+                at > floor || at == u32::MAX,
+                "a flush at or below the floor"
+            );
+        }
+        if let Some(until) = hold {
+            assert!(wide(at) >= until.min(max), "a flush before the hold ends");
+        }
+        kani::cover!(
+            n == 1 || (!draining && hold == Some(exact) && exact % wide(n) != 0),
+            "the hold's end, off the cadence"
+        );
+        kani::cover!(exact > max, "the schedule saturates");
+
+        let expiry: u32 = kani::any();
+        let margin: u32 = kani::any();
+        let saturated = survives_flush_at(Some(expiry), at, margin);
+        let exactly = wide(expiry) >= exact + wide(margin);
+        assert!(
+            saturated == exactly || (expiry == u32::MAX && exact + wide(margin) > max),
+            "survives_flush_at disagrees with u64 outside the one known input"
+        );
+        kani::cover!(saturated != exactly, "the expiry u32::MAX disagreement");
+        kani::cover!(saturated && exactly, "survives");
+        kani::cover!(!saturated && !exactly, "expires");
+        // The queue's drop is not what this proof is about.
+        std::mem::forget(queue);
+    }
+
+    /// [`check_flush_at`] at the shipped interval, which does not divide 2^32.
+    #[kani::proof]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn flush_at_at_the_shipped_interval() {
+        check_flush_at(crate::batcher::FLUSH_INTERVAL_BLOCKS);
+    }
+
+    /// [`check_flush_at`] at an interval that divides 2^32, so the boundary
+    /// past the last one is exactly 2^32.
+    #[kani::proof]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn flush_at_at_an_interval_dividing_2_32() {
+        check_flush_at(64);
+    }
+
+    /// [`check_flush_at`] at interval 1, where every height is a boundary.
+    #[kani::proof]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn flush_at_at_interval_one() {
+        check_flush_at(1);
+    }
+}
