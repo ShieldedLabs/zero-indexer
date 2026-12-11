@@ -41,7 +41,13 @@ struct ReconstructionBuffer {
 
     /// The timestamp of the last received fragment. Used for cleaning up stale buffers.
     last_fragment_timestamp: Instant,
+
+    /// Heap bytes this buffer holds: its slots and the payloads received.
+    bytes: usize,
 }
+
+/// Heap bytes of one empty slot of a `ReconstructionBuffer`.
+const SLOT_BYTES: usize = std::mem::size_of::<Option<Fragment>>();
 
 /// Type alias representing fully reconstructed message - its original data and list of all
 /// set ids used for the reconstructions processed so that they could be used for replay prevention.
@@ -67,6 +73,7 @@ impl ReconstructionBuffer {
             next_fragments_set_id: None,
             fragments: fragments_buffer,
             last_fragment_timestamp: Instant::now(),
+            bytes: size as usize * SLOT_BYTES,
         }
     }
 
@@ -136,6 +143,10 @@ impl ReconstructionBuffer {
                 fragment.id()
             );
         }
+        if let Some(old) = &self.fragments[fragment_index] {
+            self.bytes = self.bytes.saturating_sub(old.payload().len());
+        }
+        self.bytes = self.bytes.saturating_add(fragment.payload().len());
         self.fragments[fragment_index] = Some(fragment);
         if self.is_done_receiving() {
             self.is_complete = true;
@@ -168,12 +179,42 @@ pub struct MessageReconstructor {
     // maximum sized sets but without one of required fragments. All of the received
     // data will be kept on the heap indefinitely in the current implementation.
     reconstructed_sets: HashMap<i32, ReconstructionBuffer>,
+
+    /// The sum of `bytes` over `reconstructed_sets`.
+    bytes: usize,
 }
 
 impl MessageReconstructor {
     // We want to be very conservative here. We remove these to avoid memory leaks, but it's okay
     // to wait for a long time before we do so.
     const INCOMPLETE_MESSAGE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+    /// The most sets held at once. A new set past it evicts the set that
+    /// received a fragment least recently.
+    pub const MAX_INCOMPLETE_SETS: usize = 1024;
+
+    /// The most heap bytes the held sets may use. Past it, the sets that
+    /// received a fragment least recently are evicted.
+    pub const MAX_INCOMPLETE_BYTES: usize = 64 * 1024 * 1024;
+
+    /// Remove the set that received a fragment least recently, other than
+    /// `keep`. Returns false when there is none.
+    fn evict_oldest(&mut self, keep: i32) -> bool {
+        let oldest = self
+            .reconstructed_sets
+            .iter()
+            .filter(|(id, _)| **id != keep)
+            .min_by_key(|(_, set_buf)| set_buf.last_fragment_timestamp)
+            .map(|(id, _)| *id);
+        let Some(id) = oldest else {
+            return false;
+        };
+        if let Some(set_buf) = self.reconstructed_sets.remove(&id) {
+            self.bytes = self.bytes.saturating_sub(set_buf.bytes);
+            debug!("Evicting fragment set {id}: the reconstruction buffers are full");
+        }
+        true
+    }
 
     /// Creates an empty `MessageReconstructor`.
     pub fn new() -> Self {
@@ -264,6 +305,10 @@ impl MessageReconstructor {
         debug_assert!(self.is_set_fully_received(set_id));
         self.reconstructed_sets
             .remove(&set_id)
+            .map(|set_buf| {
+                self.bytes = self.bytes.saturating_sub(set_buf.bytes);
+                set_buf
+            })
             .unwrap()
             .reconstruct_set_data()
     }
@@ -296,12 +341,30 @@ impl MessageReconstructor {
         let set_id = fragment.id();
         let set_len = fragment.total_fragments();
 
+        let is_new = !self.reconstructed_sets.contains_key(&set_id);
+        if is_new {
+            while self.reconstructed_sets.len() >= Self::MAX_INCOMPLETE_SETS {
+                if !self.evict_oldest(set_id) {
+                    break;
+                }
+            }
+        }
+
         let buf = self
             .reconstructed_sets
             .entry(set_id)
             .or_insert_with(|| ReconstructionBuffer::new(set_len));
 
+        let before = if is_new { 0 } else { buf.bytes };
         buf.insert_fragment(fragment);
+        let after = buf.bytes;
+        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
+        while self.bytes > Self::MAX_INCOMPLETE_BYTES {
+            if !self.evict_oldest(set_id) {
+                break;
+            }
+        }
+
         if self.is_message_fully_received(set_id) {
             Some(self.reconstruct_message(set_id))
         } else {
@@ -331,6 +394,11 @@ impl MessageReconstructor {
             }
             keep
         });
+        self.bytes = self
+            .reconstructed_sets
+            .values()
+            .map(|set_buf| set_buf.bytes)
+            .sum();
     }
 }
 
@@ -553,6 +621,70 @@ mod message_reconstructor {
 
     // just some arbitrary value to use in tests
     const AVAILABLE_PLAINTEXT_SIZE: usize = 1024;
+
+    /// The fragments of one unlinked set of `fragments` fragments, last one
+    /// left out.
+    fn incomplete_set(fragments: usize) -> Vec<Vec<u8>> {
+        let message = vec![7u8; unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE) * fragments];
+        let mut raw: Vec<_> =
+            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
+                .into_iter()
+                .flat_map(|fragment_set| fragment_set.into_iter())
+                .map(|x| x.into_bytes())
+                .collect();
+        assert_eq!(raw.len(), fragments);
+        raw.pop();
+        raw
+    }
+
+    fn insert(reconstructor: &mut MessageReconstructor, raw: &[u8]) -> Option<ReconstructedMessage> {
+        let fragment = reconstructor.recover_fragment(raw.to_vec()).unwrap();
+        reconstructor.insert_new_fragment(fragment)
+    }
+
+    #[test]
+    fn incomplete_sets_are_capped_by_count() {
+        let mut reconstructor = MessageReconstructor::default();
+        for _ in 0..MessageReconstructor::MAX_INCOMPLETE_SETS + 50 {
+            let raw = incomplete_set(255);
+            assert!(insert(&mut reconstructor, &raw[0]).is_none());
+        }
+        assert_eq!(
+            reconstructor.reconstructed_sets.len(),
+            MessageReconstructor::MAX_INCOMPLETE_SETS
+        );
+
+        let message = vec![9u8; 3 * unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)];
+        let raw: Vec<_> =
+            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
+                .into_iter()
+                .flat_map(|fragment_set| fragment_set.into_iter())
+                .map(|x| x.into_bytes())
+                .collect();
+        let mut out = None;
+        for fragment in &raw {
+            out = insert(&mut reconstructor, fragment);
+        }
+        assert_eq!(out.unwrap().0, message, "a whole message still comes through");
+    }
+
+    #[test]
+    fn incomplete_sets_are_capped_by_bytes() {
+        let mut reconstructor = MessageReconstructor::default();
+        for _ in 0..400 {
+            for fragment in incomplete_set(200) {
+                assert!(insert(&mut reconstructor, &fragment).is_none());
+            }
+            assert!(reconstructor.bytes <= MessageReconstructor::MAX_INCOMPLETE_BYTES);
+        }
+        let held: usize = reconstructor
+            .reconstructed_sets
+            .values()
+            .map(|set_buf| set_buf.bytes)
+            .sum();
+        assert_eq!(reconstructor.bytes, held);
+        assert!(reconstructor.reconstructed_sets.len() < 400, "some sets were evicted");
+    }
 
     #[test]
     #[should_panic]
@@ -944,6 +1076,7 @@ mod message_reconstructor {
                 next_fragments_set_id: None,
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -955,6 +1088,7 @@ mod message_reconstructor {
                 next_fragments_set_id: None,
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -1095,6 +1229,7 @@ mod message_reconstructor {
                 next_fragments_set_id: Some(1234),
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -1106,6 +1241,7 @@ mod message_reconstructor {
                 next_fragments_set_id: Some(123),
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -1117,6 +1253,7 @@ mod message_reconstructor {
                 next_fragments_set_id: Some(12),
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -1128,6 +1265,7 @@ mod message_reconstructor {
                 next_fragments_set_id: None,
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
 
@@ -1180,6 +1318,7 @@ mod message_reconstructor {
                 next_fragments_set_id: Some(1234),
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
         reconstructor.reconstructed_sets.insert(
@@ -1190,6 +1329,7 @@ mod message_reconstructor {
                 next_fragments_set_id: None,
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
         assert_eq!(reconstructor.previous_linked_set_id(12345), None);
@@ -1242,6 +1382,7 @@ mod message_reconstructor {
                 next_fragments_set_id: Some(1234),
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
         reconstructor.reconstructed_sets.insert(
@@ -1252,6 +1393,7 @@ mod message_reconstructor {
                 next_fragments_set_id: None,
                 fragments: vec![],
                 last_fragment_timestamp: Instant::now(),
+                bytes: 0,
             },
         );
         assert_eq!(reconstructor.next_linked_set_id(12345), Some(1234));
