@@ -23,6 +23,13 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The hub burns a proof that every node refuses under the ZIP 317 fee rules
+  (unpaid actions, or a fee below the minimum rate). Before, such a refusal
+  was retryable, so one zero-fee proof against an unknown anchor came back at
+  each flush and held a proven slot for the life of the process.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed
