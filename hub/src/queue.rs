@@ -3212,7 +3212,7 @@ mod kani_proofs {
         let expiry: u32 = kani::any();
         let margin: u32 = kani::any();
         let saturated = survives_flush_at(Some(expiry), at, margin);
-        let exactly = at < u32::MAX && wide(expiry) >= wide(at) + wide(margin);
+let exactly = wide(expiry) >= wide(at) + wide(margin);
         assert!(
             saturated == exactly || expiry == u32::MAX,
             "survives_flush_at disagrees with u64 outside expiry u32::MAX"
