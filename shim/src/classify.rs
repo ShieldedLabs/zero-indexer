@@ -339,14 +339,7 @@ pub fn fits_a_flush(cost: u32, proven_eligible: bool) -> bool {
 /// lane can never leave the hub queue, so it passes through. Such a large
 /// transaction is distinct on chain anyway, so a batch hides little of it.
 pub fn is_divertible_sapling(tx: &Transaction) -> bool {
-    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    let halo2 =
-        count(tx.orchard_actions().count()).saturating_add(count(tx.ironwood_actions().count()));
-    let cost = count(tx.sapling_spends_count())
-        .saturating_add(count(tx.sapling_outputs().count()))
-        .saturating_add(halo2);
-    let proven_eligible = tx.inputs().is_empty() && (tx.sapling_spends_count() > 0 || halo2 > 0);
-    is_sapling_touching(tx) && fits_a_flush(cost, proven_eligible)
+    DivertFacts::of(tx).divertible_sapling()
 }
 
 /// The second arm: the transaction spends a transparent output and has
@@ -361,11 +354,75 @@ pub fn is_divertible_sapling(tx: &Transaction) -> bool {
 /// through zebra's `has_shielded_data`, which also reads the bundle flags: a
 /// bundle with both flags off is still a bundle.
 pub fn is_transparent_only_spend(tx: &Transaction) -> bool {
-    tx.spent_outpoints().next().is_some()
-        && tx.joinsplit_count() == 0
-        && !tx.has_sapling_shielded_data()
-        && !tx.has_orchard_shielded_data()
-        && !tx.has_ironwood_shielded_data()
+    DivertFacts::of(tx).transparent_only_spend()
+}
+
+/// The facts of a transaction the turnstile predicate reads, and nothing
+/// else. [`DivertFacts::divert`] decides on these alone, so the decision is
+/// a pure function of booleans and counts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
+pub struct DivertFacts {
+    /// An Orchard bundle is present ([`is_orchard_touching`]).
+    pub orchard: bool,
+    /// Sapling data is present ([`is_sapling_touching`]).
+    pub sapling: bool,
+    /// An Ironwood bundle is present.
+    pub ironwood: bool,
+    /// The transaction spends a transparent output. A coinbase input is not
+    /// a spend.
+    pub spends_outpoint: bool,
+    /// Transparent inputs, a coinbase input included.
+    pub inputs: usize,
+    pub joinsplits: usize,
+    pub sapling_spends: usize,
+    pub sapling_outputs: usize,
+    pub orchard_actions: usize,
+    pub ironwood_actions: usize,
+}
+
+impl DivertFacts {
+    /// Read the facts off a parsed transaction.
+    pub fn of(tx: &Transaction) -> Self {
+        Self {
+            orchard: tx.has_orchard_shielded_data(),
+            sapling: tx.has_sapling_shielded_data(),
+            ironwood: tx.has_ironwood_shielded_data(),
+            spends_outpoint: tx.spent_outpoints().next().is_some(),
+            inputs: tx.inputs().len(),
+            joinsplits: tx.joinsplit_count(),
+            sapling_spends: tx.sapling_spends_count(),
+            sapling_outputs: tx.sapling_outputs().count(),
+            orchard_actions: tx.orchard_actions().count(),
+            ironwood_actions: tx.ironwood_actions().count(),
+        }
+    }
+
+    /// The turnstile predicate: the Orchard arm, the Sapling arm, or the
+    /// transparent-only spend arm.
+    pub fn divert(&self) -> bool {
+        self.orchard || self.divertible_sapling() || self.transparent_only_spend()
+    }
+
+    /// The Sapling arm: Sapling data that fits its hub lane in one flush.
+    pub fn divertible_sapling(&self) -> bool {
+        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let halo2 = count(self.orchard_actions).saturating_add(count(self.ironwood_actions));
+        let cost = count(self.sapling_spends)
+            .saturating_add(count(self.sapling_outputs))
+            .saturating_add(halo2);
+        let proven_eligible = self.inputs == 0 && (self.sapling_spends > 0 || halo2 > 0);
+        self.sapling && fits_a_flush(cost, proven_eligible)
+    }
+
+    /// The transparent-only spend arm.
+    pub fn transparent_only_spend(&self) -> bool {
+        self.spends_outpoint
+            && self.joinsplits == 0
+            && !self.sapling
+            && !self.orchard
+            && !self.ironwood
+    }
 }
 
 /// How many Orchard actions the transaction carries. Zero means no Orchard
@@ -407,8 +464,9 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
 
     // The predicate. Presence of an Orchard bundle or of Sapling data, or a
     // transparent-only spend.
-    let transparent_only = is_transparent_only_spend(&tx);
-    let class = if is_orchard_touching(&tx) || is_divertible_sapling(&tx) || transparent_only {
+    let facts = DivertFacts::of(&tx);
+    let transparent_only = facts.transparent_only_spend();
+    let class = if facts.divert() {
         Class::Migration
     } else {
         Class::PassThrough
@@ -671,5 +729,48 @@ mod branch_id_tests {
         assert!(!fits_a_flush(PROVEN_LANE_BUDGET + 1, true));
         assert!(fits_a_flush(UNVERIFIED_LANE_BUDGET, false));
         assert!(!fits_a_flush(UNVERIFIED_LANE_BUDGET + 1, false));
+    }
+}
+
+/// Kani proof harness for the turnstile decision. Run with `cargo kani --lib`
+/// from `shim`. It covers every input, not a sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For every set of facts, `divert` is the Orchard arm, or Sapling data
+    /// whose cost, summed in `u128`, fits its lane, or a transparent-only
+    /// spend. The saturated `u32` cost decides as the wide sum does, for every
+    /// count up to `usize::MAX`. An Ironwood-only transaction passes through.
+    #[kani::proof]
+    fn divert_decides_on_the_wide_cost() {
+        let f: DivertFacts = kani::any();
+        let wide = |n: usize| n as u128;
+        let halo2 = wide(f.orchard_actions) + wide(f.ironwood_actions);
+        let cost = wide(f.sapling_spends) + wide(f.sapling_outputs) + halo2;
+        let proven = f.inputs == 0 && (f.sapling_spends > 0 || halo2 > 0);
+        let budget = if proven {
+            PROVEN_LANE_BUDGET
+        } else {
+            UNVERIFIED_LANE_BUDGET
+        };
+        let sapling = f.sapling && cost <= u128::from(budget);
+        let transparent =
+            f.spends_outpoint && f.joinsplits == 0 && !f.sapling && !f.orchard && !f.ironwood;
+        let diverted = f.divert();
+        assert_eq!(diverted, f.orchard || sapling || transparent);
+        if f.ironwood && !f.orchard && !f.sapling {
+            assert!(!diverted, "an Ironwood-only transaction is diverted");
+        }
+        kani::cover!(diverted && !f.orchard && sapling, "the Sapling arm diverts");
+        kani::cover!(diverted && transparent, "the transparent arm diverts");
+        kani::cover!(
+            f.sapling && !diverted && cost > u128::from(u32::MAX),
+            "a Sapling cost past u32::MAX passes through"
+        );
+        kani::cover!(
+            f.sapling && diverted && proven && cost == u128::from(PROVEN_LANE_BUDGET),
+            "a full proven lane diverts"
+        );
     }
 }
