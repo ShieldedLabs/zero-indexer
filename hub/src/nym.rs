@@ -505,6 +505,29 @@ async fn build_ack(hub: &Hub, frame: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Kani proof harness for the lookup dispatch. Run with `cargo kani --lib`
+/// from `hub`.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// The lookup arm's `expect("dispatch checked the header")` cannot fire:
+    /// for every byte string of 0 to 72 bytes that `is_lookup` sends to that
+    /// arm and `decode_lookup` refuses, `peek_lookup_nonce` still recovers a
+    /// nonce.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn a_dispatched_lookup_that_fails_to_decode_still_has_a_nonce() {
+        let buf: [u8; 72] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= buf.len());
+        let frame = &buf[..len];
+        if is_lookup(frame) && wire::decode_lookup(frame).is_err() {
+            assert!(wire::peek_lookup_nonce(frame).is_some());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
