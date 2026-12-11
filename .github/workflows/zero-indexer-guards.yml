@@ -294,7 +294,8 @@ jobs:
   # Kani proof harnesses in the hub (`kani_proofs` modules): the AckV1 and
   # LookupV1 decoders never panic on any input up to 72 bytes, and both frames
   # round-trip for every input; BatchParams::validate is Ok exactly when every
-  # check it documents holds. A few seconds of proving; the rest is
+  # check it documents holds; the tip_guard bounds never panic or overflow
+  # for any clock value. A few seconds of proving; the rest is
   # installing Kani and compiling the hub. It runs code fetched at run time
   # (cargo install), so it gets a read-only token and a pinned checkout. Kani is
   # pinned to the version the harnesses were written against.
