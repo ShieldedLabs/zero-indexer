@@ -106,8 +106,12 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The HTTP/2 receive window of an indexer call, per stream and per
-/// connection. An indexer can send at most this much ahead of what the hub has
-/// read, so it bounds what h2 holds unread, frame headers included.
+/// connection: what an indexer can send ahead of what the hub has read. It
+/// bounds the DATA frames that h2 holds for a call, so it bounds the memory
+/// of a reply in small frames: about 29 MiB at 64 KiB, and 234 MiB at
+/// 256 KiB, for 1-byte frames (test peaks, mock included). The cost is
+/// throughput: one window per round trip, so a 2 MB reply over a 160 ms
+/// round trip takes about 5 s of the 10 s call budget.
 const INDEXER_RECEIVE_WINDOW: u32 = 64 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer

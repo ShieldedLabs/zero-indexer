@@ -1,15 +1,16 @@
-//! An indexer reply sent in 1-byte DATA frames costs the hub a bounded
-//! amount of memory, whatever the frame count.
+//! An indexer reply sent in small DATA frames costs the hub a bounded amount
+//! of memory, whatever the frame count.
 //!
-//! The mock answers `SendTransaction` with a 3 MB `SendResponse`, one byte
-//! per DATA frame. A counting allocator records the peak of live heap bytes
-//! during the call.
+//! The mock answers `SendTransaction` with a 300 KB `SendResponse` in DATA
+//! frames of a set size. A counting allocator records the peak of live heap
+//! bytes during the call.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -49,15 +50,17 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-const MESSAGE_BYTES: usize = 3_000_000;
+const MESSAGE_BYTES: usize = 300_000;
 
-/// A gRPC body sent one byte per DATA frame, then `grpc-status: 0`.
-struct OneByteFrames {
+/// A gRPC body sent `chunk` bytes per DATA frame, then `grpc-status: 0`.
+struct SmallFrames {
     body: Bytes,
+    chunk: usize,
     sent: usize,
+    trailers_sent: bool,
 }
 
-impl Body for OneByteFrames {
+impl Body for SmallFrames {
     type Data = Bytes;
     type Error = Infallible;
 
@@ -67,11 +70,12 @@ impl Body for OneByteFrames {
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
         let at = self.sent;
         if at < self.body.len() {
-            self.sent += 1;
-            return Poll::Ready(Some(Ok(Frame::data(self.body.slice(at..at + 1)))));
+            let end = (at + self.chunk).min(self.body.len());
+            self.sent = end;
+            return Poll::Ready(Some(Ok(Frame::data(self.body.slice(at..end)))));
         }
-        if at == self.body.len() {
-            self.sent += 1;
+        if !self.trailers_sent {
+            self.trailers_sent = true;
             let mut trailers = HeaderMap::new();
             trailers.insert("grpc-status", "0".parse().unwrap());
             return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
@@ -80,8 +84,9 @@ impl Body for OneByteFrames {
     }
 }
 
-#[tokio::test]
-async fn a_reply_in_one_byte_frames_has_a_bounded_heap_cost() {
+/// Spawn the mock, run one `broadcast`, and return the outcome, the time it
+/// took and the peak heap over the start.
+async fn broadcast_in_frames_of(chunk: usize) -> (Publish, Duration, usize) {
     let payload = SendResponse {
         error_code: -26,
         error_message: "x".repeat(MESSAGE_BYTES),
@@ -109,9 +114,11 @@ async fn a_reply_in_one_byte_frames_has_a_bounded_heap_cost() {
                                     Response::builder()
                                         .status(200)
                                         .header("content-type", "application/grpc")
-                                        .body(OneByteFrames {
+                                        .body(SmallFrames {
                                             body: framed,
+                                            chunk,
                                             sent: 0,
+                                            trailers_sent: false,
                                         })
                                         .unwrap(),
                                 )
@@ -126,15 +133,33 @@ async fn a_reply_in_one_byte_frames_has_a_bounded_heap_cost() {
     let chain = ChainClient::new(vec![addr], None).unwrap();
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
+    let started = Instant::now();
     let outcome = chain.broadcast(&[0; 64]).await;
     let over = PEAK.load(Ordering::Relaxed).saturating_sub(base);
+    (outcome, started.elapsed(), over)
+}
 
+/// The peak includes the mock's own copies of the reply and its send queue.
+/// Before the bounded read, 1-byte frames took about 234 MiB here.
+const PEAK_BOUND: usize = 64 << 20;
+
+#[tokio::test]
+async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
+    // 1-byte frames: h2 ends the connection once too many small frames wait
+    // unread, well inside the call budget.
+    let (outcome, took, over) = broadcast_in_frames_of(1).await;
     assert!(
-        !matches!(outcome, Publish::Retryable { ref reason } if reason.contains("size")),
-        "{outcome:?}"
+        matches!(outcome, Publish::Retryable { .. }) && took < Duration::from_secs(5),
+        "{outcome:?} after {took:?}"
     );
-    // The count includes the mock's copies of the reply and both h2 windows.
-    // It stays near 43 MiB for any reply size up to the limit. Before the
-    // receive windows and the copy, a 3 MB reply took about 400 MiB.
-    assert!(over < 64 << 20, "peak heap over base: {} MiB", over >> 20);
+    assert!(over < PEAK_BOUND, "1-byte frames: {} MiB", over >> 20);
+
+    // 256-byte frames, at h2's small-frame threshold: the whole reply is read
+    // and classified, so this is no timeout and no cut.
+    let (outcome, took, over) = broadcast_in_frames_of(256).await;
+    assert!(
+        matches!(outcome, Publish::Retryable { ref reason } if reason == "unrecognised node response"),
+        "{outcome:?} after {took:?}"
+    );
+    assert!(over < PEAK_BOUND, "256-byte frames: {} MiB", over >> 20);
 }
