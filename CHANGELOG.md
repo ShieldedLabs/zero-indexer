@@ -23,6 +23,12 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The hub's indexer client uses 64 KiB HTTP/2 receive windows and copies each
+  DATA frame into one buffer as it arrives. Before, an indexer that answered
+  in 1-byte frames made one call hold about 400 MiB.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed

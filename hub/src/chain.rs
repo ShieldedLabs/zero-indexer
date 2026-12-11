@@ -34,7 +34,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::join_all;
 use futures_util::stream::StreamExt;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::percent_decode_str;
@@ -104,6 +104,11 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 /// was collected with no limit at all. Same value and same reasoning as the
 /// shim's `MAX_HUB_RESPONSE_BYTES`, which bounds the mirror-image hop.
 const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The HTTP/2 receive window of an indexer call, per stream and per
+/// connection. An indexer can send at most this much ahead of what the hub has
+/// read, so it bounds what h2 holds unread, frame headers included.
+const INDEXER_RECEIVE_WINDOW: u32 = 64 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer
 /// answered, and this txid is not one it knows", distinct from the indexer being
@@ -545,6 +550,8 @@ where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(INDEXER_RECEIVE_WINDOW)
+        .initial_connection_window_size(INDEXER_RECEIVE_WINDOW)
         .handshake(TokioIo::new(stream))
         .await?;
     tokio::spawn(async move {
@@ -567,12 +574,29 @@ where
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_owned());
 
-    let collected = Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
-    let trailers = collected.trailers().cloned();
-    let body = collected.to_bytes();
+    // Each DATA frame is copied into one buffer as it arrives. A received
+    // frame shares the connection's read buffer, so holding it would keep that
+    // whole buffer alive: an indexer that sends 1-byte frames would make each
+    // byte of the body cost a read buffer of hub memory.
+    let mut incoming = response.into_body();
+    let mut buffer = BytesMut::new();
+    let mut trailers = None;
+    while let Some(frame) = incoming.frame().await {
+        match frame?.into_data() {
+            Ok(data) => {
+                if buffer.len().saturating_add(data.len()) > MAX_INDEXER_RESPONSE_BYTES {
+                    return Err("indexer response exceeded the size limit".into());
+                }
+                buffer.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(map) = frame.into_trailers() {
+                    trailers = Some(map);
+                }
+            }
+        }
+    }
+    let body = buffer.freeze();
 
     let status = trailers
         .as_ref()
