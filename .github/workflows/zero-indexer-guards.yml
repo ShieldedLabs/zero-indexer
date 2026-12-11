@@ -329,10 +329,15 @@ jobs:
   # bytes, decode_submit never panics on any frame, and both small frames
   # round-trip for every input; BatchParams::validate is Ok exactly when every
   # check it documents holds; the tip_guard bounds never panic or overflow
-  # for any clock value. About a minute of proving, most of it decode_submit;
-  # the rest is installing Kani and compiling the hub. It runs code fetched at
-  # run time (cargo install), so it gets a read-only token and a pinned
-  # checkout. Kani is pinned to the version the harnesses were written against.
+  # for any clock value. The saturation sweep: flush_at, survives_flush_at
+  # and the hold check agree with u64 sums except at the one u32::MAX input
+  # each harness states, and the nullifier views' chunk, currency and cap
+  # checks agree with wide arithmetic. Harnesses that build a HashMap stub
+  # RandomState::new, which needs `-Z stubbing`. About two minutes of
+  # proving, most of it decode_submit; the rest is installing Kani and
+  # compiling the hub. It runs code fetched at run time (cargo install), so
+  # it gets a read-only token and a pinned checkout. Kani is pinned to the
+  # version the harnesses were written against.
   kani:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -379,4 +384,4 @@ jobs:
 
       - name: Kani proofs
         working-directory: hub
-        run: cargo kani --lib
+        run: cargo kani --lib -Z stubbing
