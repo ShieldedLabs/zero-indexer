@@ -3143,16 +3143,15 @@ mod kani_proofs {
     use std::sync::PoisonError;
 
     /// `flush_at`, for every tip, hold, spent boundary and mode, at interval
-    /// `n`, outside draining: is above the floor (the tip, raised to the
-    /// spent boundary while admitting), not before the hold's end, and either
-    /// the next multiple of `n` above the floor, the hold's end, or
-    /// `u32::MAX` once the schedule passes it. While draining it is the
-    /// hold's end, clamped to `u32::MAX`. Sums are taken in `u64`.
+    /// `n`, is the schedule computed in `u64` and clamped to `u32::MAX`: the
+    /// next multiple of `n` above the floor (the tip, raised to the spent
+    /// boundary while admitting), or the hold's end if that is later; while
+    /// draining, the hold's end alone.
     ///
-    /// Then `survives_flush_at` on it decides as `expiry >= at + margin` in
-    /// `u64` does, except for one input: an expiry of `u32::MAX` against a
-    /// flush height plus margin past `u32::MAX`, which the saturated sum
-    /// admits and the wide sum refuses.
+    /// Then `survives_flush_at` on it decides as `expiry >= schedule +
+    /// margin` in `u64` does, except for one input: an expiry of `u32::MAX`
+    /// against a schedule plus margin past `u32::MAX`, which the saturated
+    /// sum admits and the wide sum refuses.
     ///
     /// The interval is fixed per harness: a symbolic divisor is beyond what
     /// the solver finishes here.
@@ -3173,49 +3172,49 @@ mod kani_proofs {
 
         let at = q.flush_at(tip, n, draining, admission);
 
+        // The schedule in u64: the next multiple of `n` above the floor, or
+        // the hold's end if later; while draining, the hold's end alone.
+        // `n` is a constant, so the u64 division and product stay cheap.
         let wide = u64::from;
         let max = wide(u32::MAX);
         let floor = match q.spent_boundary {
             Some(boundary) if admission => tip.max(boundary),
             _ => tip,
         };
+        let next = (wide(floor) / wide(n) + 1) * wide(n);
         let hold = q.hold_from.map(|from| wide(from) + wide(q.hold_span));
-        if let Some(until) = hold {
-            assert!(wide(at) >= until.min(max), "a flush before the hold ends");
-        }
-        if draining {
-            if let Some(until) = hold {
-                assert_eq!(
-                    wide(at),
-                    until.min(max),
-                    "draining waits for the hold alone"
-                );
-            }
-        } else {
+        let exact = match hold {
+            None => next,
+            Some(until) if draining => until,
+            Some(until) => next.max(until),
+        };
+        assert_eq!(
+            wide(at),
+            exact.min(max),
+            "flush_at is not the u64 schedule, clamped"
+        );
+        if !draining {
             assert!(
                 at > floor || at == u32::MAX,
                 "a flush at or below the floor"
             );
-            assert!(at >= tip, "a flush below the tip");
-            let boundary = at % n == 0 && wide(at) <= wide(floor) + wide(n);
-            assert!(
-                boundary || Some(wide(at)) == hold || at == u32::MAX,
-                "neither the next boundary nor the hold's end"
-            );
-            kani::cover!(
-                !boundary && Some(wide(at)) == hold,
-                "the hold's end, off the cadence"
-            );
-            kani::cover!(at == u32::MAX && !boundary, "the schedule saturates");
         }
+        if let Some(until) = hold {
+            assert!(wide(at) >= until.min(max), "a flush before the hold ends");
+        }
+        kani::cover!(
+            n == 1 || (!draining && hold == Some(exact) && exact % wide(n) != 0),
+            "the hold's end, off the cadence"
+        );
+        kani::cover!(exact > max, "the schedule saturates");
 
         let expiry: u32 = kani::any();
         let margin: u32 = kani::any();
         let saturated = survives_flush_at(Some(expiry), at, margin);
-let exactly = wide(expiry) >= wide(at) + wide(margin);
+        let exactly = wide(expiry) >= exact + wide(margin);
         assert!(
-            saturated == exactly || expiry == u32::MAX,
-            "survives_flush_at disagrees with u64 outside expiry u32::MAX"
+            saturated == exactly || (expiry == u32::MAX && exact + wide(margin) > max),
+            "survives_flush_at disagrees with u64 outside the one known input"
         );
         kani::cover!(saturated != exactly, "the expiry u32::MAX disagreement");
         kani::cover!(saturated && exactly, "survives");
