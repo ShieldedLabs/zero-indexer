@@ -1681,6 +1681,25 @@ mod tests {
         }
     }
 
+    /// A ZIP 317 refusal burns the proof at the first flush, so the same
+    /// bytes are not admitted again.
+    #[tokio::test]
+    async fn a_zip317_refusal_burns_the_proof() {
+        const PROVEN: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
+        const ZIP317: &str = "failed to verify ZIP-317 transaction rules, transaction was not inserted to mempool: Unpaid actions is higher than the limit";
+        let mock = spawn_mock_indexer(vec![Answer::Send(-26, ZIP317)], Duration::ZERO).await;
+        let queue = queue_holding(&[PROVEN.to_vec()]);
+        let _ = flush(
+            &queue,
+            &client(mock.addr),
+            &test_tip(),
+            BatchParams::default(),
+        )
+        .await;
+        assert!(queue.is_empty(), "burned at the first flush, not requeued");
+        assert!(refused_rejected(queue.admit(PROVEN, TIP, N, MARGIN)));
+    }
+
     fn refused_rejected(admission: crate::queue::Admission) -> bool {
         matches!(
             admission,
