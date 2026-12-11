@@ -247,8 +247,7 @@ pub async fn run_driver(
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Inbound count when the outstanding probe was sent, and how many probe
     // rounds in a row have seen no inbound traffic at all.
-    let mut inbound_at_probe: Option<u64> = None;
-    let mut silent_rounds: u32 = 0;
+    let mut liveness = LivenessProbe::default();
 
     // THE ONE SEND IN FLIGHT, driven by its own arm instead of awaited inside the
     // arm that starts it.
@@ -287,13 +286,15 @@ pub async fn run_driver(
     /// system withholds those from. A count says "some were lost"; it cannot say
     /// which.
     macro_rules! report_abandoned {
-        ($why:expr, $queued:expr, $sending:expr) => {{
+        ($why:expr, $queued:expr, $sdk_queued:expr, $sending:expr) => {{
             let queued = $queued;
+            let sdk_queued = $sdk_queued;
             let sending = $sending;
-            if queued > 0 || sending {
+            if queued > 0 || sdk_queued > 0 || sending {
                 tracing::warn!(
                     reason = $why,
                     queued_frames = queued,
+                    sdk_queued_packets = sdk_queued,
                     send_in_flight = sending,
                     "mixnet client torn down with work outstanding; these frames are \
                      discarded and MAY INCLUDE SUBMITS ALREADY ANSWERED SUCCESS to a wallet"
@@ -321,69 +322,42 @@ pub async fn run_driver(
             // next turn, which is what MissedTickBehavior::Delay is already set for.
             _ = probe.tick(), if in_flight.is_none() => {
                 let seen = status.inbound_total();
-                match inbound_at_probe {
-                    // A probe was outstanding and nothing at all has arrived since.
-                    //
-                    // But "since" only means anything if the probe actually LEFT.
-                    // The mark is stamped when the SDK accepts the probe into its
-                    // one-slot input channel, not when it is emitted, and behind
-                    // that slot sit an 8-deep batch channel and an unbounded FIFO
-                    // drained at the throttled rate. Under a send backlog the probe
-                    // is still queued behind every frame ahead of it, nothing has
-                    // been asked of the gateway yet, and "silent" is a statement
-                    // about OUR queue, not about delivery. Rebuilding on it would
-                    // disconnect a healthy client and discard that whole queue --
-                    // including submits already answered success to a wallet,
-                    // which the supervisor's inflight count cannot protect because
-                    // a submit's waiter is swept the moment it is dispatched. So a
-                    // backlog defers the verdict: the round is not counted, and
-                    // the next probe re-asks once the queue has drained.
-                    // `out_frames.len()` is the backlog we can see: this arm only
-                    // runs when `in_flight` is None, so anything still queued to us
-                    // has not even reached the SDK yet, let alone the gateway. The
-                    // SDK publishes its general-lane length, and the probe goes on
-                    // that lane, so the round counts only once that lane is empty
-                    // too. What is left (the one-slot input and the 8-deep batch
-                    // channel) drains well inside the two silent rounds (120 s).
-                    // So "our queue and the SDK's lane are empty and two rounds
-                    // passed" is a sound proxy for "the probe was emitted and
-                    // nothing came back".
-                    Some(mark) if seen == mark && out_frames.is_empty() && queued == 0 => {
-                        silent_rounds += 1;
-                        if silent_rounds >= SILENT_ROUNDS_BEFORE_REBUILD {
-                            tracing::error!(
-                                silent_rounds,
-                                gateway = %own.gateway(),
-                                "no inbound mixnet traffic across consecutive probes with the \
-                                 send queue idle; the client registered but is not being \
-                                 delivered to. Reporting it as a death so the supervisor \
-                                 rebuilds with its backoff and rotation clock, rather than \
-                                 disconnecting inline."
-                            );
-                            silent_rounds = 0;
-                            inbound_at_probe = None;
-                            // Through the supervisor, not `Step::Rebuild` inline. The
-                            // supervisor owns rebuild backoff (so a gateway that is
-                            // silent on every draw is retried steadily, not in a
-                            // hot loop) and restarts the rotation clock; the inline
-                            // path bypassed both. Its Died handler sends Rebuild
-                            // back, which is the same rebuild this used to do.
-                            let _ = events.send(ClientEvent::Died).await;
-                            Step::Ferried
-                        } else {
-                            tracing::warn!(
-                                silent_rounds,
-                                "no inbound mixnet traffic since the last probe; watching"
-                            );
-                            in_flight = Some(probe_send(sender.clone(), own));
-                            Step::Ferried
-                        }
+                match liveness.on_tick(seen, out_frames.is_empty(), queued) {
+                    ProbeAction::Rebuild => {
+                        tracing::error!(
+                            silent_rounds = SILENT_ROUNDS_BEFORE_REBUILD,
+                            gateway = %own.gateway(),
+                            "no inbound mixnet traffic across consecutive probes with the \
+                             send queue idle or wedged; the client registered but is not \
+                             being delivered to. Reporting it as a death so the supervisor \
+                             rebuilds with its backoff and rotation clock, rather than \
+                             disconnecting inline."
+                        );
+                        // Through the supervisor, not `Step::Rebuild` inline. The
+                        // supervisor owns rebuild backoff (so a gateway that is
+                        // silent on every draw is retried steadily, not in a
+                        // hot loop) and restarts the rotation clock; the inline
+                        // path bypassed both. Its Died handler sends Rebuild
+                        // back, which is the same rebuild this used to do.
+                        let _ = events.send(ClientEvent::Died).await;
+                        Step::Ferried
                     }
-                    // Either the first round, or traffic HAS arrived since the
-                    // last probe — which is all the liveness we need, whether it
-                    // came from the probe or from real wallet lookups.
-                    _ => {
-                        silent_rounds = 0;
+                    ProbeAction::SilentWatch(silent_rounds) => {
+                        tracing::warn!(
+                            silent_rounds,
+                            "no inbound mixnet traffic since the last probe; watching"
+                        );
+                        in_flight = Some(probe_send(sender.clone(), own));
+                        Step::Ferried
+                    }
+                    ProbeAction::Defer => {
+                        tracing::debug!(
+                            sdk_queued_packets = queued,
+                            "deferring liveness verdict while send backlog drains"
+                        );
+                        Step::Ferried
+                    }
+                    ProbeAction::SendProbe => {
                         in_flight = Some(probe_send(sender.clone(), own));
                         Step::Ferried
                     }
@@ -424,7 +398,7 @@ pub async fn run_driver(
                     Sent::Frame => status.record_send(),
                     // The mark means "inbound seen as of the probe going out", so it
                     // is read here and not when the probe was queued.
-                    Sent::Probe => inbound_at_probe = Some(status.inbound_total()),
+                    Sent::Probe => liveness.record_probe_sent(status.inbound_total()),
                 }
                 Step::Ferried
             },
@@ -455,7 +429,7 @@ pub async fn run_driver(
         match step {
             Step::Ferried => {}
             Step::Stop => {
-                report_abandoned!("stop", out_frames.len(), in_flight.is_some());
+                report_abandoned!("stop", out_frames.len(), queued, in_flight.is_some());
                 client.disconnect().await;
                 return;
             }
@@ -473,14 +447,14 @@ pub async fn run_driver(
                 // wallet, and nothing upstream can protect them: a submit's waiter
                 // is swept the moment it is dispatched, so the supervisor's
                 // inflight count never sees it. That is why the liveness probe
-                // above refuses to call for a rebuild while our own queue is
-                // non-empty, and why a scheduled rotation is deferred while
+                // above defers a rebuild while a send backlog is actively
+                // draining, and why a scheduled rotation is deferred while
                 // requests are in flight. The residual exposure is a rebuild that
                 // arrives anyway -- the SDK's own death, or a rotation whose
                 // deferral ran out -- while its buffer is non-empty; that window
                 // is real, bounded by the drain rate, and recorded in
                 // PRODUCTION.md rather than papered over here.
-                report_abandoned!("rebuild", out_frames.len(), in_flight.is_some());
+                report_abandoned!("rebuild", out_frames.len(), queued, in_flight.is_some());
                 in_flight = None;
                 // A live rotation: disconnect the current identity to completion
                 // (D12: disconnect is not cancel-safe), then mint a fresh one.
@@ -517,11 +491,10 @@ pub async fn run_driver(
                 // with the dead one's silence.
                 own = *client.nym_address();
                 status.set_address(own.to_string());
-                inbound_at_probe = None;
-                silent_rounds = 0;
+                liveness.reset();
             }
             Step::Died => {
-                report_abandoned!("died", out_frames.len(), in_flight.is_some());
+                report_abandoned!("died", out_frames.len(), queued, in_flight.is_some());
                 // Dropped with the client it was addressed to, for the same reason
                 // as the rebuild path above.
                 in_flight = None;
@@ -545,8 +518,7 @@ pub async fn run_driver(
                 // with the dead one's silence.
                 own = *client.nym_address();
                 status.set_address(own.to_string());
-                inbound_at_probe = None;
-                silent_rounds = 0;
+                liveness.reset();
             }
         }
     }
@@ -627,17 +599,98 @@ fn probe_send(sender: nym_sdk::mixnet::MixnetClientSender, own: Recipient) -> In
 /// driver stops taking frames. The SDK's transmission buffer has no cap of
 /// its own, and it emits one packet per Poisson tick while it takes in a whole
 /// message, so without this bound a sender faster than the tick rate grows it
-/// until the enclave runs out of memory. A 64 KiB divert frame is about 45
-/// packets, so this is about 5 frames. The SDK's one-slot input and 8-deep
-/// batch channel hold a few more, uncounted.
+/// until the enclave runs out of memory.
+///
+/// Kept at 48 (about one 64 KiB divert frame) so `General` usually stays in the
+/// SDK's small-lane pool (`len < 100`, which `TransmissionBuffer` serves before
+/// larger lanes). The SDK's one-slot input and 8-deep batch channel hold more
+/// frames uncounted.
 ///
 /// Only the general lane counts: every frame and probe this driver sends goes
-/// there. Reply-SURB traffic that a hub asks for uses other lanes, so a hub
-/// cannot hold this gate shut.
-const MAX_SDK_BACKLOG_PACKETS: usize = 256;
+/// there. This limits the shim's own send buffer; a hostile hub can still delay
+/// frames through SDK lane priority.
+const MAX_SDK_BACKLOG_PACKETS: usize = 48;
 
 /// How often a backlogged driver reads the SDK's lane lengths again.
 const BACKLOG_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Consecutive probe rounds that may be deferred while the SDK send backlog is
+/// draining before counting a silent round anyway.
+const MAX_LIVENESS_DEFERRALS: u32 = 2;
+
+/// Outcome of one [`LivenessProbe::on_tick`] evaluation.
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeAction {
+    /// Send a liveness probe (first round or inbound traffic arrived).
+    SendProbe,
+    /// Defer the verdict while the send backlog is actively draining; send no
+    /// new probe and keep any prior silent-round count intact.
+    Defer,
+    /// One silent round recorded, below rebuild threshold; send another probe.
+    SilentWatch(u32),
+    /// Reached [`SILENT_ROUNDS_BEFORE_REBUILD`]; report client death.
+    Rebuild,
+}
+
+/// Progress-aware inbound liveness tracker.
+///
+/// Rebuilding disconnects the client and discards queued frames, including
+/// submits already answered success to a wallet. So a silent-round verdict is
+/// deferred while the SDK's general-lane backlog is actively shrinking
+/// (`queued < prev_queued`) and under [`MAX_LIVENESS_DEFERRALS`]. A wedged
+/// gateway leaves `queued` stuck (the SDK only updates its gauge on packet
+/// emission), so it is counted as silent and triggers a rebuild instead of
+/// deferring forever.
+#[derive(Default)]
+struct LivenessProbe {
+    inbound_at_probe: Option<u64>,
+    silent_rounds: u32,
+    prev_queued: Option<usize>,
+    deferrals: u32,
+}
+
+impl LivenessProbe {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn record_probe_sent(&mut self, seen: u64) {
+        self.inbound_at_probe = Some(seen);
+    }
+
+    fn on_tick(&mut self, seen: u64, out_frames_empty: bool, queued: usize) -> ProbeAction {
+        let Some(mark) = self.inbound_at_probe else {
+            self.prev_queued = Some(queued);
+            return ProbeAction::SendProbe;
+        };
+
+        if seen > mark {
+            self.silent_rounds = 0;
+            self.deferrals = 0;
+            self.prev_queued = Some(queued);
+            return ProbeAction::SendProbe;
+        }
+
+        let draining = (!out_frames_empty || queued > 0)
+            && self.prev_queued.is_some_and(|prev| queued < prev)
+            && self.deferrals < MAX_LIVENESS_DEFERRALS;
+        self.prev_queued = Some(queued);
+
+        if draining {
+            self.deferrals += 1;
+            return ProbeAction::Defer;
+        }
+
+        self.deferrals = 0;
+        self.silent_rounds += 1;
+        if self.silent_rounds >= SILENT_ROUNDS_BEFORE_REBUILD {
+            self.reset();
+            ProbeAction::Rebuild
+        } else {
+            ProbeAction::SilentWatch(self.silent_rounds)
+        }
+    }
+}
 
 /// Unsent packets on the SDK's general lane, as the SDK last published them
 /// (at its latest emitted packet).
@@ -761,8 +814,58 @@ mod tests {
         assert_eq!(
             sdk_general_backlog(&lengths),
             0,
-            "a hub's SURB traffic leaves the gate open"
+            "SURB lanes do not count toward the general-lane backlog"
         );
+    }
+
+    #[test]
+    fn liveness_rebuilds_after_consecutive_silent_rounds_when_idle() {
+        let mut probe = LivenessProbe::default();
+        assert_eq!(probe.on_tick(0, true, 0), ProbeAction::SendProbe);
+        probe.record_probe_sent(0);
+        assert_eq!(probe.on_tick(0, true, 0), ProbeAction::SilentWatch(1));
+        probe.record_probe_sent(0);
+        assert_eq!(probe.on_tick(0, true, 0), ProbeAction::Rebuild);
+    }
+
+    #[test]
+    fn liveness_defers_while_draining_without_resetting_silent_rounds() {
+        let mut probe = LivenessProbe::default();
+        assert_eq!(probe.on_tick(10, true, 0), ProbeAction::SendProbe);
+        probe.record_probe_sent(10);
+        // First silent round while idle.
+        assert_eq!(probe.on_tick(10, true, 0), ProbeAction::SilentWatch(1));
+        probe.record_probe_sent(10);
+        // Backlog grows, then drains: should defer without resetting silent_rounds.
+        probe.prev_queued = Some(40);
+        assert_eq!(probe.on_tick(10, false, 20), ProbeAction::Defer);
+        assert_eq!(probe.on_tick(10, false, 10), ProbeAction::Defer);
+        // Deferral cap reached: next tick counts the 2nd silent round and rebuilds.
+        assert_eq!(probe.on_tick(10, false, 5), ProbeAction::Rebuild);
+    }
+
+    #[test]
+    fn liveness_counts_silent_round_when_backlog_is_wedged() {
+        let mut probe = LivenessProbe::default();
+        assert_eq!(probe.on_tick(5, false, 48), ProbeAction::SendProbe);
+        probe.record_probe_sent(5);
+        // queued did not drop: wedged send path counts as silent.
+        assert_eq!(probe.on_tick(5, false, 48), ProbeAction::SilentWatch(1));
+        probe.record_probe_sent(5);
+        assert_eq!(probe.on_tick(5, false, 48), ProbeAction::Rebuild);
+    }
+
+    #[test]
+    fn liveness_resets_on_inbound_traffic() {
+        let mut probe = LivenessProbe::default();
+        assert_eq!(probe.on_tick(1, true, 0), ProbeAction::SendProbe);
+        probe.record_probe_sent(1);
+        assert_eq!(probe.on_tick(1, true, 0), ProbeAction::SilentWatch(1));
+        probe.record_probe_sent(1);
+        // Inbound traffic arrived: resets silent_rounds and deferrals.
+        assert_eq!(probe.on_tick(2, true, 0), ProbeAction::SendProbe);
+        probe.record_probe_sent(2);
+        assert_eq!(probe.on_tick(2, true, 0), ProbeAction::SilentWatch(1));
     }
 
     #[test]
