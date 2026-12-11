@@ -23,6 +23,13 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The shim's mixnet driver takes no new frame while the Nym SDK holds 1024 or
+  more unsent packets. Before, the SDK's send buffer had no cap, and it grew
+  while wallets sent faster than the mixnet rate, until the enclave ran out of
+  memory.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed

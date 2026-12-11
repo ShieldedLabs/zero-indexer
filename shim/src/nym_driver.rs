@@ -265,7 +265,8 @@ pub async fn run_driver(
     // arm, so the receive arm keeps running for the whole of it.
     //
     // Backpressure comes from the guards rather than from an await: neither a frame
-    // nor a probe is started while one send is still outstanding, so the pressure
+    // nor a probe is started while one send is still outstanding, and no frame is
+    // taken while the SDK holds `MAX_SDK_BACKLOG_PACKETS` unsent. The pressure
     // lands on `out_frames` and therefore on the transport's `reserve()`, which is
     // where the caller is meant to feel it. Nothing is spawned, so there is no
     // second queue growing out of sight.
@@ -307,6 +308,10 @@ pub async fn run_driver(
     // client to disconnect, or replaces it on rebuild) is handled AFTER the
     // select, where none of its futures still borrow the client.
     loop {
+        // Read each turn: the SDK publishes its lane lengths at each emitted
+        // packet, so a turn taken while the SDK is backlogged comes back on
+        // the recheck arm below and reads the shorter length.
+        let backlogged = sdk_backlogged(&client.shared_lane_queue_lengths());
         let step = tokio::select! {
             // Inbound liveness. Cheap to keep in the select: the tick itself does
             // no I/O, and the probe send is a single empty message. Guarded on
@@ -389,15 +394,21 @@ pub async fn run_driver(
                 Some(ClientCommand::Disconnect) | None => Step::Stop,
             },
             // Guarded so a frame is only taken once the previous one has been
-            // accepted by the SDK: one in flight at a time, the rest left in
-            // `out_frames` where the transport can see the queue and slow down.
-            frame = out_frames.recv(), if in_flight.is_none() => match frame {
+            // accepted by the SDK and the SDK's own buffer is short: one in
+            // flight at a time, the rest left in `out_frames` where the
+            // transport can see the queue and slow down.
+            frame = out_frames.recv(), if in_flight.is_none() && !backlogged => match frame {
                 Some(out) => {
                     in_flight = Some(frame_send(sender.clone(), hub_addresses.clone(), out));
                     Step::Ferried
                 }
                 // The transport loop is gone; there is nothing to carry.
                 None => Step::Stop,
+            },
+            // While the SDK is backlogged nothing else may fire, so recheck its
+            // length on a short timer.
+            () = tokio::time::sleep(BACKLOG_RECHECK), if in_flight.is_none() && backlogged => {
+                Step::Ferried
             },
             // The outstanding send, if there is one. Losing a turn here to inbound
             // traffic costs nothing: only `drive`'s own future is dropped, never the
@@ -617,6 +628,22 @@ fn probe_send(sender: nym_sdk::mixnet::MixnetClientSender, own: Recipient) -> In
 /// failure for frequent self-inflicted churn. Two rounds of silence is ~2 minutes
 /// to self-heal, against a failure whose current alternative is a 25-minute
 /// redeploy by a human who has not noticed yet.
+/// The most packets the SDK may hold unsent before the driver stops taking
+/// frames. The SDK's transmission buffer has no cap of its own, and it emits
+/// one packet per Poisson tick while it takes in a whole message, so without
+/// this bound a sender faster than the tick rate grows it until the enclave
+/// runs out of memory. A 64 KiB divert frame is about 45 packets, so this is
+/// about 22 frames, or a few MB.
+const MAX_SDK_BACKLOG_PACKETS: usize = 1024;
+
+/// How often a backlogged driver reads the SDK's lane lengths again.
+const BACKLOG_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Whether the SDK holds too many unsent packets to take another frame.
+fn sdk_backlogged(lengths: &nym_sdk::mixnet::LaneQueueLengths) -> bool {
+    lengths.total() >= MAX_SDK_BACKLOG_PACKETS
+}
+
 const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Consecutive probe rounds with NO inbound traffic before the client is torn
@@ -710,6 +737,22 @@ async fn build_when_told(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_driver_stops_taking_frames_at_the_sdk_backlog_bound() {
+        use nym_sdk::mixnet::{LaneQueueLengths, TransmissionLane};
+        let mut lengths = LaneQueueLengths::new();
+        assert!(!sdk_backlogged(&lengths));
+        lengths.set(
+            &TransmissionLane::General,
+            Some(MAX_SDK_BACKLOG_PACKETS - 1),
+        );
+        assert!(!sdk_backlogged(&lengths));
+        lengths.set(&TransmissionLane::ReplySurbRequest, Some(1));
+        assert!(sdk_backlogged(&lengths), "the bound counts every lane");
+        lengths.set(&TransmissionLane::General, None);
+        assert!(!sdk_backlogged(&lengths));
+    }
 
     #[test]
     fn no_gateways_lets_the_sdk_choose() {
