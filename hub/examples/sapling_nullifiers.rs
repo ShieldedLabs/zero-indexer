@@ -84,6 +84,9 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             Ok(blocks) => {
                 nullifiers.extend(blocks.into_iter().flat_map(|(_, nfs)| nfs));
                 read_to = Some(end);
+                if end == to {
+                    break;
+                }
                 start = end + 1;
                 fails_at_one = 0;
             }
