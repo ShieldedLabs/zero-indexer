@@ -207,6 +207,7 @@ impl std::error::Error for WireError {}
 /// The disposition an `AckV1` carries: the hub took responsibility for the
 /// submission, or it refused it with a typed reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AckKind {
     /// The hub holds the bytes and will publish them. Covers both a fresh
     /// admission and a duplicate, exactly as the HTTP path does.
@@ -220,6 +221,7 @@ pub enum AckKind {
 /// [`crate::queue::Refusal`]'s reasons, plus `bad_frame` for a frame the hub
 /// could not decode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum AckRefusal {
     /// The transaction would expire on or before the flush that would publish it.
     ExpiryTooTight,
@@ -1046,5 +1048,144 @@ mod tests {
     fn regenerate_wire_vectors() {
         std::fs::write("tests/fixtures/wire_v1_vectors.bin", build_vectors())
             .expect("write the golden vectors");
+    }
+}
+
+/// Kani proof harnesses for the `AckV1` and `LookupV1` codecs. Run with
+/// `cargo kani --lib` from `hub`. Each harness covers every input within its
+/// stated bound, not a sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Larger than any frame the codecs accept, so the wrong-length arm is
+    /// reached from both sides.
+    const MAX_INPUT: usize = 72;
+
+    // The never-panic proofs reach the wrong-length arms from both sides only
+    // while the input bound exceeds both frame sizes.
+    const _: () = assert!(MAX_INPUT > ACK_BYTES && MAX_INPUT > LOOKUP_BYTES);
+
+    /// `decode_ack` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_ack_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let _ = decode_ack(&buf[..len]);
+    }
+
+    /// Every refusal's code parses back to that refusal. `AckRefusal` derives
+    /// `kani::Arbitrary`, so a new variant is covered here and in
+    /// `ack_round_trips` without editing either harness.
+    #[kani::proof]
+    fn every_refusal_code_round_trips() {
+        let refusal: AckRefusal = kani::any();
+        assert_eq!(AckRefusal::from_code(refusal.code()), Some(refusal));
+    }
+
+    /// Every nonce and every disposition survives encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn ack_round_trips() {
+        let nonce: Nonce = kani::any();
+        let kind: AckKind = kani::any();
+        assert_eq!(decode_ack(&encode_ack(&nonce, kind)), Ok((nonce, kind)));
+    }
+
+    /// `decode_lookup` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_lookup_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let _ = decode_lookup(&buf[..len]);
+    }
+
+    /// Every nonce and every hash of 0..=MAX_LOOKUP_HASH_BYTES bytes survives
+    /// encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_round_trips() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_LOOKUP_HASH_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_LOOKUP_HASH_BYTES);
+        let hash = &buf[..len];
+        let frame = encode_lookup(&nonce, hash).expect("a hash within the cap encodes");
+        let (got_nonce, got_hash) = decode_lookup(&frame).expect("an encoded frame decodes");
+        assert_eq!(got_nonce, nonce);
+        assert_eq!(got_hash.as_slice(), hash);
+    }
+
+    /// Every hash of MAX_LOOKUP_HASH_BYTES + 1 up to MAX_INPUT bytes is refused
+    /// by `encode_lookup`. The guard is a single `len > cap` comparison, so
+    /// longer hashes take the same branch; the proof itself covers only this
+    /// bounded range.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_over_cap_is_err() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len > MAX_LOOKUP_HASH_BYTES && len <= MAX_INPUT);
+        assert!(encode_lookup(&nonce, &buf[..len]).is_err());
+    }
+
+    /// `peek_lookup_nonce` returns (never panics) on any byte string of length
+    /// 0..=72. It recovers a nonce exactly when the string is at least a lookup
+    /// header long and carries the lookup magic, and that nonce is the one
+    /// `decode_lookup` reads whenever the frame decodes.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn peek_lookup_nonce_matches_the_header() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let frame = &buf[..len];
+        let peeked = peek_lookup_nonce(frame);
+        let shaped = len >= LOOKUP_HEADER_BYTES && frame[0..4] == LOOKUP_MAGIC;
+        assert_eq!(peeked.is_some(), shaped);
+        if let Ok((nonce, _)) = decode_lookup(frame) {
+            assert_eq!(peeked, Some(nonce));
+        }
+    }
+
+    /// `peek_nonce` returns (never panics) on any byte string of length 0..=72,
+    /// and recovers a nonce exactly when the string is at least a submit
+    /// header long and carries the submit magic.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn peek_nonce_matches_the_header() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let frame = &buf[..len];
+        let shaped = len >= SUBMIT_HEADER_BYTES && frame[0..4] == SUBMIT_MAGIC;
+        assert_eq!(peek_nonce(frame).is_some(), shaped);
+    }
+
+    /// `decode_submit` returns (never panics) on every `FRAME_BYTES` frame and
+    /// on every shorter prefix of one. When it decodes, the transaction is
+    /// exactly the declared length, within the budget, and `peek_nonce`
+    /// recovers the same nonce.
+    #[kani::proof]
+    fn decode_submit_never_panics() {
+        let buf: Box<[u8; FRAME_BYTES]> = Box::new(kani::any());
+        let len: usize = kani::any();
+        kani::assume(len <= FRAME_BYTES);
+        let frame = &buf[..len];
+        if let Ok((nonce, tx)) = decode_submit(frame) {
+            let declared = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
+            assert_eq!(tx.len(), declared as usize);
+            assert!(tx.len() <= MAX_NYM_TX_BYTES);
+            assert_eq!(peek_nonce(frame), Some(nonce));
+            // Skip the zeroizing drop: it wipes up to MAX_NYM_TX_BYTES one
+            // byte at a time, which Kani unrolls, and wiping is not what this
+            // proof is about.
+            std::mem::forget(tx);
+        }
     }
 }

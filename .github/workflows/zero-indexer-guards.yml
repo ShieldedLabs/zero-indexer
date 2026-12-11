@@ -323,3 +323,60 @@ jobs:
       - name: shim tests (mixnet-driver)
         working-directory: shim
         run: cargo test --all-targets --features mixnet-driver
+
+  # Kani proof harnesses in the hub (`kani_proofs` modules): the AckV1 and
+  # LookupV1 decoders and both nonce peeks never panic on any input up to 72
+  # bytes, decode_submit never panics on any frame, and both small frames
+  # round-trip for every input; BatchParams::validate is Ok exactly when every
+  # check it documents holds; the tip_guard bounds never panic or overflow
+  # for any clock value. About a minute of proving, most of it decode_submit;
+  # the rest is installing Kani and compiling the hub. It runs code fetched at
+  # run time (cargo install), so it gets a read-only token and a pinned
+  # checkout. Kani is pinned to the version the harnesses were written against.
+  kani:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # hub/data/sapling-nullifiers-*.bin are in Git LFS. The checkout leaves LFS
+      # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
+      # Kani skips the const asserts in spent.rs that reject the LFS pointer
+      # files, so without this step it would compile the pointers and pass.
+      - name: List the LFS objects
+        run: git lfs ls-files -l > .lfs-objects
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5.1.0
+        with:
+          path: .git/lfs
+          key: lfs-${{ hashFiles('.lfs-objects') }}
+      - name: Fetch the LFS objects
+        run: git lfs pull
+
+      # Kani is the binaries, its ~/.kani bundle, and the nightly toolchain
+      # `cargo kani setup` installs and links into the bundle. All three are
+      # pinned by the Kani version, so the key is that version and nothing
+      # else. A hit skips several minutes of compiling and downloading.
+      - name: Restore Kani
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
+      - name: Kani proofs
+        working-directory: hub
+        run: cargo kani --lib
