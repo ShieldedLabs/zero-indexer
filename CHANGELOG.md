@@ -25,7 +25,7 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
-- The hub's indexer client uses 64 KiB HTTP/2 receive windows and copies each
+- The hub's indexer client uses 256 KiB HTTP/2 receive windows and copies each
   DATA frame into one buffer as it arrives. Before, an indexer that answered
   in 1-byte frames made one call hold about 400 MiB.
 
