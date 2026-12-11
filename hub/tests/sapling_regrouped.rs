@@ -228,13 +228,20 @@ impl rand010::TryRng for ConstRng {
     }
 }
 
-fn duplicate_bundle(extsk: &ExtendedSpendingKey, dup_spends: usize, dup_outputs: usize) -> Vec<u8> {
+/// A proven bundle of `dup_spends` copies of one zero-value note, drawn from
+/// `seed`, and `dup_outputs` copies of one zero-value output.
+fn proven_bundle(
+    extsk: &ExtendedSpendingKey,
+    seed: u8,
+    dup_spends: usize,
+    dup_outputs: usize,
+) -> Unsigned {
     let (spend, output) = wagyu_zcash_parameters::load_sapling_parameters();
     let spend = SpendParameters::read(&spend[..], false).unwrap();
     let output = OutputParameters::read(&output[..], false).unwrap();
     let fvk = extsk.to_diversifiable_full_viewing_key().fvk().clone();
     let (_, address) = extsk.default_address();
-    let note = address.create_note(NoteValue::from_raw(0), Rseed::AfterZip212([7; 32]));
+    let note = address.create_note(NoteValue::from_raw(0), Rseed::AfterZip212([seed; 32]));
     let leaf = Node::from_cmu(&note.cmu());
     let auth: Vec<Node> = (0..32u8)
         .map(|level| Node::empty_root(Level::from(level)))
@@ -259,8 +266,11 @@ fn duplicate_bundle(extsk: &ExtendedSpendingKey, dup_spends: usize, dup_outputs:
         )
         .unwrap()
         .unwrap();
-    let unsigned = bundle.create_proofs(&spend, &output, rng(), ());
-    signed(&unsigned, extsk)
+    bundle.create_proofs(&spend, &output, rng(), ())
+}
+
+fn duplicate_bundle(extsk: &ExtendedSpendingKey, dup_spends: usize, dup_outputs: usize) -> Vec<u8> {
+    signed(&proven_bundle(extsk, 7, dup_spends, dup_outputs), extsk)
 }
 
 #[test]
@@ -290,6 +300,68 @@ fn repeated_sapling_output_in_one_bundle_is_refused() {
     let q = Queue::new();
     assert_eq!(
         q.admit(&bytes, 100, N, MARGIN),
+        Admission::Refused(Refusal::Rejected)
+    );
+}
+
+/// An output proven once, reused with a fresh spend. The output's key is the
+/// same in both bundles, so the copy is a duplicate while the original is held
+/// and refused after its burn.
+#[test]
+fn output_reused_with_fresh_spend_is_duplicate_then_refused() {
+    let extsk = ExtendedSpendingKey::master(&[94; 32]).unwrap();
+    let original = proven_bundle(&extsk, 7, 1, 1);
+    let fresh_spend = proven_bundle(&extsk, 8, 1, 0);
+    let reused = Unsigned::from_parts(
+        fresh_spend.shielded_spends().to_vec(),
+        original.shielded_outputs().to_vec(),
+        *fresh_spend.value_balance(),
+        fresh_spend.authorization().clone(),
+    )
+    .unwrap();
+    let order_a = signed(&original, &extsk);
+    let order_b = signed(&reused, &extsk);
+
+    let (a, b) = (admission::inspect(&order_a), admission::inspect(&order_b));
+    assert!(a.verify(), "the original is valid");
+    assert!(
+        b.bundle_keys.contains(&a.bundle_keys[1]),
+        "the reused output keeps its key"
+    );
+
+    let q = Queue::new();
+    assert!(matches!(
+        q.admit(&order_a, 100, N, MARGIN),
+        Admission::Admitted { .. }
+    ));
+    // The copy's signature is not valid, so only the output key can make it a
+    // duplicate: it is answered before verification, with the held txid.
+    assert_eq!(
+        q.admit(&order_b, 100, N, MARGIN),
+        Admission::Duplicate {
+            txid: a.txid.clone()
+        }
+    );
+
+    // Flush 1: unanimous Anchor, not yet due. Marked and requeued.
+    let (batch, flight) = q.begin_flight(100, None);
+    assert_eq!(batch.len(), 1);
+    assert!(!q.anchor_due(&batch[0], 100, true));
+    q.note_anchor(&batch, 100);
+    let requeued = q.requeue(batch, 100, N, MARGIN);
+    drop(flight);
+    assert_eq!(requeued.held, 1);
+
+    // Flush 2: the Anchor is due. The original is burned, and its output key
+    // with it.
+    let (batch, flight) = q.begin_flight(101, None);
+    assert!(q.anchor_due(&batch[0], 101, true));
+    q.burn_anchor(&batch);
+    drop(flight);
+    assert_eq!(q.len(), 0);
+
+    assert_eq!(
+        q.admit(&order_b, 101, N, MARGIN),
         Admission::Refused(Refusal::Rejected)
     );
 }
