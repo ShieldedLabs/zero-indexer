@@ -36,14 +36,17 @@
 //!
 //! **One proof buys one entry.** Signatures are randomized and the attacker can
 //! re-sign their own bundle at will, so the payload hash, which keys the queue,
-//! would let one proof fill the cap. Each bundle therefore also has a
-//! [`bundle key`](Inspected::bundle_keys): a hash of the proof's public inputs
-//! (the anchor, the flags, and every action's nullifier, `rk`, `cmx` and
-//! `cv_net`; for Sapling, every spend's anchor, `cv`, nullifier and `rk`, and
-//! every output's `cv`, `cmu` and ephemeral key). Changing any of them needs a
-//! new proof, and an honest rebuild re-randomizes them all. A Groth16 proof can
-//! be re-randomized without the witness, so a Sapling key excludes the proof
-//! bytes. The queue holds at most one entry per bundle key,
+//! would let one proof fill the cap. Each proof therefore also has a
+//! [`bundle key`](Inspected::bundle_keys): a hash of its public inputs. An
+//! Orchard or Ironwood bundle has one proof, and its key covers the anchor, the
+//! flags, and every action's nullifier, `rk`, `cmx` and `cv_net`. Each Sapling
+//! spend and output description has its own proof, and so its own key: a
+//! spend's anchor, `cv`, nullifier and `rk`, and an output's `cv`, `cmu` and
+//! ephemeral key. One key per Sapling bundle would let old descriptions, put in
+//! a new group or order, make a new key with no new proof. Changing any input
+//! needs a new proof, and an honest rebuild re-randomizes them all. A Groth16
+//! proof can be re-randomized without the witness, so a Sapling key excludes
+//! the proof bytes. The queue holds at most one entry per bundle key,
 //! and refuses a key it has already published to a verdict.
 
 // A panic in a diskless enclave destroys the queue (see `queue.rs`).
@@ -229,7 +232,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .iter()
                 .chain(&pending.ironwood)
                 .map(bundle_key)
-                .chain(pending.sapling.iter().map(sapling_bundle_key))
+                .chain(pending.sapling.iter().flat_map(sapling_description_keys))
                 .collect();
             inspected.orchard_nullifiers = pending
                 .orchard
@@ -326,24 +329,28 @@ fn bundle_key(bundle: &OrchardBundle) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-/// The hash of one Sapling bundle's proof inputs, the Sapling twin of
-/// [`bundle_key`]. Excludes the proofs and all signatures: a Groth16 proof
-/// re-randomizes without the witness.
-fn sapling_bundle_key(bundle: &SaplingBundle) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"zero-indexer-hub sapling bundle key v1");
-    for spend in bundle.shielded_spends() {
+/// One key per Sapling description: the hash of the public inputs of its
+/// Groth16 proof, the Sapling twin of [`bundle_key`]. Excludes the proofs and
+/// all signatures: a Groth16 proof re-randomizes without the witness.
+fn sapling_description_keys(bundle: &SaplingBundle) -> Vec<[u8; 32]> {
+    let spends = bundle.shielded_spends().iter().map(|spend| {
+        let mut hasher = Sha256::new();
+        hasher.update(b"zero-indexer-hub sapling spend key v1");
         hasher.update(spend.anchor().to_bytes());
         hasher.update(spend.cv().to_bytes());
         hasher.update(spend.nullifier().0);
         hasher.update(<[u8; 32]>::from(*spend.rk()));
-    }
-    for output in bundle.shielded_outputs() {
+        <[u8; 32]>::from(hasher.finalize())
+    });
+    let outputs = bundle.shielded_outputs().iter().map(|output| {
+        let mut hasher = Sha256::new();
+        hasher.update(b"zero-indexer-hub sapling output key v1");
         hasher.update(output.cv().to_bytes());
         hasher.update(output.cmu().to_bytes());
         hasher.update(output.ephemeral_key().0);
-    }
-    hasher.finalize().into()
+        <[u8; 32]>::from(hasher.finalize())
+    });
+    spends.chain(outputs).collect()
 }
 
 /// The ZIP 218 shielded cost of `tx`. A JoinSplit costs two, the Sprout
@@ -446,8 +453,8 @@ pub(crate) mod tests {
         assert_eq!(inspected.lane, Lane::Proven);
         assert_eq!(
             inspected.bundle_keys.len(),
-            2,
-            "an Ironwood and a Sapling bundle"
+            4,
+            "an Ironwood bundle, and one key per Sapling description"
         );
         assert!(inspected.verify());
     }
@@ -456,7 +463,8 @@ pub(crate) mod tests {
     fn a_proven_ironwood_to_sapling_verifies() {
         let inspected = inspect(IRONWOOD_TO_SAPLING);
         assert_eq!(inspected.lane, Lane::Proven);
-        assert_eq!(inspected.bundle_keys.len(), 2);
+        // An Ironwood bundle, and one key per Sapling description.
+        assert_eq!(inspected.bundle_keys.len(), 3);
         assert!(inspected.verify());
     }
 
@@ -465,7 +473,8 @@ pub(crate) mod tests {
         for bytes in [V5_SAPLING_TO_SAPLING, SAPLING_TO_SAPLING] {
             let inspected = inspect(bytes);
             assert_eq!(inspected.lane, Lane::Proven);
-            assert_eq!(inspected.bundle_keys.len(), 1);
+            // One key per Sapling description.
+            assert_eq!(inspected.bundle_keys.len(), 3);
             assert!(inspected.verify());
         }
     }

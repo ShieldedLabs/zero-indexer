@@ -23,6 +23,13 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 
+### Fixed
+
+- The hub keys each Sapling spend and output description on its own proof
+  inputs. Before, one key covered a whole Sapling bundle, so old descriptions
+  put in a new group or order made a new key, and the same proofs took a
+  proven slot again after a burn.
+
 ## v0.2.0 - 2026-12-09
 
 ### Changed
