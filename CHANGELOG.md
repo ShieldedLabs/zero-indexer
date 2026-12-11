@@ -25,10 +25,10 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
-- The shim's mixnet driver takes no new frame while the Nym SDK holds 1024 or
-  more unsent packets. Before, the SDK's send buffer had no cap, and it grew
-  while wallets sent faster than the mixnet rate, until the enclave ran out of
-  memory.
+- The shim's mixnet driver takes no new frame while the Nym SDK holds 256 or
+  more unsent packets on the lane that carries the shim's frames. Before, the
+  SDK's send buffer had no cap, and it grew while wallets sent faster than the
+  mixnet rate, until the enclave ran out of memory.
 
 ## v0.2.0 - 2026-12-09
 

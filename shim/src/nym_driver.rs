@@ -311,7 +311,8 @@ pub async fn run_driver(
         // Read each turn: the SDK publishes its lane lengths at each emitted
         // packet, so a turn taken while the SDK is backlogged comes back on
         // the recheck arm below and reads the shorter length.
-        let backlogged = sdk_backlogged(&client.shared_lane_queue_lengths());
+        let queued = sdk_general_backlog(&client.shared_lane_queue_lengths());
+        let backlogged = queued >= MAX_SDK_BACKLOG_PACKETS;
         let step = tokio::select! {
             // Inbound liveness. Cheap to keep in the select: the tick itself does
             // no I/O, and the probe send is a single empty message. Guarded on
@@ -340,13 +341,14 @@ pub async fn run_driver(
                     // `out_frames.len()` is the backlog we can see: this arm only
                     // runs when `in_flight` is None, so anything still queued to us
                     // has not even reached the SDK yet, let alone the gateway. The
-                    // SDK's own internal buffer is not inspectable, but once we
-                    // stop feeding it it can only drain, and two silent rounds is
-                    // 120 s of drain at the throttled rate -- far more than any
-                    // residual it could be holding. So "our queue is empty and two
-                    // rounds passed" is a sound proxy for "the probe was emitted
-                    // and nothing came back".
-                    Some(mark) if seen == mark && out_frames.is_empty() => {
+                    // SDK publishes its general-lane length, and the probe goes on
+                    // that lane, so the round counts only once that lane is empty
+                    // too. What is left (the one-slot input and the 8-deep batch
+                    // channel) drains well inside the two silent rounds (120 s).
+                    // So "our queue and the SDK's lane are empty and two rounds
+                    // passed" is a sound proxy for "the probe was emitted and
+                    // nothing came back".
+                    Some(mark) if seen == mark && out_frames.is_empty() && queued == 0 => {
                         silent_rounds += 1;
                         if silent_rounds >= SILENT_ROUNDS_BEFORE_REBUILD {
                             tracing::error!(
@@ -621,6 +623,30 @@ fn probe_send(sender: nym_sdk::mixnet::MixnetClientSender, own: Recipient) -> In
     })
 }
 
+/// The most packets the SDK may hold unsent on its general lane before the
+/// driver stops taking frames. The SDK's transmission buffer has no cap of
+/// its own, and it emits one packet per Poisson tick while it takes in a whole
+/// message, so without this bound a sender faster than the tick rate grows it
+/// until the enclave runs out of memory. A 64 KiB divert frame is about 45
+/// packets, so this is about 5 frames. The SDK's one-slot input and 8-deep
+/// batch channel hold a few more, uncounted.
+///
+/// Only the general lane counts: every frame and probe this driver sends goes
+/// there. Reply-SURB traffic that a hub asks for uses other lanes, so a hub
+/// cannot hold this gate shut.
+const MAX_SDK_BACKLOG_PACKETS: usize = 256;
+
+/// How often a backlogged driver reads the SDK's lane lengths again.
+const BACKLOG_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Unsent packets on the SDK's general lane, as the SDK last published them
+/// (at its latest emitted packet).
+fn sdk_general_backlog(lengths: &nym_sdk::mixnet::LaneQueueLengths) -> usize {
+    lengths
+        .get(&nym_sdk::mixnet::TransmissionLane::General)
+        .unwrap_or(0)
+}
+
 /// How often to check that inbound traffic is still arriving.
 ///
 /// Not tuned aggressively: a rebuild costs a fresh gateway registration and a new
@@ -628,22 +654,6 @@ fn probe_send(sender: nym_sdk::mixnet::MixnetClientSender, own: Recipient) -> In
 /// failure for frequent self-inflicted churn. Two rounds of silence is ~2 minutes
 /// to self-heal, against a failure whose current alternative is a 25-minute
 /// redeploy by a human who has not noticed yet.
-/// The most packets the SDK may hold unsent before the driver stops taking
-/// frames. The SDK's transmission buffer has no cap of its own, and it emits
-/// one packet per Poisson tick while it takes in a whole message, so without
-/// this bound a sender faster than the tick rate grows it until the enclave
-/// runs out of memory. A 64 KiB divert frame is about 45 packets, so this is
-/// about 22 frames, or a few MB.
-const MAX_SDK_BACKLOG_PACKETS: usize = 1024;
-
-/// How often a backlogged driver reads the SDK's lane lengths again.
-const BACKLOG_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Whether the SDK holds too many unsent packets to take another frame.
-fn sdk_backlogged(lengths: &nym_sdk::mixnet::LaneQueueLengths) -> bool {
-    lengths.total() >= MAX_SDK_BACKLOG_PACKETS
-}
-
 const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Consecutive probe rounds with NO inbound traffic before the client is torn
@@ -739,19 +749,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_driver_stops_taking_frames_at_the_sdk_backlog_bound() {
+    fn only_the_general_lane_counts_toward_the_backlog() {
         use nym_sdk::mixnet::{LaneQueueLengths, TransmissionLane};
         let mut lengths = LaneQueueLengths::new();
-        assert!(!sdk_backlogged(&lengths));
-        lengths.set(
-            &TransmissionLane::General,
-            Some(MAX_SDK_BACKLOG_PACKETS - 1),
-        );
-        assert!(!sdk_backlogged(&lengths));
-        lengths.set(&TransmissionLane::ReplySurbRequest, Some(1));
-        assert!(sdk_backlogged(&lengths), "the bound counts every lane");
+        assert_eq!(sdk_general_backlog(&lengths), 0);
+        lengths.set(&TransmissionLane::General, Some(MAX_SDK_BACKLOG_PACKETS));
+        assert_eq!(sdk_general_backlog(&lengths), MAX_SDK_BACKLOG_PACKETS);
         lengths.set(&TransmissionLane::General, None);
-        assert!(!sdk_backlogged(&lengths));
+        lengths.set(&TransmissionLane::AdditionalReplySurbs, Some(10_000));
+        lengths.set(&TransmissionLane::ReplySurbRequest, Some(10_000));
+        assert_eq!(
+            sdk_general_backlog(&lengths),
+            0,
+            "a hub's SURB traffic leaves the gate open"
+        );
     }
 
     #[test]
