@@ -160,6 +160,16 @@ impl Inspected {
         let Some(pending) = &self.pending else {
             return true;
         };
+        // Reject repeated proof keys or repeated nullifiers within one
+        // transaction before any signature or proof work: one proof buys one
+        // unit of shielded cost, and duplicate nullifiers are consensus-invalid.
+        if has_duplicates(&self.bundle_keys)
+            || has_duplicates(&self.orchard_nullifiers)
+            || has_duplicates(&self.ironwood_nullifiers)
+            || has_duplicates(&self.sapling_nullifiers)
+        {
+            return false;
+        }
         // Signatures first and proofs second, inside one validator: a bad
         // signature costs 0.4 ms, and both bundles share the proof batch's
         // final multi-exponentiation. An empty batch is valid.
@@ -352,6 +362,11 @@ fn sapling_description_keys(bundle: &SaplingBundle) -> Vec<[u8; 32]> {
         <[u8; 32]>::from(hasher.finalize())
     });
     spends.chain(outputs).collect()
+}
+
+fn has_duplicates(items: &[[u8; 32]]) -> bool {
+    let mut seen = std::collections::HashSet::with_capacity(items.len());
+    items.iter().any(|item| !seen.insert(item))
 }
 
 /// The ZIP 218 shielded cost of `tx`. A JoinSplit costs two, the Sprout

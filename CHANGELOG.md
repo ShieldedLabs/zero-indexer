@@ -29,6 +29,8 @@ changelog under `zero-indexer`.
   inputs. Before, one key covered a whole Sapling bundle, so old descriptions
   put in a new group or order made a new key, and the same proofs took a
   proven slot again after a burn.
+- The hub refuses a proven candidate that repeats a proof key or a nullifier
+  within one transaction, before verifying signatures or proofs.
 
 ## v0.2.0 - 2026-12-09
 

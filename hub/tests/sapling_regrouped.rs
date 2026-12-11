@@ -156,11 +156,13 @@ fn reordered_sapling_spends_are_refused_after_the_burn() {
     // Same proofs, same nullifiers, same keys in another order.
     assert_eq!(proof_bytes(&order_a), proof_bytes(&order_b));
     let (a, b) = (admission::inspect(&order_a), admission::inspect(&order_b));
+    assert!(b.verify(), "the reordered bundle is itself valid");
     let mut na = a.sapling_nullifiers.clone();
     let mut nb = b.sapling_nullifiers.clone();
     na.sort();
     nb.sort();
     assert_eq!(na, nb, "the same two notes");
+    assert_ne!(a.bundle_keys, b.bundle_keys, "keys reflect spend order");
     let (mut ka, mut kb) = (a.bundle_keys.clone(), b.bundle_keys.clone());
     ka.sort();
     kb.sort();
@@ -203,6 +205,91 @@ fn reordered_sapling_spends_are_refused_after_the_burn() {
     );
     assert_eq!(
         q.admit(&order_b, 101, N, MARGIN),
+        Admission::Refused(Refusal::Rejected)
+    );
+}
+
+struct ConstRng(u8);
+
+impl rand010::TryRng for ConstRng {
+    type Error = core::convert::Infallible;
+
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        Ok(u32::from_le_bytes([self.0; 4]))
+    }
+
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        Ok(u64::from_le_bytes([self.0; 8]))
+    }
+
+    fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), Self::Error> {
+        dest.fill(self.0);
+        Ok(())
+    }
+}
+
+fn duplicate_bundle(extsk: &ExtendedSpendingKey, dup_spends: usize, dup_outputs: usize) -> Vec<u8> {
+    let (spend, output) = wagyu_zcash_parameters::load_sapling_parameters();
+    let spend = SpendParameters::read(&spend[..], false).unwrap();
+    let output = OutputParameters::read(&output[..], false).unwrap();
+    let fvk = extsk.to_diversifiable_full_viewing_key().fvk().clone();
+    let (_, address) = extsk.default_address();
+    let note = address.create_note(NoteValue::from_raw(0), Rseed::AfterZip212([7; 32]));
+    let leaf = Node::from_cmu(&note.cmu());
+    let auth: Vec<Node> = (0..32u8)
+        .map(|level| Node::empty_root(Level::from(level)))
+        .collect();
+    let path = MerklePath::from_parts(auth, Position::from(0u64)).unwrap();
+    let anchor = Anchor::from(path.root(leaf));
+    let mut builder = Builder::new(Zip212Enforcement::On, BundleType::DEFAULT, anchor);
+    for _ in 0..dup_spends {
+        builder
+            .add_spend(fvk.clone(), note.clone(), path.clone())
+            .unwrap();
+    }
+    for _ in 0..dup_outputs {
+        builder
+            .add_output(None, address, NoteValue::from_raw(0), [0; 512])
+            .unwrap();
+    }
+    let (bundle, _) = builder
+        .build::<SpendParameters, OutputParameters, _, ZatBalance>(
+            std::slice::from_ref(extsk),
+            ConstRng(0x42),
+        )
+        .unwrap()
+        .unwrap();
+    let unsigned = bundle.create_proofs(&spend, &output, rng(), ());
+    signed(&unsigned, extsk)
+}
+
+#[test]
+fn repeated_sapling_spend_in_one_bundle_is_refused() {
+    let extsk = ExtendedSpendingKey::master(&[92; 32]).unwrap();
+    let bytes = duplicate_bundle(&extsk, 2, 0);
+    let inspected = admission::inspect(&bytes);
+    assert_eq!(inspected.lane, Lane::Proven);
+    assert_eq!(inspected.bundle_keys[0], inspected.bundle_keys[1]);
+    assert!(!inspected.verify());
+    let q = Queue::new();
+    assert_eq!(
+        q.admit(&bytes, 100, N, MARGIN),
+        Admission::Refused(Refusal::Rejected)
+    );
+}
+
+#[test]
+fn repeated_sapling_output_in_one_bundle_is_refused() {
+    let extsk = ExtendedSpendingKey::master(&[93; 32]).unwrap();
+    let bytes = duplicate_bundle(&extsk, 1, 2);
+    let inspected = admission::inspect(&bytes);
+    assert_eq!(inspected.lane, Lane::Proven);
+    assert_eq!(inspected.bundle_keys.len(), 3);
+    assert_eq!(inspected.bundle_keys[1], inspected.bundle_keys[2]);
+    assert!(!inspected.verify());
+    let q = Queue::new();
+    assert_eq!(
+        q.admit(&bytes, 100, N, MARGIN),
         Admission::Refused(Refusal::Rejected)
     );
 }
