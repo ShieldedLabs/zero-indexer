@@ -1671,7 +1671,7 @@ mod tests {
     async fn a_zip317_refusal_burns_the_proof() {
         const PROVEN: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
         const ZIP317: &str = "failed to verify ZIP-317 transaction rules, transaction was not inserted to mempool: Unpaid actions is higher than the limit";
-        let mock = spawn_mock_indexer(vec![Answer::Send(-26, ZIP317); 4], Duration::ZERO).await;
+        let mock = spawn_mock_indexer(vec![Answer::Send(-26, ZIP317)], Duration::ZERO).await;
         let queue = queue_holding(&[PROVEN.to_vec()]);
         let _ = flush(
             &queue,

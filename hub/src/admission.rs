@@ -49,6 +49,7 @@
 // A panic in a diskless enclave destroys the queue (see `queue.rs`).
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::HashMap;
 use std::io::{self, Cursor, Read};
 use std::sync::{Arc, LazyLock};
 
@@ -61,7 +62,7 @@ use sha2::{Digest, Sha256};
 use zcash_protocol::value::ZatBalance;
 use zebra_chain::parameters::NetworkUpgrade;
 use zebra_chain::serialization::ZcashDeserialize;
-use zebra_chain::transaction::{HashType, Transaction};
+use zebra_chain::transaction::{zip317, HashType, Transaction, UnminedTx};
 use zebra_chain::transparent::OutPoint;
 
 /// The verifying key for the NU6.3 Action circuit, which every Orchard and
@@ -140,6 +141,9 @@ pub struct Inspected {
     /// The ZIP 218 shielded cost: Sapling spends and outputs, Orchard and
     /// Ironwood actions, and two per JoinSplit. 0 when the bytes do not parse.
     pub shielded_cost: u32,
+    /// `true` when a [`Lane::Proven`] candidate fails `zebra-chain`'s ZIP 317
+    /// mempool fee checks. Checked before proof verification.
+    pub underpaid: bool,
     pending: Option<Pending>,
 }
 
@@ -200,6 +204,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         spends: Vec::new(),
         transparent_outputs: 0,
         shielded_cost: 0,
+        underpaid: false,
         pending: None,
     };
 
@@ -250,6 +255,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .map(|spend| spend.nullifier().0)
                 .collect();
             inspected.lane = Lane::Proven;
+            inspected.underpaid = !passes_zip317(tx, tx_bytes.len());
             inspected.pending = Some(pending);
         }
     } else if is_transparent_only_spend(&tx) {
@@ -305,6 +311,20 @@ fn prove_candidate(tx: &Transaction) -> Option<Pending> {
         .as_ref()
         .is_some_and(|bundle| !bundle.shielded_spends().is_empty());
     (halo2 || sapling_spends).then_some(pending)
+}
+
+/// Whether a [`Lane::Proven`] candidate (which has no transparent inputs)
+/// passes `zebra-chain`'s ZIP 317 mempool fee checks.
+fn passes_zip317(tx: Transaction, tx_bytes_len: usize) -> bool {
+    let Ok(vb) = tx.value_balance(&HashMap::new()) else {
+        return false;
+    };
+    let Ok(miner_fee) = vb.remaining_transaction_value() else {
+        return false;
+    };
+    let unmined = UnminedTx::from(Arc::new(tx));
+    let unpaid = zip317::unpaid_actions(&unmined, miner_fee);
+    zip317::mempool_checks(unpaid, miner_fee, tx_bytes_len).is_ok()
 }
 
 /// The hash of one bundle's proof inputs. Equal keys mean the same proof; a
@@ -714,6 +734,69 @@ pub(crate) mod tests {
         assert_eq!(inspected.lane, Lane::Unverified);
         assert!(inspected.bundle_keys.is_empty());
         assert!(!inspected.needs_proof());
+    }
+
+    /// `tx` with an extra transparent output equal to its miner fee so the
+    /// resulting transaction pays 0 zatoshis.
+    fn with_zero_fee(tx_bytes: &[u8]) -> Vec<u8> {
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{Authorized, Bundle, TxOut};
+
+        let parsed = Transaction::zcash_deserialize(tx_bytes).expect("fixture parses");
+        let fee: i64 = parsed
+            .value_balance(&HashMap::new())
+            .expect("no transparent inputs")
+            .remaining_transaction_value()
+            .expect("non-negative fee")
+            .into();
+        assert!(fee > 0, "fixture must pay a positive fee");
+
+        let tx = RawTx::read(tx_bytes, BranchId::Nu6_3)
+            .expect("fixture parses")
+            .into_data();
+        let mut transparent = tx.transparent_bundle().cloned().unwrap_or(Bundle {
+            vin: vec![],
+            vout: vec![],
+            authorization: Authorized,
+        });
+        transparent.vout.push(TxOut::new(
+            Zatoshis::from_u64(u64::try_from(fee).expect("positive")).expect("valid zatoshis"),
+            zebra_chain::transparent::Script::new(&[]).into(),
+        ));
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v6(
+            tx.consensus_branch_id(),
+            tx.lock_time(),
+            tx.expiry_height(),
+            Some(transparent),
+            tx.sapling_bundle().cloned(),
+            tx.orchard_bundle().cloned(),
+            tx.ironwood_bundle().cloned(),
+        )
+        .freeze()
+        .expect("V6 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn underpaid_proven_candidate_is_refused_at_admission() {
+        assert!(!inspect(PROVEN_A).underpaid);
+        assert!(!inspect(MAINNET_NU7_MIGRATION).underpaid);
+
+        let zero_fee = with_zero_fee(PROVEN_A);
+        let inspected = inspect(&zero_fee);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert!(inspected.underpaid);
+
+        let queue = crate::queue::Queue::new();
+        assert!(matches!(
+            queue.admit(&zero_fee, 1_000, 10, 10),
+            crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
+        ));
     }
 
     #[test]

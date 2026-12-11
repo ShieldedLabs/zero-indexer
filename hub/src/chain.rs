@@ -894,11 +894,12 @@ const PERMANENT_REJECTIONS: &[&str] = &[
     "absurdly high fee",
     "fee out of range",
     "dust",
-    // ZIP 317: zebrad's "failed to verify ZIP-317 transaction rules" (unpaid
-    // actions, or a fee below the minimum rate) and zcashd's "tx unpaid action
-    // limit exceeded". Fee and action count are both fixed by the bytes.
-    "zip 317 transaction rules",
-    "unpaid action limit",
+    // ZIP 317: zebrad's two static ZIP-317 refusal reasons (unpaid actions, or
+    // a fee below the minimum rate) and zcashd's "tx unpaid action limit
+    // exceeded". Fee and action count are both fixed by the bytes.
+    "unpaid actions is higher than the limit",
+    "transaction fee is below the minimum fee rate",
+    "tx unpaid action limit",
     // Past its expiry height, and it can only get further past it.
     "expired",
     // The inputs are gone. A retry re-offers bytes that can never be valid.
@@ -1034,6 +1035,14 @@ mod tests {
             "66: tx unpaid action limit exceeded",
         ] {
             assert!(matches!(classify_publish_error(m), Publish::Rejected { .. }), "{m}");
+        }
+        // The outer wrapper alone and block-level unpaid-action messages stay
+        // retryable so a future dynamic policy error does not burn honest txs.
+        for m in [
+            "failed to verify ZIP-317 transaction rules",
+            "block unpaid action limit exceeded",
+        ] {
+            assert!(matches!(classify_publish_error(m), Publish::Retryable { .. }), "{m}");
         }
     }
 
