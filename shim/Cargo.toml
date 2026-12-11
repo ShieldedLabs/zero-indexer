@@ -40,6 +40,11 @@ mixnet-driver = ["dep:nym-sdk", "dep:ed25519-zebra-4"]
 # topology, so nym-topology stays out of the enclave build.
 mixnet-localnet = ["mixnet-driver", "dep:nym-topology"]
 
+# `cfg(kani)` is set by `cargo kani` for the proof harnesses (the
+# `kani_proofs` modules).
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 # CI runs clippy with warnings as errors. This style lint stays off.
 [lints.clippy]
 too_many_arguments = "allow"
