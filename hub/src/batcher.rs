@@ -930,6 +930,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_that_overflows_u32_is_refused_even_against_the_largest_expiry() {
+        // The counterexample Kani found against an earlier copy of this check,
+        // which compared a saturating sum with `>`: the sum capped at u32::MAX
+        // and passed against an expiry of u32::MAX. Every saturated sum here
+        // meets `>=` and is refused.
+        let bad = BatchParams {
+            flush_interval: 1 << 31,
+            mining_margin: 0,
+            delivery_lag: 1 << 31,
+            min_wallet_expiry: u32::MAX,
+            ..BatchParams::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
     fn a_mining_margin_above_the_stale_window_is_refused() {
         // shippedRelationsKept, conjunct 2: TIP_STALE_BLOCKS (12) >= mining_margin.
         let bad = BatchParams {
@@ -2473,5 +2489,39 @@ mod tests {
             .expect("an empty queue must not wait for the holdoff")
             .expect("the cadence must not panic");
         assert!(mock.sent.lock().unwrap().is_empty());
+    }
+}
+
+/// Kani proof harness for `BatchParams::validate`. Run with `cargo kani --lib`
+/// from `hub`. The harness covers every input, not a sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For every `BatchParams`, `validate` returns `Ok` exactly when every check
+    /// it documents holds: the three conjuncts of `shippedRelationsKept`, a
+    /// nonzero flush interval no shorter than the holdoff, and a flush budget
+    /// between the unverified lane's share and the block's budget less the
+    /// reserve. Every sum is taken in `u64`, so none can wrap or saturate.
+    #[kani::proof]
+    fn validate_is_ok_exactly_when_every_documented_check_holds() {
+        let p = BatchParams {
+            flush_interval: kani::any(),
+            mining_margin: kani::any(),
+            delivery_lag: kani::any(),
+            min_wallet_expiry: kani::any(),
+            flush_budget: kani::any(),
+        };
+        let wide = u64::from;
+        let budget = wide(p.flush_interval) + wide(p.mining_margin) + wide(p.delivery_lag);
+        let expected = budget + wide(REORG_ALLOWANCE) + (wide(TIP_STALE_BLOCKS) - 1)
+            < wide(p.min_wallet_expiry)
+            && TIP_STALE_BLOCKS >= p.mining_margin
+            && TIP_STALE_BLOCKS > REORG_ALLOWANCE
+            && p.flush_interval != 0
+            && wide(p.flush_interval) >= wide(REORG_ALLOWANCE) + wide(p.mining_margin)
+            && p.flush_budget <= BLOCK_SHIELDED_BUDGET - RESERVE
+            && p.flush_budget >= UNVERIFIED_FLUSH_BUDGET;
+        assert_eq!(p.validate().is_ok(), expected);
     }
 }
