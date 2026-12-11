@@ -1,73 +1,49 @@
 # zero-indexer-hub on Caution (attested Nitro enclave)
 
-The hub receives diverted migrations in plaintext and broadcasts them to the
-Zcash network. That is exactly why it runs as an attested enclave.
+The hub receives diverted transactions in plaintext and broadcasts them to the
+Zcash network. Thus it runs as an attested enclave. The operator runbook is
+[`OPERATORS.md`](OPERATORS.md). This README records only what is different
+from the shim deploy in `shim/deploy/caution/`.
 
-**How that actually works, corrected 2026-08-19.** This used to say the
-attestation "binds the running binary to `../EXPECTED_SHA256`". It does not, and
-no attestation this platform produces contains a binary hash at all: the
-Containerfile deploy path passes `None` for the manifest's `binary` field, and
-`EXPECTED_SHA256` appears nowhere in the Caution platform source. There was
-nothing for an auditor to compare the rebuilt hash against, so the one job the
-trust model handed them could not be done.
+The attestation contains no binary hash. The trust chain has two independent
+halves:
 
-The chain that does exist has two independent halves:
+1. **`EXPECTED_SHA256` shows that the build is deterministic.**
+   This commit gives this binary on any machine. `reproduce.sh` and the CI
+   reproduce gate check it. The enclave never sees this value.
+2. **The attestation binds the enclave to a rebuild of the app-source tree.**
+   `caution verify` clones the repository in the manifest's `app_sources` and
+   rebuilds the EIF. It compares PCR0, PCR1 and PCR2 with the live
+   attestation, and checks the TLS certificate binding.
 
-1. **`EXPECTED_SHA256` proves the BUILD is deterministic** -- that this commit
-   yields this binary, on any machine. That is what `reproduce.sh` and the CI
-   reproduce gate check. Nothing in the enclave ever sees this value.
-2. **The ATTESTATION binds the enclave to a rebuild of the app-source repo.**
-   `caution verify` clones the repository named in the manifest's `app_sources`,
-   rebuilds the EIF from it, and compares PCR0, PCR1 and PCR2 against the live
-   attestation, along with the TLS certificate binding.
-
-Reproducibility is what makes the second check meaningful -- a rebuild that did
-not land in the same place every time could not be compared to anything -- but
-the hash itself is never compared by any tool, and an auditor should not go
-looking for it.
-
-**What an auditor should actually do**, verified against this deployment on
-2026-08-18 with `Attestation verification PASSED` on both components:
-
-```
-git clone <the app_sources repo> && cd <it>
-caution verify --attestation-url https://<domain>/attestation
-```
-
-Run it from a FRESH CLONE of the public repo, never from a deploying tree.
-This is step 2 of the [auditor procedure](../../../AUDITING.md). A PASS
-proves the enclave runs the tree its operator published; steps 3 to 5 tie that
-tree to `ShieldedLabs/zero-indexer`, check its parameters, and check the network path.
-Require **all three PCRs and the TLS binding**. Do not accept a PCR2 match alone:
-hub and shim, two entirely different binaries, produce byte-identical PCR2
-(`21b9efbc...`), so PCR2 identifies the platform, not the code.
-
-Sibling of `shim/deploy/caution/`. The shim's README covers the platform
-mechanics (in-enclave TLS termination on 8083, the FIDO2 login, Let's Encrypt
-issuance limits, debug-mode console); this covers only what differs for the
-hub.
+Reproducibility makes the second check meaningful: a rebuild that lands in a
+different place each time cannot be compared with anything. The auditor
+procedure is in [`AUDITING.md`](../../../AUDITING.md). A `caution verify` PASS
+is its step 2. It shows only that the enclave runs the tree its operator
+published.
 
 ## What differs from the shim deploy
 
-- **Egress is to a set of indexer endpoints.** `--indexers` takes a
-  comma-separated list of literal `IPv4:port`, and one `/32` egress block is
-  emitted per endpoint. Every batch member is broadcast to every endpoint.
-- **`--indexer-tls` is required**, naming the certificate each endpoint must
-  present. Without TLS the enclave's parent host reads every batch in the clear
-  moments before it is public, which removes most of the reason to run the hub in
-  an enclave.
-- **Inbound is HTTP/1.1, not gRPC**, even though the hub's OUTBOUND hop is gRPC.
-  The shim submits a plain `POST` of raw transaction bytes, so the enclave config
-  sets **no** `upstream_protocol` (Caddy's default HTTP/1.1 is correct; the shim
-  needed `h2c` only because it is an HTTP/2-only gRPC server).
-- **The hub resolves no names**, same as the shim: endpoints are dialled by
-  literal IP while the certificate is verified against `--indexer-tls`, so a
-  poisoned DNS answer has nothing to poison and a hijacked address cannot
-  present a valid certificate for the name. The manifest allows the parent DNS
-  relay and TCP 443 to every address because the in-enclave Caddy needs them
-  for its certificate (Caution enforces egress since 2026-10-20). So
-  containment on 443 is a property of the hub's code; see `caution.hcl.tmpl`.
-
+- **Egress goes to a set of indexer endpoints.** `--indexers` takes a
+  comma-separated list of literal `IPv4:port`. The assembler emits one `/32`
+  egress block per endpoint. The hub publishes each batch member to each
+  endpoint.
+- **The assembler refuses to run without `--indexer-tls`.** It names the certificate that each
+  endpoint must present. Without TLS, the enclave's parent host reads each
+  batch in the clear just before it is public.
+- **Inbound is HTTP/1.1.** The shim sends a plain `POST` of the frame, so the
+  manifest sets no `upstream_protocol`. Caddy's default HTTP/1.1 is correct.
+  The hub's outbound hop to the indexers is gRPC.
+- **The hub resolves no names.** It dials each endpoint by literal IP and
+  verifies the certificate against `--indexer-tls`. Thus a poisoned DNS answer
+  has nothing to poison, and a hijacked address cannot present a valid
+  certificate. The manifest opens egress to the parent DNS relay and to TCP
+  443 at any address, because the in-enclave Caddy needs them for its
+  certificate. Thus containment on 443 is a property of the hub's code (see
+  `caution.hcl.tmpl`).
+- **The hub has two submission modes.** `--nym` (with its `--nym-egress`
+  rules) runs the hub's own mixnet client. `--http-submit` opens `POST /` for
+  a clearnet shim. With neither flag, the hub accepts no submissions.
 
 ## Assemble and deploy
 
@@ -78,12 +54,15 @@ sh hub/deploy/caution/assemble-caution.sh \
   --indexer-tls indexer.example.org \
   --network mainnet \
   --tls-domain hub.example.org \
-  [--debug]
+  --app-source <public git URL of the assembled tree> \
+  --http-submit \
+  [--debug --ssh-key "<ssh public key>"]
 ```
 
-Each diverting shim's `--backend` operator must differ from the operator of
-these indexers. On a queue miss the hub looks the txid up there, so a hub
-pointed at a shim's own backend hands that backend every such txid.
+`OPERATORS.md` has the Nym-mode form. Each diverting shim's `--backend` must
+belong to a different operator from these indexers. On a queue miss, the hub
+looks the txid up on its indexers. Thus a hub that uses a shim's own backend
+gives that backend each such txid.
 
 Then, from the assembled directory:
 
@@ -94,20 +73,20 @@ git push caution main    # builds and boots the enclave; prints its IP
 ```
 
 Point the hub's DNS name at `<app-id>.apps.caution.sh` with a CNAME. Set the
-shim's `ZIS_HUB` to the address that name resolves to, with port `:443`, and
-`ZIS_HUB_TLS` to `--tls-domain`. The shim checks the certificate name only.
-Step 4 of the auditor procedure checks the address against the attested hub at
-audit time.
+shim's `ZIS_HUB` to the address that the name resolves to, with port `:443`.
+Set `ZIS_HUB_TLS` to the `--tls-domain` value. The shim checks only the
+certificate name. Step 4 of the auditor procedure checks the address against
+the attested hub.
 
 ## Verify the attestation
 
-Run the [auditor procedure](../../../AUDITING.md) against the hub's
-domain. Its step 4 also covers each shim that diverts here: the shim's
+Run the [auditor procedure](../../../AUDITING.md) against the hub's domain.
+Its step 4 also covers each shim that diverts to this hub: the shim's
 `ZIS_HUB` must be this hub's address.
 
 ## Cutover note (incremental mainnet)
 
-Deploy the hub attested against our own mainnet zebrad first, then flip **our
-own** shim (`zis-*`) to divert and send one real Orchard-touching transaction.
-Confirm it broadcast through the hub and our indexer never saw it before pointing
-any third-party shim at this hub.
+Deploy the hub against your own indexers first. Then set your own shim to
+divert, and send one real diverted transaction. Make sure that it went out
+through the hub, and that the shim's backend never saw it. Then point a
+third-party shim at this hub.

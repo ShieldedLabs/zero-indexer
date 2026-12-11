@@ -21,7 +21,7 @@ flowchart LR
   end
 ```
 
-The wallet's TLS session ends inside the shim enclave, which acts as the wallet's lightwalletd. The parent host only relays encrypted bytes. The diagram shows the managed Caution deployment we recommend. In BYOC, which we advise against, the operator runs the parent host and sees what it sees.
+The wallet's TLS session ends inside the shim enclave. To the wallet, the shim is a lightwalletd. The parent host only relays encrypted bytes. The diagram shows the managed Caution deployment we recommend. In BYOC, the operator runs the parent host and sees what it sees. We advise against BYOC.
 
 ## Side by side
 
@@ -49,7 +49,7 @@ Bold marks the stronger side of each row.
 
 ## Gaps to close
 
-- The transparent-address RPCs reach the operator: `GetTaddressTransactions`, `GetTaddressTxids`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance` and `GetTaddressBalanceStream`. From them the operator recovers a diverted send's txid and value. Route them to the zero-indexer. [ENDPOINTS.md](shim/ENDPOINTS.md) lists the full INTERCEPT set, which also covers the mempool RPCs and `GetLatestTreeState`.
+- The transparent-address RPCs reach the operator: `GetTaddressTransactions`, `GetTaddressTxids`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance` and `GetTaddressBalanceStream`. From them the operator recovers a diverted send's txid and value. The plan is to route them to the project indexer. [ENDPOINTS.md](shim/ENDPOINTS.md) lists the full INTERCEPT set. That set also contains the mempool RPCs and `GetLatestTreeState`.
 - The wallet's upload is unpadded, so its size matches it to a batch member. PWS pads its uploads.
 - A batch of one gives no anonymity set.
 
@@ -67,5 +67,5 @@ Checked 2026-11-10, not repeated:
 
 - SDK `zcash-android-backend 8.0.0` (published 2026-11-09) held the relay `zodl-ohttp-relay-prod.fastly-edge.com/relay` and the gateway `ohttp-gateway.zodl.com`. Its `isOhttpGateway` check sent any other server over direct gRPC.
 - `fastly-edge.com` is Fastly's own domain. Fastly runs its nameservers, and Certainly (Fastly's CA) issues the relay's certificate. Only provisioned subdomains resolve. The relay accepts POST only.
-- Fastly's [OHTTP Relay docs](https://docs.fastly.com/products/oblivious-http-relay) give customers no control-panel or API access to the service and forbid PII logging. The docs are silent on how long Fastly keeps client IPs.
+- Under Fastly's [OHTTP Relay docs](https://docs.fastly.com/products/oblivious-http-relay), customers get no control-panel or API access to the service, and PII logging is forbidden. The docs contain no retention period for client IPs.
 - The gateway hostname had no public DNS record. The key config was a signed TXT record at `mainnet.ohttp-keys.zodl.com`, valid for 6 hours.

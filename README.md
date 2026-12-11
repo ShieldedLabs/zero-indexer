@@ -16,7 +16,7 @@ Today each batch holds one transaction. Against the operator, the parent host an
 
 If you run an indexer, start with the [operator runbook](./shim/deploy/caution/OPERATORS.md). Wallet developers should start with [Usage](#usage), and auditors with the [audit steps](./AUDITING.md).
 
-`zero-indexer` is built by [Shielded Labs](https://shieldedlabs.net). The long-term goal is a private indexer for all wallet traffic, over Nym and inside an attested enclave. Private information retrieval (PIR) is planned after that.
+[Shielded Labs](https://shieldedlabs.net) builds `zero-indexer`. The long-term goal is a private indexer for all wallet traffic, over Nym and inside an attested enclave. Private information retrieval (PIR) is planned after that.
 
 The two binaries are `zero-indexer-shim` and `zero-indexer-hub`. The project's old name, zeronym, is still in dated records.
 
@@ -49,18 +49,18 @@ Even with a hub, these stay exposed:
 - The shim forwards transparent-address queries, so the operator learns the wallet's transparent addresses. From them, the operator can recover a diverted transaction's txid and its value.
 - Wallets only check the public certificate authorities. The operator controls the DNS zone, so it can get a second valid certificate. From a position on the wallet's path, it can then read the traffic. Certificate Transparency logs publish that certificate, among the routine ones ordered at each enclave restart.
 - On a clearnet hub hop, anyone on that path with a certificate for the hub's name can read diverted transactions.
-- The parent host and the wallet's ISP see the size and timing of each submission. Anyone can spot a flush on chain. Anyone can also ask a hub whether a txid is in its queue.
+- The parent host and the wallet's ISP see the size and timing of each submission. Anyone can spot a flush on chain. Anyone can also ask a hub if a txid is in its queue.
 - AWS and Caution are trusted with the hardware and the platform.
 
 The [threat model](./THREAT-MODEL.md) has the full list, with the exact conditions for each claim.
 
 ### How we verify it
 
-- When hub or shim code changes, CI builds that binary twice from cold on a native x86_64 runner ([hub](./.github/workflows/zero-indexer-hub-reproduce.yml), [shim](./.github/workflows/zero-indexer-shim-reproduce.yml)). CI then compares both builds with the hash in this repository. The recipe was first reproduced on a different machine. A merge can proceed while these two checks are pending or red.
-- An auditor can check a live endpoint while treating its operator as untrusted, with the [audit steps](./AUDITING.md). In those steps, the auditor reproduces the binary, verifies the enclave's attestation, and compares the deployed tree with this repository. The auditor also checks the published parameters and where the domain points. Caution's Caddy server is trusted in steps 2 and 4.
+- When the hub or shim code, `proto/` or `vendor/` changes, CI builds that binary twice from cold on a native x86_64 runner ([hub](./.github/workflows/zero-indexer-hub-reproduce.yml), [shim](./.github/workflows/zero-indexer-shim-reproduce.yml)). CI then compares both builds with the hash in this repository. The recipe was first reproduced on a different machine. A merge can continue while these two checks are pending or red.
+- An auditor can check a live endpoint and treat its operator as untrusted, with the [audit steps](./AUDITING.md). In those steps, the auditor reproduces the binary, verifies the enclave's attestation, and compares the deployed tree with this repository. The auditor also checks the published parameters and where the domain points. Caution's Caddy server is trusted in steps 2 and 4.
 - The protocol has a [Quint model](./spec/quint/README.md). CI runs a bounded random simulation of it on each pull request. TLC also checks every reachable state of a scaled-down hub model, in the four configurations with a claimed schedule guarantee.
-- [cargo vet](https://mozilla.github.io/cargo-vet/) runs on each pull request. A new dependency merges only with an audit or a recorded exemption. As of 2026-11-23, most dependencies are exempted: 712 of the hub's 846 crates and 759 of the shim's 901.
-- Taylor Hornby reported 42 high and medium findings in a security review. In [`REVIEW_STATUS.md`](./REVIEW_STATUS.md), read on 2026-11-23, 27 are fixed or mitigated. Of those, 23 have checks that run in CI.
+- [cargo vet](https://mozilla.github.io/cargo-vet/) runs on each pull request. A new dependency merges only with an audit or a recorded exemption. Most dependencies have an exemption: at `4a31cea`, 721 of the 860 packages in the hub's lockfile and 759 of the 906 in the shim's.
+- Taylor Hornby reported 42 high and medium findings in a security review. In [`REVIEW_STATUS.md`](./REVIEW_STATUS.md), 33 are fixed or mitigated. Of those, 29 have checks that run in CI.
 - CI runs two daily workflows. One reads the latest mainnet and testnet blocks through the shim's parser. The other runs the hub's live-chain tests against mainnet indexers.
 
 ## Background
@@ -73,13 +73,13 @@ A move of funds from one pool to another is public on chain. So the operator can
 
 The worst case is the move from Orchard to Ironwood. Every Orchard holder has to make it in a fixed window. So a huge number of revealing transactions land close together. Zooko called it the worst privacy-loss event in Zcash history. We start with these transactions because they can wait for a batch. In this README, a *migration* is any transaction with Orchard actions or Sapling data.
 
-Wallets still speak the light-wallet protocol from [ZIP 307](https://zips.z.cash/zip-0307). The shim sits in front of an unmodified [lightwalletd](https://github.com/zcash/lightwalletd) or [Zaino](https://github.com/zingolabs/zaino). The enclaves are [AWS Nitro Enclaves](https://aws.amazon.com/ec2/nitro/nitro-enclaves/) run through [Caution](https://caution.co). The shim-to-hub hop can go over the [Nym](https://nymtech.net) mixnet. The adversaries are the server-side and network-metadata adversaries in Taylor Hornby's [wallet app threat model](https://zcash.readthedocs.io/en/latest/rtd_pages/wallet_threat_model.html).
+Wallets still speak the light-wallet protocol from [ZIP 307](https://zips.z.cash/zip-0307). The shim sits in front of an unmodified [lightwalletd](https://github.com/zcash/lightwalletd) or [Zaino](https://github.com/zingolabs/zaino). The enclaves are [AWS Nitro Enclaves](https://aws.amazon.com/ec2/nitro/nitro-enclaves/) run through [Caution](https://caution.co). The shim-to-hub hop can go over the [Nym](https://nymtech.net) mixnet. The [threat model](./THREAT-MODEL.md) names the adversaries.
 
 ## Install
 
-Indexer operators run `zero-indexer`. The shim sits behind your existing public URL, in front of your existing indexer, which stays as it is. Wallets keep working as before.
+Indexer operators run `zero-indexer`. The shim sits behind your existing public URL, in front of your existing indexer. The indexer has no change. Wallets keep working as before.
 
-The full steps are in the [operator runbook](./shim/deploy/caution/OPERATORS.md). A third-party operator has followed it end to end. First, create an empty public git repository for the app source. Then assemble the shim's enclave app:
+The [operator runbook](./shim/deploy/caution/OPERATORS.md) has the full steps. With the [dependencies](#dependencies) in place, assemble the shim's enclave app:
 
 ```bash
 git clone https://github.com/ShieldedLabs/zero-indexer && cd zero-indexer
@@ -95,11 +95,11 @@ sh shim/deploy/caution/assemble-caution.sh \
 
 The shim diverts transactions only when `--hub` or `--hub-nym` (the Nym transport) is set. Otherwise the shim forwards each `SendTransaction` it reads in full to the operator's indexer, unparseable ones included. Shielded Labs gives you the hub's address and domain.
 
-With either flag, the assembler also sets `ZIS_REQUIRE_DIVERSION=true`, which is required by audit step 4.
+With either flag, the assembler also sets `ZIS_REQUIRE_DIVERSION=true`. Audit step 4 checks for this setting. With `--hub-nym`, the assembler also needs one or more `--nym-egress` rules for the Nym gateways.
 
 ### Dependencies
 
-- A [Caution](https://caution.co) account, which needs an access code, and the `caution` CLI. Both are covered in the runbook.
+- A [Caution](https://caution.co) account and the `caution` CLI. The account needs an access code. The runbook covers both.
 - An empty public git repository, for the app source that auditors rebuild.
 - Your indexer, lightwalletd or Zaino, at a literal `IPv4:port` over TLS.
 - A DNS name that you control, for wallets.
@@ -110,11 +110,9 @@ Wallet users keep using their wallets as before. Wallet developers must pick anc
 
 - The hub can hold a diverted transaction for up to about 25 minutes.
 - Over Nym, the shim reports success before the hub confirms it has the transaction. So a migration can fail silently. Anyone can cause that by filling a hub queue lane (see [hub failure modes](./hub/deploy/caution/OPERATORS.md#known-failure-modes)). Over clearnet, the shim waits for the hub and passes a refusal back to the wallet.
-- If a migration fails to confirm, the wallet has to send it again. Otherwise its notes stay locked until expiry, 30 to 60 days later. Resending is safe. The hub drops duplicates. It answers `rejected` for a transaction that's already mined.
+- If a migration fails to confirm, the wallet must send it again. Otherwise its notes stay locked until expiry, 30 to 60 days later. A resend is safe. The hub drops duplicates. Over clearnet, it answers `rejected` for a transaction that is already mined.
 
 Operators run the shim and can also run a hub. With a hub configured, these skip the operator's indexer: migrations, transparent-only spends and `GetTransaction` lookups. An unparseable `SendTransaction` is refused with an error and reaches neither the hub nor the indexer. That holds as long as someone else runs the hub's indexers. Everything else passes through as before.
-
-Auditors start with the [five audit steps](./AUDITING.md).
 
 To try a shim and a hub locally on the public Nym mixnet, build both with the mixnet driver. Then run the smoke test. You need outbound internet access, `python3` and a `curl` with HTTP/2. On mainnet the hub warms up for at least five minutes before the checks run.
 
@@ -144,7 +142,7 @@ shim/target/release/zero-indexer-shim \
   --require-diversion true
 ```
 
-With `--require-diversion true`, the shim starts only when `--hub` or `--hub-nym` is set. This setting is required by audit step 4.
+With `--require-diversion true`, the shim starts only when `--hub` or `--hub-nym` is set. Audit step 4 checks for this setting.
 
 ## How it works
 
@@ -156,9 +154,11 @@ The shim, `zero-indexer-shim`, decides where a `SendTransaction` goes by the poo
 divert(tx) := is_orchard_touching(tx) || is_sapling_touching(tx) || is_transparent_only_spend(tx)
 ```
 
+A Sapling transaction too large for its hub lane in one flush passes through (`is_divertible_sapling` in `shim/src/classify.rs`). Such a transaction is distinct on chain, so a batch hides little of it.
+
 Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
 
-The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height, or by a clock estimate of it while the tip is stale. It also flushes at shutdown. With a count trigger, an attacker could flood the queue to isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that would exceed its lane's share of the flush budget. So each batch fits in one block.
+The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height, or by a clock estimate of it while the tip is stale. It also flushes at shutdown. The hub has no count trigger: with one, an attacker can flood the queue and isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that does not fit in its lane's share of the flush budget. So each batch fits in one block.
 
 ## Status
 
@@ -170,7 +170,7 @@ These parts are deployed:
 - Attested Nitro enclaves with TLS inside, since 2026-08-01. The first third-party operator joined on 2026-08-10.
 - The Nym transport on the public mixnet, since 2026-08-14.
 
-Replication across hubs is partly built. The shim offers each migration to every configured hub. If the shim picked hubs by health, an attacker could take one down mid-retry and isolate that migration. The shim reports success after the first hand-off, so under mixnet backpressure only some hubs may hold the migration. Holding a migration across requests is still to be built.
+Replication across hubs is partly built. The shim offers each migration to every configured hub. A shim that picks hubs by health lets an attacker take one hub down mid-retry and isolate that migration. The shim reports success after the first hand-off, so under mixnet backpressure only some hubs may hold the migration. Holding a migration across requests is still to be built.
 
 These parts are designed and still to be built:
 
@@ -197,9 +197,9 @@ All three work at [Shielded Labs](https://shieldedlabs.net).
 
 Ask questions and report bugs in [GitHub issues](https://github.com/ShieldedLabs/zero-indexer/issues). Report a vulnerability through the [security policy](./SECURITY.md) instead.
 
-Pull requests are welcome. The checks to run and the requirements for a pull request are in the [contributing guide](./CONTRIBUTING.md).
+Pull requests are welcome. The [contributing guide](./CONTRIBUTING.md) has the checks to run and the requirements for a pull request. The [release playbook](./RELEASING.md) has the release steps.
 
-The contribution we want most is a review of the architecture: start with [Security](#security). The [open questions](./OPEN-QUESTIONS.md) with Caution are in their own file. The release steps are in the [release playbook](./RELEASING.md).
+The contribution we want most is a review of the architecture: start with [Security](#security) and the [open questions](./OPEN-QUESTIONS.md).
 
 ## License
 

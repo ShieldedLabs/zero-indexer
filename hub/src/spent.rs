@@ -14,13 +14,13 @@
 //! The set is read on the hub's own clock, never per submission, so it tells an
 //! indexer nothing about what arrives (the same rule REVIEW.md sets against
 //! `testmempoolaccept`). Each indexer is read on its own, through
-//! `GetBlockRangeNullifiers` filtered to Orchard, from NU6.3 activation (no
-//! older proof verifies under the hub's key) to that indexer's tip, about 15 s
+//! `GetBlockRangeNullifiers` filtered to Sapling and Orchard, from NU6.3 activation (no
+//! older Orchard proof verifies under the hub's key) to that indexer's tip, about 15 s
 //! of reads on mainnet, inside the 5-minute tip warm-up. Then every
 //! [`SYNC_INTERVAL`] it re-reads from [`RESYNC_DEPTH`] blocks back, so a reorg
 //! inside the tip tracker's allowance replaces what it saw. Each indexer runs
 //! on its own task, and reads no higher than the tracked tip plus
-//! [`RESYNC_DEPTH`]. The live read asks for the Sapling and Orchard pools.
+//! [`RESYNC_DEPTH`].
 //!
 //! **Pinned Sapling nullifiers.** The Sapling verifying keys are unchanged
 //! since Sapling activation, so a mined Sapling bundle from any year, re-signed
@@ -84,16 +84,17 @@ const FIRST_TIP_POLL: Duration = Duration::from_secs(1);
 /// inside the chain client's 4 MiB body limit. 10 000 blocks there came to
 /// 4.9 MB, over it.
 ///
-/// A failed call halves its indexer's chunk, down to one block (at most 2,440
-/// actions, under 100 KB), and each read that succeeds doubles it again up to
+/// A failed call halves its indexer's chunk, down to one block (at most about
+/// 5,700 Sapling spends or 2,440 Orchard actions, a few hundred KB), and each
+/// read that succeeds doubles it again up to
 /// this size.
 pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 
 /// Nullifiers one indexer's view may hold. Mainnet had revealed 251,421
 /// Orchard nullifiers since NU6.3 on 2026-10-29 (about 2.35 a block, so about
 /// 2,700 a day), read in 67 s from a public lightwalletd. The cap leaves about
-/// four years at that rate, and bounds what a hostile indexer can make the
-/// enclave hold: about 150 MB at the cap, 9 MB today.
+/// four years at that Orchard rate. With Sapling the headroom is smaller and
+/// is not measured. The cap bounds a hostile indexer to about 150 MB held.
 ///
 /// The live Sapling and Orchard nullifiers count toward it. A view that reaches
 /// it stops recording and abstains. The check refuses only while at least
@@ -291,7 +292,7 @@ impl NullifierCheck {
     }
 }
 
-/// The Orchard nullifiers every indexer has seen revealed.
+/// The Orchard and Sapling nullifiers every indexer has seen revealed.
 pub struct ChainNullifiers {
     /// One per endpoint, in [`ChainClient::endpoints`] order.
     views: Vec<Mutex<View>>,

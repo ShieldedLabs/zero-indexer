@@ -32,11 +32,11 @@ result differs from the committed files.
 3. Regenerate, and commit `proto/` and `src/` together.
 4. Re-baseline `EXPECTED_SHA256` for the hub and the shim.
 
-## Origin
+## Notes
 
-Before this crate, the hub and shim took the same code from `zaino-proto` 0.6.0.
-The generated files here match that release, apart from the module path
-(`crate::compact_formats`) and one line wrap. That release defines `CompactTxIn`
-and `TxOut` in both modules, and this crate keeps the duplication to hold the
-match. The hub and shim use neither type. The `.proto` files are under the
-MIT license of the lightwallet-protocol repository.
+- `service.rs` refers to the compact-format types in `compact_formats.rs`. Two
+  types are the exception: the generated code defines `CompactTxIn` and `TxOut`
+  in both modules, as in `zaino-proto` 0.6.0, the earlier source of this code.
+  The hub and the shim use neither type.
+- The `.proto` files are under the MIT license of the lightwallet-protocol
+  repository.

@@ -20,9 +20,9 @@
 //!   therefore the wrong identity for a byte-level dedup, and a submitter-chosen
 //!   key would let an attacker suppress someone else's entry by colliding with
 //!   it. A payload hash is unforgeable by the submitter.
-//! * **A parse failure is never a refusal (#5, amended 2026-10-28).** A
-//!   transaction the hub cannot parse is precisely one the shim deliberately
-//!   diverted because it could not read it either. Unparseable payloads are
+//! * **A parse failure is never a refusal (#5, amended 2026-10-28).** The
+//!   rule dates from a shim that diverted what it could not read. The shim
+//!   now refuses those bytes; the hub rule stays. Unparseable payloads are
 //!   queued with `expiry = None` and published, in the small unverified lane.
 //!   The amendment: a submission that touches Orchard or Sapling must carry
 //!   proofs that verify ([`crate::admission`]), so junk costs its sender a
@@ -86,8 +86,8 @@ use zebra_chain::transparent::OutPoint;
 /// Per-entry ceiling, matching the fixed frame the batching design pads to.
 ///
 /// A deliberate, tight bound, and NOT the shim's 4 MiB HTTP-body limit, which
-/// bounds a wallet's request into a shim and is unrelated. 64 KiB accommodates
-/// roughly 75 Orchard actions; a transaction larger than the frame cannot be
+/// bounds a wallet's request into a shim and is unrelated. 64 KiB holds about
+/// 19 Orchard actions; a transaction larger than the frame cannot be
 /// privately batched at all, which is the price of leaking zero bits of length.
 pub const MAX_TX_BYTES: usize = 64 * 1024;
 
@@ -208,7 +208,7 @@ fn lane_index(lane: Lane) -> usize {
 /// unanimous `Anchor` once the tip is fresh and the observed height is above
 /// the mark. A split answer and an `Anchor` that is not due are put back, and
 /// this counts those flushes on the entry. A resend starts at zero.
-/// Eight flushes is a little over an hour at the production cadence.
+/// Eight flushes are about 3 h 20 min at the production cadence.
 pub const MAX_REQUEUE_ATTEMPTS: u32 = 8;
 
 /// Why a submission was not admitted.
@@ -224,7 +224,8 @@ pub enum Refusal {
     ExpiryTooTight,
     /// Larger than the fixed frame. Cannot be batched without leaking its size.
     TooLarge,
-    /// The queue is at its byte budget.
+    /// The hub cannot take it now: a lane, the byte budget, the entry cap or
+    /// the flush budget is full, or no verification or HTTP slot is free.
     Full,
     /// The chain tip is stale, so neither the flush schedule nor the expiry
     /// check can be trusted. Refusing is the fail-closed answer.
@@ -237,7 +238,7 @@ pub enum Refusal {
     /// `UnknownRefusal` for the length of any rolling deploy.
     Draining,
     /// A proof or signature did not verify, this hub already published these
-    /// proofs to a verdict, or the chain already holds the transaction, or
+    /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
     /// same note. Over HTTP the reason is `rejected`; on the wire it
     /// shares `Full`'s code for the reason [`Refusal::Draining`] gives.
@@ -2029,6 +2030,79 @@ mod tests {
         q.lock().insert(note_holder(spent));
         assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn two_spends_of_one_note_admitted_at_once_hold_one_entry() {
+        // Both pass the first look before either is inserted. The other one
+        // is inserted while this one's proofs are checked, so the second look
+        // must refuse this one. `false` is the control: nothing is inserted.
+        for raced in [false, true] {
+            let verified = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let inserted = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let mut q = Queue::new();
+            q.after_verify = Some(Box::new({
+                let (verified, inserted) = (verified.clone(), inserted.clone());
+                move || {
+                    verified.wait();
+                    inserted.wait();
+                }
+            }));
+            let answer = std::thread::scope(|s| {
+                let admitting = s.spawn(|| q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN));
+                verified.wait();
+                if raced {
+                    let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+                    q.lock().insert(note_holder(spent));
+                }
+                inserted.wait();
+                admitting.join().expect("admission thread")
+            });
+            if raced {
+                assert_eq!(answer, Admission::Refused(Refusal::Rejected));
+                let inner = q.lock();
+                assert_eq!(inner.entries.len(), 1);
+                assert!(
+                    inner.entries.contains_key(&[7; 32]),
+                    "the first insert holds the note"
+                );
+            } else {
+                assert!(admitted(answer));
+                assert_eq!(q.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_requeued_entry_holds_its_note_again() {
+        // A split verdict or a Retryable puts the batch back while its flight
+        // still runs. The requeued entry must index its nullifiers again, so
+        // a re-proof stays refused after the flight ends. `false` is the
+        // control: the batch is not put back, and the note is free.
+        for requeued in [false, true] {
+            let q = Queue::new();
+            let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+            q.lock().insert(note_holder(spent.clone()));
+            let (batch, flight) = q.begin_flight(100, None);
+            assert!(q.lock().nullifiers.is_empty());
+            if requeued {
+                assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 1);
+            }
+            drop(flight);
+            assert_eq!(
+                spent
+                    .iter()
+                    .all(|nullifier| q.lock().nullifiers.contains_key(nullifier)),
+                requeued
+            );
+            let answer = q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN);
+            if requeued {
+                assert_eq!(answer, Admission::Refused(Refusal::Rejected));
+                assert_eq!(q.len(), 1);
+            } else {
+                assert!(admitted(answer));
+            }
+        }
     }
 
     #[test]

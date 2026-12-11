@@ -3,7 +3,7 @@
 //! `GetLightdInfo` gives the height that drives flush scheduling and expiry
 //! admission, `SendTransaction` publishes each member of a flushed batch,
 //! `GetTransaction` answers a lookup that missed the queue, and
-//! `GetBlockRangeNullifiers` feeds the set of Orchard nullifiers the chain has
+//! `GetBlockRangeNullifiers` feeds the set of Orchard and Sapling nullifiers the chain has
 //! revealed ([`crate::spent`]). The hub deliberately does NOT run a validator
 //! in-enclave: mainnet state is hundreds of gigabytes and an enclave is
 //! diskless, so it speaks to infrastructure that already exists.
@@ -85,7 +85,8 @@ const GET_BLOCK_RANGE_NULLIFIERS: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers";
 
 /// Orchard actions one block can hold: a 2 MB block over the ~820 bytes of one
-/// action is about 2 500. A reply past this is malformed or hostile, and is
+/// action description is about 2 500, an upper bound that leaves out each
+/// action's 2 272 proof bytes. A reply past this is malformed or hostile, and is
 /// refused before it can grow the nullifier set.
 const MAX_ORCHARD_ACTIONS_PER_BLOCK: usize = 4096;
 
@@ -487,8 +488,8 @@ impl ChainClient {
         // the h2 handshake were not, so an endpoint that ACKed the TCP connect
         // and then went silent before ServerHello hung this future forever. And
         // this future is awaited INLINE by the flush cadence and by tip_heights,
-        // so one such endpoint stopped every future flush; fifteen minutes later
-        // is_stale() refused every submission as TipStale. Worse after the
+        // so one such endpoint stopped every future flush; once the tip went
+        // stale, is_stale() refused every submission as TipStale. Worse after the
         // requeue-on-transport-failure change: a hung flush never returns, so
         // nothing requeues either. The whole call now fails closed inside the
         // budget, which is what "per-call budget" was always meant to mean.
