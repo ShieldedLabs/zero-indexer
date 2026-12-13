@@ -1105,7 +1105,7 @@ mod kani_proofs {
         let entries: [Held; N] = kani::any();
         kani::assume(entries.windows(2).all(|pair| pair[0] < pair[1]));
         let mut pinned = Vec::with_capacity(N * 16);
-        for entry in entries {
+        for entry in &entries {
             pinned.extend_from_slice(&entry.to_le_bytes());
         }
         let query: [u8; 32] = kani::any();
