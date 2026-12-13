@@ -2524,4 +2524,33 @@ mod kani_proofs {
             && p.flush_budget >= UNVERIFIED_FLUSH_BUDGET;
         assert_eq!(p.validate().is_ok(), expected);
     }
+
+    /// The hold check, `height >= hold_until(from)`, decides as the `u64` sum
+    /// `from + REORG_ALLOWANCE + mining_margin` does, for every parameter
+    /// set, every `from` and every height, except for one input: a height of
+    /// `u32::MAX` against a sum past `u32::MAX`, which the saturated sum
+    /// lets through and the wide sum holds forever.
+    #[kani::proof]
+    fn the_hold_check_agrees_with_u64() {
+        let p = BatchParams {
+            flush_interval: kani::any(),
+            mining_margin: kani::any(),
+            delivery_lag: kani::any(),
+            min_wallet_expiry: kani::any(),
+            flush_budget: kani::any(),
+        };
+        let from: u32 = kani::any();
+        let height: u32 = kani::any();
+        let wide = u64::from;
+        let until = wide(from) + wide(REORG_ALLOWANCE) + wide(p.mining_margin);
+        let held_over = height >= p.hold_until(from);
+        let exactly = wide(height) >= until;
+        assert!(
+            held_over == exactly || (height == u32::MAX && until > wide(u32::MAX)),
+            "the hold check disagrees with u64 outside the one known input"
+        );
+        kani::cover!(held_over != exactly, "the height u32::MAX disagreement");
+        kani::cover!(held_over && exactly, "the hold is over");
+        kani::cover!(!held_over && !exactly, "still held");
+    }
 }
