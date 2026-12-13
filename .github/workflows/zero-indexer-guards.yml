@@ -331,7 +331,7 @@ jobs:
   # check it documents holds; the tip_guard bounds never panic or overflow
   # for any clock value. The saturation sweep: flush_at, survives_flush_at
   # and the hold check agree with u64 sums except at the one u32::MAX input
-  # each harness states, and the nullifier views' chunk, currency and cap
+  # each harness states, and the nullifier views' chunk and currency
   # checks agree with wide arithmetic. Harnesses that build a HashMap stub
   # RandomState::new, which needs `-Z stubbing`. About two minutes of
   # proving, most of it decode_submit; the rest is installing Kani and

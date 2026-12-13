@@ -3134,9 +3134,9 @@ mod tests {
 }
 
 /// Kani proof harnesses for the queue's saturating arithmetic. Run with
-/// `cargo kani --lib` from `hub`. Each one checks that a comparison made on
-/// saturated `u32` or `usize` values decides as the same arithmetic in `u64`
-/// or `u128` does, for every input within its stated bound.
+/// `cargo kani --lib -Z stubbing` from `hub`. Each one checks that a comparison
+/// made on saturated `u32` values decides as the same arithmetic in `u64` does,
+/// for every input within its stated bound.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
