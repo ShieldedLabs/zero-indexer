@@ -30,6 +30,12 @@ changelog under `zero-indexer`.
   SDK's send buffer had no cap, and it grew while wallets sent faster than the
   mixnet rate, until the enclave ran out of memory. This limits the shim's own
   send buffer; a hostile hub can still delay frames through SDK lane priority.
+- The hub refuses a proven-lane candidate at admission (before proof
+  verification) when it fails the ZIP 317 mempool fee rules, and burns a proof
+  that every node refuses under those rules (unpaid actions, or a fee below the
+  minimum rate). Before, such a refusal was retryable, so one zero-fee proof
+  against an unknown anchor came back at each flush and held a proven slot for
+  the life of the process.
 
 ## v0.2.0 - 2026-12-09
 
