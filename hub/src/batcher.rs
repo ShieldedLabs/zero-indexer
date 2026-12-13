@@ -930,6 +930,22 @@ mod tests {
     }
 
     #[test]
+    fn a_budget_that_overflows_u32_is_refused_even_against_the_largest_expiry() {
+        // The counterexample Kani found against an earlier copy of this check,
+        // which compared a saturating sum with `>`: the sum capped at u32::MAX
+        // and passed against an expiry of u32::MAX. Every saturated sum here
+        // meets `>=` and is refused.
+        let bad = BatchParams {
+            flush_interval: 1 << 31,
+            mining_margin: 0,
+            delivery_lag: 1 << 31,
+            min_wallet_expiry: u32::MAX,
+            ..BatchParams::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
     fn a_mining_margin_above_the_stale_window_is_refused() {
         // shippedRelationsKept, conjunct 2: TIP_STALE_BLOCKS (12) >= mining_margin.
         let bad = BatchParams {
@@ -1663,6 +1679,25 @@ mod tests {
                 "after this verdict the proofs are burned: {burned}, got {again:?}"
             );
         }
+    }
+
+    /// A ZIP 317 refusal burns the proof at the first flush, so the same
+    /// bytes are not admitted again.
+    #[tokio::test]
+    async fn a_zip317_refusal_burns_the_proof() {
+        const PROVEN: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
+        const ZIP317: &str = "failed to verify ZIP-317 transaction rules, transaction was not inserted to mempool: Unpaid actions is higher than the limit";
+        let mock = spawn_mock_indexer(vec![Answer::Send(-26, ZIP317)], Duration::ZERO).await;
+        let queue = queue_holding(&[PROVEN.to_vec()]);
+        let _ = flush(
+            &queue,
+            &client(mock.addr),
+            &test_tip(),
+            BatchParams::default(),
+        )
+        .await;
+        assert!(queue.is_empty(), "burned at the first flush, not requeued");
+        assert!(refused_rejected(queue.admit(PROVEN, TIP, N, MARGIN)));
     }
 
     fn refused_rejected(admission: crate::queue::Admission) -> bool {
@@ -2473,5 +2508,68 @@ mod tests {
             .expect("an empty queue must not wait for the holdoff")
             .expect("the cadence must not panic");
         assert!(mock.sent.lock().unwrap().is_empty());
+    }
+}
+
+/// Kani proof harness for `BatchParams::validate`. Run with `cargo kani --lib`
+/// from `hub`. The harness covers every input, not a sample.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// For every `BatchParams`, `validate` returns `Ok` exactly when every check
+    /// it documents holds: the three conjuncts of `shippedRelationsKept`, a
+    /// nonzero flush interval no shorter than the holdoff, and a flush budget
+    /// between the unverified lane's share and the block's budget less the
+    /// reserve. Every sum is taken in `u64`, so none can wrap or saturate.
+    #[kani::proof]
+    fn validate_is_ok_exactly_when_every_documented_check_holds() {
+        let p = BatchParams {
+            flush_interval: kani::any(),
+            mining_margin: kani::any(),
+            delivery_lag: kani::any(),
+            min_wallet_expiry: kani::any(),
+            flush_budget: kani::any(),
+        };
+        let wide = u64::from;
+        let budget = wide(p.flush_interval) + wide(p.mining_margin) + wide(p.delivery_lag);
+        let expected = budget + wide(REORG_ALLOWANCE) + (wide(TIP_STALE_BLOCKS) - 1)
+            < wide(p.min_wallet_expiry)
+            && TIP_STALE_BLOCKS >= p.mining_margin
+            && TIP_STALE_BLOCKS > REORG_ALLOWANCE
+            && p.flush_interval != 0
+            && wide(p.flush_interval) >= wide(REORG_ALLOWANCE) + wide(p.mining_margin)
+            && p.flush_budget <= BLOCK_SHIELDED_BUDGET - RESERVE
+            && p.flush_budget >= UNVERIFIED_FLUSH_BUDGET;
+        assert_eq!(p.validate().is_ok(), expected);
+    }
+
+    /// The hold check, `height >= hold_until(from)`, decides as the `u64` sum
+    /// `from + REORG_ALLOWANCE + mining_margin` does, for every parameter
+    /// set, every `from` and every height, except for one input: a height of
+    /// `u32::MAX` against a sum past `u32::MAX`, which the saturated sum
+    /// lets through and the wide sum holds forever.
+    #[kani::proof]
+    fn the_hold_check_agrees_with_u64() {
+        let p = BatchParams {
+            flush_interval: kani::any(),
+            mining_margin: kani::any(),
+            delivery_lag: kani::any(),
+            min_wallet_expiry: kani::any(),
+            flush_budget: kani::any(),
+        };
+        let from: u32 = kani::any();
+        let height: u32 = kani::any();
+        let wide = u64::from;
+        let until = wide(from) + wide(REORG_ALLOWANCE) + wide(p.mining_margin);
+        let held_over = height >= p.hold_until(from);
+        let exactly = wide(height) >= until;
+        assert!(
+            held_over == exactly || (height == u32::MAX && until > wide(u32::MAX)),
+            "the hold check disagrees with u64 outside the one known input"
+        );
+        kani::cover!(held_over != exactly, "the height u32::MAX disagreement");
+        kani::cover!(held_over && exactly, "the hold is over");
+        kani::cover!(!held_over && !exactly, "still held");
     }
 }

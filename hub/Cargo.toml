@@ -40,9 +40,10 @@ mixnet-driver = ["dep:nym-sdk", "dep:ed25519-zebra-4"]
 mixnet-localnet = ["mixnet-driver", "dep:nym-topology"]
 
 # `src/admission.rs` matches zebra's upgrades exhaustively, including the
-# variant zebra gates behind this cfg.
+# variant zebra gates behind `zcash_unstable`. `cfg(kani)` is set by
+# `cargo kani` for the proof harnesses (the `kani_proofs` modules).
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zcash_unstable, values("zfuture"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(zcash_unstable, values("zfuture"))', 'cfg(kani)'] }
 
 # CI runs clippy with warnings as errors. These two style lints stay off.
 [lints.clippy]

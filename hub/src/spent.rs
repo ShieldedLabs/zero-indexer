@@ -1035,3 +1035,94 @@ mod tests {
         assert!(!set.any_revealed(&[nf(1)], 100));
     }
 }
+
+/// Kani proof harnesses for the nullifier views' saturating arithmetic. Run
+/// with `cargo kani --lib -Z stubbing` from `hub`. Each one checks that a
+/// comparison made on saturated values decides as the same arithmetic in
+/// `u64` or `i64` does, for every input within its stated bound.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// From any chunk in `1..=SYNC_CHUNK_BLOCKS`, `adapt_chunk` stays in that
+    /// range and is the `u64` double, capped, or the half, floored at one. A
+    /// new scan starts in the range, so every scan stays in it.
+    #[kani::proof]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn adapt_chunk_stays_in_range() {
+        assert!((1..=SYNC_CHUNK_BLOCKS).contains(&Scan::default().chunk));
+        let chunk: u32 = kani::any();
+        kani::assume((1..=SYNC_CHUNK_BLOCKS).contains(&chunk));
+        let read_ok: bool = kani::any();
+        let mut scan = Scan {
+            chunk,
+            ..Scan::default()
+        };
+        scan.adapt_chunk(read_ok);
+        assert!((1..=SYNC_CHUNK_BLOCKS).contains(&scan.chunk));
+        let expected = if read_ok {
+            (u64::from(chunk) * 2).min(u64::from(SYNC_CHUNK_BLOCKS))
+        } else {
+            u64::from((chunk / 2).max(1))
+        };
+        assert_eq!(u64::from(scan.chunk), expected);
+        kani::cover!(
+            read_ok && scan.chunk == SYNC_CHUNK_BLOCKS,
+            "doubled to the cap"
+        );
+        kani::cover!(!read_ok && scan.chunk == 1, "halved to one");
+    }
+
+    /// `is_current` compares the synced height with `tip - RESYNC_DEPTH`
+    /// as `i64` does, for every height and tip, including tips below
+    /// `RESYNC_DEPTH`.
+    #[kani::proof]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn is_current_agrees_with_i64() {
+        let mut view = View::default();
+        view.live.to = kani::any();
+        view.live.full = kani::any();
+        view.fresh = kani::any();
+        let tip: u32 = kani::any();
+        let wide = i64::from;
+        let expected = view.fresh
+            && !view.live.full
+            && view
+                .live
+                .to
+                .is_some_and(|synced| wide(synced) >= wide(tip) - wide(RESYNC_DEPTH));
+        assert_eq!(view.is_current(tip), expected);
+        kani::cover!(expected && tip < RESYNC_DEPTH, "current below RESYNC_DEPTH");
+    }
+
+    /// `pinned_holds` on a file of `N` strictly ascending entries, the form
+    /// `encode_pinned` writes, finds a nullifier exactly when its first 16
+    /// bytes are an entry. The file has a fixed length, so the solver
+    /// finishes. The unit test
+    /// `the_pinned_encoding_sorts_dedups_and_writes_the_held_form` covers
+    /// `encode_pinned` itself.
+    fn check_holds<const N: usize>() {
+        let entries: [Held; N] = kani::any();
+        kani::assume(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut pinned = Vec::with_capacity(N * 16);
+        for entry in &entries {
+            pinned.extend_from_slice(&entry.to_le_bytes());
+        }
+        let query: [u8; 32] = kani::any();
+        let found = pinned_holds(&pinned, &query);
+        // A nullifier's held form is its first 16 bytes, little-endian. The
+        // last 16 are symbolic too, so the lookup is shown to ignore them.
+        let mut prefix = [0; 16];
+        prefix.copy_from_slice(&query[..16]);
+        assert_eq!(found, entries.contains(&Held::from_le_bytes(prefix)));
+        kani::cover!(found, "a query is found");
+        kani::cover!(!found, "a query is absent");
+    }
+
+    /// [`check_holds`] on a file of three entries.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn pinned_holds_finds_exactly_three_entries() {
+        check_holds::<3>();
+    }
+}

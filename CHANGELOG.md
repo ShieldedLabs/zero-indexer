@@ -28,6 +28,18 @@ changelog under `zero-indexer`.
 - The hub's indexer client uses 256 KiB HTTP/2 receive windows and copies each
   DATA frame into one buffer as it arrives. Before, an indexer that answered
   in 1-byte frames made one call hold about 400 MiB.
+- The hub keys each Sapling spend and output description on its own proof
+  inputs. Before, one key covered a whole Sapling bundle, so old descriptions
+  put in a new group or order made a new key, and the same proofs took a
+  proven slot again after a burn.
+- The hub refuses a proven candidate that repeats a proof key or a nullifier
+  within one transaction, before verifying signatures or proofs.
+- The hub refuses a proven-lane candidate at admission (before proof
+  verification) when it fails the ZIP 317 mempool fee rules, and burns a proof
+  that every node refuses under those rules (unpaid actions, or a fee below the
+  minimum rate). Before, such a refusal was retryable, so one zero-fee proof
+  against an unknown anchor came back at each flush and held a proven slot for
+  the life of the process.
 
 ## v0.2.0 - 2026-12-09
 
