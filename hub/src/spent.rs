@@ -1037,9 +1037,9 @@ mod tests {
 }
 
 /// Kani proof harnesses for the nullifier views' saturating arithmetic. Run
-/// with `cargo kani --lib` from `hub`. Each one checks that a comparison made
-/// on saturated values decides as the same arithmetic in `i64` or `u128`
-/// does, for every input within its stated bound.
+/// with `cargo kani --lib -Z stubbing` from `hub`. Each one checks that a
+/// comparison made on saturated values decides as the same arithmetic in
+/// `u64` or `i64` does, for every input within its stated bound.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
