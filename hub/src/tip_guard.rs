@@ -63,6 +63,32 @@ pub fn max_new_blocks(elapsed: Duration) -> u32 {
     (mean + SIGMA * mean.sqrt() + 3.0) as u32
 }
 
+/// Kani proof harnesses: neither bound panics or overflows for any clock value.
+/// Run with `cargo kani --lib` from `hub`. Each harness covers every input, not
+/// a sample. Kani reasons about `f64::sqrt` through CBMC's sqrt model, which is
+/// precise enough here: scaling the sqrt term in `mainnet_band` by 10^12 makes
+/// the first harness fail with an overflow, and scaling it by 10^6 does not.
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// `mainnet_band` returns, with no panic and no integer overflow, for every
+    /// `u64` Unix time.
+    #[kani::proof]
+    fn mainnet_band_never_panics_or_overflows() {
+        let _ = mainnet_band(kani::any());
+    }
+
+    /// `max_new_blocks` returns, with no panic and no integer overflow, for
+    /// every `Duration`.
+    #[kani::proof]
+    fn max_new_blocks_never_panics_or_overflows() {
+        let nanos: u32 = kani::any();
+        kani::assume(nanos < 1_000_000_000);
+        let _ = max_new_blocks(Duration::new(kani::any(), nanos));
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 pub(crate) mod tests {

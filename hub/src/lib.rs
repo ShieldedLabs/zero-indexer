@@ -35,7 +35,10 @@
 //! * [`server`] is the inbound serving path: receive a migration, admit it.
 //! * [`spent`] holds the Orchard and Sapling nullifiers the chain has revealed.
 
-#![forbid(unsafe_code)]
+// Kani builds allow one unsafe item, the `RandomState` stub in `kani_stubs`.
+// Every other build forbids unsafe code.
+#![cfg_attr(not(kani), forbid(unsafe_code))]
+#![cfg_attr(kani, deny(unsafe_code))]
 
 pub mod admission;
 pub mod batcher;
@@ -52,6 +55,21 @@ pub mod spent;
 pub mod tip_guard;
 pub mod tls;
 pub mod wire;
+
+/// Stubs for the Kani proof harnesses in the `kani_proofs` modules. A harness
+/// that names one runs under `cargo kani --lib -Z stubbing`.
+#[cfg(kani)]
+pub(crate) mod kani_stubs {
+    /// `RandomState::new` with fixed keys. The real one reads the OS random
+    /// source through a foreign call that Kani does not model. No harness
+    /// depends on the keys.
+    #[allow(unsafe_code)]
+    pub(crate) fn fixed_random_state() -> std::hash::RandomState {
+        // SAFETY: `RandomState` is two `u64` keys, and every bit pattern of
+        // two `u64` values is a valid pair of keys.
+        unsafe { std::mem::transmute::<[u64; 2], std::hash::RandomState>([0, 0]) }
+    }
+}
 
 /// Boxed error type shared across the hub.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
