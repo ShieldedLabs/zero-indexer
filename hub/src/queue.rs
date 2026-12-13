@@ -924,6 +924,13 @@ impl Queue {
         // admitted with no txid and no expiry, in the unverified lane.
         let inspected = admission::inspect(tx_bytes);
 
+        // Cheap byte-static check for proven-lane candidates before proof
+        // verification: refuse transactions that fail zebra-chain's ZIP 317
+        // mempool fee rules.
+        if inspected.underpaid {
+            return Admission::Refused(Refusal::Rejected);
+        }
+
         // A copy of a mined transaction: its proofs verify, and it can never be
         // mined again. Checked before the queue's lock, and before any proof,
         // for Orchard and Sapling nullifiers alike.
