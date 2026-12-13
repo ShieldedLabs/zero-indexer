@@ -228,8 +228,11 @@ impl rand010::TryRng for ConstRng {
     }
 }
 
-/// A proven bundle of `dup_spends` copies of one zero-value note, drawn from
-/// `seed`, and `dup_outputs` copies of one zero-value output.
+const FEE: u64 = 10_000;
+
+/// A proven bundle of `dup_spends` copies of one note of [`FEE`], drawn from
+/// `seed`, and `dup_outputs` copies of one zero-value output. Each spend pays
+/// the ZIP 317 fee for two logical actions.
 fn proven_bundle(
     extsk: &ExtendedSpendingKey,
     seed: u8,
@@ -241,7 +244,7 @@ fn proven_bundle(
     let output = OutputParameters::read(&output[..], false).unwrap();
     let fvk = extsk.to_diversifiable_full_viewing_key().fvk().clone();
     let (_, address) = extsk.default_address();
-    let note = address.create_note(NoteValue::from_raw(0), Rseed::AfterZip212([seed; 32]));
+    let note = address.create_note(NoteValue::from_raw(FEE), Rseed::AfterZip212([seed; 32]));
     let leaf = Node::from_cmu(&note.cmu());
     let auth: Vec<Node> = (0..32u8)
         .map(|level| Node::empty_root(Level::from(level)))
