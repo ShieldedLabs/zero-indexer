@@ -325,8 +325,9 @@ jobs:
         run: cargo test --all-targets --features mixnet-driver
 
   # Kani proof harnesses in the hub and the shim (`kani_proofs` modules).
-  # The shim's: decode_ack and decode_lookup_reply never panic, and the ack
-  # round-trips. The hub's: the AckV1 and LookupV1 decoders and both
+  # The shim's: decode_ack and decode_lookup_reply never panic, the ack
+  # round-trips, and the turnstile's cost check agrees with u128 sums. The
+  # hub's: the AckV1 and LookupV1 decoders and both
   # nonce peeks never panic on any input up to 72 bytes, decode_submit never
   # panics on any frame, and both small frames round-trip for every input; BatchParams::validate is Ok exactly when every
   # check it documents holds; the tip_guard bounds never panic or overflow
