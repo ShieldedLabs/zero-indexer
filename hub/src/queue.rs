@@ -304,8 +304,9 @@ pub struct Entry {
     pub received_height: u32,
     /// Which share of the entry cap this holds.
     pub lane: Lane,
-    /// One per verified bundle (see [`crate::admission`]). Indexed while the
-    /// entry is held, burned once the network has judged it.
+    /// One per verified proof: per Orchard or Ironwood bundle, and per Sapling
+    /// description (see [`crate::admission`]). Indexed while the entry is
+    /// held, burned once the network has judged it.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
     /// actions included; empty for other entries. Indexed while the entry is
@@ -627,8 +628,8 @@ impl Inner {
             return Err(Admission::Refused(Refusal::Rejected));
         }
         // Another signing of proofs already held, including ones still in
-        // flight: only one of them can be mined, and the held one will be
-        // published, so its txid is the answer. The drain clears the resident
+        // flight, or a new grouping of held Sapling descriptions: the held
+        // entry will be published, so its txid is the answer. The drain clears the resident
         // index; the flight record keeps the keys until the guard drops.
         if let Some(txid) = inspected
             .bundle_keys
