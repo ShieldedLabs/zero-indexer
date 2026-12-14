@@ -17,7 +17,7 @@ In scope:
 
 - The shim (`shim/`).
 - The hub (`hub/`).
-- The protocol between the shim and the hub: the messages in `proto/` and the model in `spec/`.
+- The protocol between the shim and the hub: the messages in `proto/` and `wire/`, and the model in `spec/`.
 - The live attested endpoints: the shim and hub enclaves on Caution. This includes the build and attestation claims in the [auditor procedure](./AUDITING.md).
 
 Out of scope:

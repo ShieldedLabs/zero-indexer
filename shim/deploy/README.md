@@ -22,7 +22,7 @@ An attestation contains PCR measurements of the loaded image. It does not contai
 | `EXPECTED_SHA256` | The published binary hash of the source in this repository. `reproduce.sh` and CI read it. |
 | `caution/` | The attested Nitro-enclave deploy. See [caution/README.md](caution/README.md). |
 
-`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
+`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/`, `wire/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
 
 Run the three scripts from a directory in a checkout. Each script finds the repository root with `git rev-parse --show-toplevel`.
 
@@ -75,9 +75,10 @@ shim/                                  the crate, including deploy/
 vendor/nym-upgrade-mode-check/         the crypto-common [patch] target
 vendor/webpki-roots-0.2{4.0,5.4}/      the eMudhra-distrust [patch] targets
 proto/                                 zero-indexer-proto: Cargo.toml and src/
+wire/                                  zero-indexer-wire: Cargo.toml and src/
 ```
 
-`shim/`, `vendor/` and `proto/` are siblings, as in the repository. Thus the `../vendor/*` and `../proto` paths in the shim's manifest resolve with no change. **No manifest is edited.** `zebra-chain` (`=15.0.0`) comes from crates.io during `cargo fetch --locked`, pinned by the checksum in `Cargo.lock`.
+`shim/`, `vendor/`, `proto/` and `wire/` are siblings, as in the repository. Thus the `../vendor/*`, `../proto` and `../wire` paths in the shim's manifest resolve with no change. **No manifest is edited.** `zebra-chain` (`=15.0.0`) comes from crates.io during `cargo fetch --locked`, pinned by the checksum in `Cargo.lock`.
 
 The gRPC code in `proto/src/` is committed generated code. `zero-indexer-proto` has no build script, and the image has no protoc. `proto/gen` makes the code again on a developer machine. The `proto` job in `zero-indexer-guards.yml` makes sure that the committed files agree with the generator.
 
@@ -102,7 +103,7 @@ Set `OUT` and `CTX` to change the artifact and context directories. `reproduce.s
 
 ### Re-baseline the hash
 
-A change to `shim/src/`, `shim/Cargo.toml`, `shim/Cargo.lock`, `proto/src/`, `vendor/` or a determinism ingredient moves the binary hash. Because `assemble.sh` archives `HEAD`, measure the hash from committed source only.
+A change to `shim/src/`, `shim/Cargo.toml`, `shim/Cargo.lock`, `proto/src/`, `wire/src/`, `vendor/` or a determinism ingredient moves the binary hash. Because `assemble.sh` archives `HEAD`, measure the hash from committed source only.
 
 1. Commit the source change.
 2. From that commit, run `EXPECTED= sh shim/deploy/reproduce.sh`. Both builds must agree.
@@ -183,7 +184,7 @@ Not measured: OCI image digest agreement across machines. Only the binary hash w
 
 The enclave half of the chain is a different claim. [caution/README.md](caution/README.md) records the attested deploy, and [AUDITING.md](../../AUDITING.md) gives the verification procedure.
 
-`EXPECTED_SHA256` is the hash of `HEAD`, and never of your working tree. If you have an uncommitted change to compiled source, `reproduce.sh` can pass for the old tree. `git status --porcelain shim proto vendor` shows such a change. A failed `reproduce.sh` after a commit that changes compiled source is the expected result until you re-baseline.
+`EXPECTED_SHA256` is the hash of `HEAD`, and never of your working tree. If you have an uncommitted change to compiled source, `reproduce.sh` can pass for the old tree. `git status --porcelain shim proto wire vendor` shows such a change. A failed `reproduce.sh` after a commit that changes compiled source is the expected result until you re-baseline.
 
 ## Reproducing this yourself
 
@@ -226,9 +227,9 @@ If your hash is different, do these checks in this sequence:
 1. **In-image paths.** `WORKDIR /usr/src/app/shim` and `CARGO_HOME=/usr/local/cargo` are pinned, and rustc embeds them. A change to either path changes the hash.
 2. **Cache mounts.** If a `--mount=type=cache` is in the Containerfile, `--no-cache` does not clear it, and the build is not cold.
 3. **A `rust-toolchain.toml`.** If one exists and its channel is different from `pallet-rust:1.96.0`, rustup gets a different compiler.
-4. **An edit under `proto/src/` or `vendor/`.** These files are compiled into the binary.
+4. **An edit under `proto/src/`, `wire/src/` or `vendor/`.** These files are compiled into the binary.
 5. **The frontend pin.** Line 1 of the Containerfile is `# syntax=docker/dockerfile:1.26.0@sha256:ecfaec9e…`. A different frontend can make different LLB.
 6. **The commit.** `git archive HEAD` builds the source at `HEAD`. Run `git rev-parse HEAD` to confirm it. If `assemble.sh` prints `shim/deploy/ is NOT COMMITTED`, stop: the context is not pinned to a commit, and its hash cannot be compared with a published hash.
-7. **Uncommitted source.** `assemble.sh` gives no warning for this case. An uncommitted edit under `src/` is not in the build, and the scripts confirm the hash of the committed code. Run `git status --porcelain shim proto vendor` before you trust a result. `assemble.sh` warns about a changed `Containerfile` only.
+7. **Uncommitted source.** `assemble.sh` gives no warning for this case. An uncommitted edit under `src/` is not in the build, and the scripts confirm the hash of the committed code. Run `git status --porcelain shim proto wire vendor` before you trust a result. `assemble.sh` warns about a changed `Containerfile` only.
 
 If the **binary** hash agrees and the **OCI tar** hash does not, the difference is in the packaging layer (the Docker or BuildKit version). The build is deterministic. The binary hash is the claim of this check.

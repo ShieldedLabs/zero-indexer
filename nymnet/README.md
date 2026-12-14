@@ -42,7 +42,7 @@ public mixnet, use `smoke-local.sh` at the repository root.
 ./localnet.sh smoke       # 64 KiB submits + 64-byte SURB acks + tag assertions
 ./localnet.sh lookup 13   # 64-byte request, 64 KiB anonymous reply, 13 SURBs
 ./localnet.sh lookup 60   # ...compare elapsed times across counts
-./localnet.sh wire        # ship the crates' committed golden-vector frames
+./localnet.sh wire        # ship the committed golden-vector frames in wire/
                           # through the mixnet; verify byte-identity both ways
                           # plus an independent offset-level decode
 ./localnet.sh e2e         # the REAL shim transport and hub listener, glued to

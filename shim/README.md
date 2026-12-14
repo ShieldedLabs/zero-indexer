@@ -100,8 +100,8 @@ transaction gets a proven slot in a batch. The arm has one size limit
 (`is_divertible_sapling`). A transaction that exceeds its hub lane in one flush
 can never leave the hub queue, so it passes through. The proven lane has 216
 units of ZIP 218 cost, and the unverified lane has 64
-(`PROVEN_LANE_BUDGET`, `UNVERIFIED_LANE_BUDGET`, kept equal to `hub/src/queue.rs`
-by `hub/tests/shim_budgets.rs`). An Ironwood-only transaction has no Sapling
+(`PROVEN_FLUSH_BUDGET`, `UNVERIFIED_FLUSH_BUDGET` in `wire/src/lane.rs`, which
+the hub reads too). An Ironwood-only transaction has no Sapling
 data and passes through.
 
 **The transparent-only arm.** A ZIP 320 (TEX) payment from shielded funds is two
@@ -237,7 +237,7 @@ Thus `proxy::normalize_response_encoding` rewrites the indexer's
 | `src/intercept.rs` | `SendTransaction` and `GetTransaction`: unframe, decode, classify, log, then divert, refuse or replay the original bytes. |
 | `src/proxy.rs` | The HTTP/2 reverse proxy, routing, gRPC-web, and the shim's own paths. All other requests are opaque. |
 | `src/hub.rs` | The clearnet HTTP client to the hub. |
-| `src/nym.rs`, `src/wire.rs` | The mixnet transport and its fixed-size frames. |
+| `src/nym.rs`, `../wire` (`zero-indexer-wire`) | The mixnet transport and its fixed-size frames. |
 | `src/nym_driver.rs` | The Nym SDK client, behind the `mixnet-driver` feature. |
 | `src/tls.rs` | Wallet-facing TLS with ACME, and backend and hub TLS. |
 | `src/config.rs`, `src/main.rs` | The flags, and the binary. |
@@ -401,7 +401,6 @@ The fixtures in `tests/fixtures/`:
   builds them.
 - Real mainnet transactions: an NU7 migration, an NU7 Ironwood-only
   transaction, and a V4 transparent spend.
-- `wire_v1_vectors.bin`, the mixnet frame vectors for `src/wire.rs`.
 
 ## Notes for whoever picks this up
 
@@ -409,8 +408,10 @@ The fixtures in `tests/fixtures/`:
   `Cargo.lock` checksums.
 - The gRPC types come from `../proto` (`zero-indexer-proto`), a path crate with
   committed generated code and no build script. See `../proto/README.md`.
+- The mixnet frames and the lane rules come from `../wire`
+  (`zero-indexer-wire`), a path crate that the hub uses too.
 - `deploy/assemble.sh` assembles the container build context from `shim/`,
-  `vendor/` and `proto/`. See `deploy/README.md`.
+  `vendor/`, `proto/` and `wire/`. See `deploy/README.md`.
 
 ## Settled: the predicate's scope
 
