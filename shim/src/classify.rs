@@ -58,6 +58,16 @@
 //! Ironwood included (decided 2026-10-27). A transparent spend that also carries
 //! a shielded bundle, such as auto-shielding into Ironwood, still passes through.
 //!
+//! A post-quantum (PQ) input of a V7 transaction (ZIP 273) is a transparent
+//! input: PQ coins belong to the transparent pool, and Bonsai is the signature
+//! scheme that spends them, not a pool. A PQ input names its parent's txid as
+//! a legacy input does, so a PQ spend with transparent parts only is diverted
+//! too (decided 2026-12-13). PQ inputs are large, about 7.9 KB for a
+//! single-key Bonsai spend, so the arm diverts only a spend that fits the hub
+//! frame ([`is_divertible_transparent`]); a larger one could never be sent to
+//! the hub and passes through, as a Sapling transaction too large for its lane
+//! does.
+//!
 //! THE THIRD ARM: SAPLING. A transaction that carries Sapling data (one or more
 //! Sapling spends or outputs) is diverted, by presence, in the same form as the
 //! Orchard arm, if it fits its hub lane in one flush ([`is_divertible_sapling`]).
@@ -156,7 +166,7 @@ impl std::fmt::Display for Class {
 /// format without re-parsing anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Evidence {
-    /// `"V1".."V6"`, or `"unparseable"`.
+    /// `"V1".."V7"`, or `"unparseable"`.
     pub version: String,
     /// How many Orchard actions the transaction carries. **The deciding fact
     /// for the Orchard arm**: anything above zero is a `Migration`. An Orchard
@@ -164,7 +174,7 @@ pub struct Evidence {
     /// (`orchard::ShieldedData.actions` is an `AtLeastOne`), so this is zero
     /// exactly when there is no Orchard bundle.
     pub orchard_actions: usize,
-    /// [`is_transparent_only_spend`]. **The deciding fact for the second arm**:
+    /// [`is_divertible_transparent`]. **The deciding fact for the second arm**:
     /// `true` is a `Migration` whatever `orchard_actions` says.
     pub transparent_only: bool,
     /// Orchard value balance in zatoshis. Positive means value LEAVING Orchard.
@@ -194,9 +204,9 @@ pub struct Evidence {
     pub sapling_outputs: usize,
     /// `None` when the transaction sets no expiry.
     pub expiry_height: Option<u32>,
-    /// Transparent input count.
+    /// Transparent input count, legacy and PQ.
     pub inputs: usize,
-    /// Transparent output count.
+    /// Transparent output count, legacy and PQ.
     pub outputs: usize,
     /// Length of the raw transaction bytes classified.
     pub len: usize,
@@ -222,15 +232,18 @@ impl Evidence {
     /// `intercept::send_transaction`: a shim with a hub refuses the transaction,
     /// and a shim without one forwards it as it forwards everything.
     ///
-    /// Matched on the parser's own wording. `zebra-chain` 15 reads a V5 or V6
-    /// header through `zcash_primitives`, which fails with "invalid consensus
-    /// branch id" and the id. The string is pinned by a test below, built from
+    /// Matched on the parser's own wording. `zebra-chain` 19 reads a V5, V6 or
+    /// V7 header through `zcash_primitives`, which fails with "invalid
+    /// consensus branch id" and the id for V5 and V6, and with "unrecognized
+    /// consensus branch ID" and the id for V7. The string is pinned by a test below, built from
     /// real bytes, so an upstream rewording fails loudly here rather than
     /// silently turning the signal off.
     pub fn is_unrecognised_branch(&self) -> bool {
-        self.error
-            .as_deref()
-            .is_some_and(|err| err.contains("invalid consensus branch id"))
+        self.error.as_deref().is_some_and(|err| {
+            let err = err.to_ascii_lowercase();
+            err.contains("invalid consensus branch id")
+                || err.contains("unrecognized consensus branch id")
+        })
     }
 
     /// Evidence for bytes that never parsed. Balances and counts are reported as
@@ -260,7 +273,7 @@ impl Evidence {
 /// ```text
 /// divert(tx) := is_orchard_touching(tx)
 ///             || is_divertible_sapling(tx)
-///             || is_transparent_only_spend(tx)
+///             || is_divertible_transparent(tx, len)
 /// ```
 ///
 /// No version guard, no destination check, no amount, no sign. See the module
@@ -325,8 +338,8 @@ pub const PROVEN_LANE_BUDGET: u32 = 216;
 pub const UNVERIFIED_LANE_BUDGET: u32 = 64;
 
 /// Whether a transaction of ZIP 218 shielded `cost` fits its hub lane in one
-/// flush. `proven_eligible` follows the hub: no transparent inputs, and a
-/// Sapling spend or an Orchard-protocol bundle.
+/// flush. `proven_eligible` follows the hub: no transparent inputs, legacy or
+/// PQ, and a Sapling spend or an Orchard-protocol bundle.
 pub fn fits_a_flush(cost: u32, proven_eligible: bool) -> bool {
     cost <= if proven_eligible {
         PROVEN_LANE_BUDGET
@@ -345,7 +358,11 @@ pub fn is_divertible_sapling(tx: &Transaction) -> bool {
     let cost = count(tx.sapling_spends_count())
         .saturating_add(count(tx.sapling_outputs().count()))
         .saturating_add(halo2);
-    let proven_eligible = tx.inputs().is_empty() && (tx.sapling_spends_count() > 0 || halo2 > 0);
+    // `inputs()` counts legacy inputs only; `has_transparent_inputs` counts PQ
+    // inputs too, which the hub's proven lane refuses (ZIP 248 commits the
+    // shielded sighashes to the spent PQ coins).
+    let proven_eligible =
+        !tx.has_transparent_inputs() && (tx.sapling_spends_count() > 0 || halo2 > 0);
     is_sapling_touching(tx) && fits_a_flush(cost, proven_eligible)
 }
 
@@ -357,6 +374,7 @@ pub fn is_divertible_sapling(tx: &Transaction) -> bool {
 /// docs for why the arm matches the shape rather than the parent.
 ///
 /// A coinbase input is not a spend, so a coinbase transaction reads `false`.
+/// `spent_outpoints` reads legacy and PQ inputs alike.
 /// Each pool is tested for presence, like [`is_orchard_touching`], rather than
 /// through zebra's `has_shielded_data`, which also reads the bundle flags: a
 /// bundle with both flags off is still a bundle.
@@ -366,6 +384,16 @@ pub fn is_transparent_only_spend(tx: &Transaction) -> bool {
         && !tx.has_sapling_shielded_data()
         && !tx.has_orchard_shielded_data()
         && !tx.has_ironwood_shielded_data()
+}
+
+/// The second arm's verdict: a transparent-only spend whose `len` raw bytes
+/// fit the hub frame ([`crate::wire::MAX_NYM_TX_BYTES`]). A larger one is
+/// refused by the shim's hub client before any dial, so diverting it would
+/// leave the wallet no way to send it; it passes through instead. The residual
+/// leak is an oversized spend of an output of a transaction the hub still
+/// holds. A TEX second leg has one input, so it always fits.
+pub fn is_divertible_transparent(tx: &Transaction, len: usize) -> bool {
+    is_transparent_only_spend(tx) && len <= crate::wire::MAX_NYM_TX_BYTES
 }
 
 /// How many Orchard actions the transaction carries. Zero means no Orchard
@@ -406,8 +434,8 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
     };
 
     // The predicate. Presence of an Orchard bundle or of Sapling data, or a
-    // transparent-only spend.
-    let transparent_only = is_transparent_only_spend(&tx);
+    // transparent-only spend that fits the hub frame.
+    let transparent_only = is_divertible_transparent(&tx, raw.len());
     let class = if is_orchard_touching(&tx) || is_divertible_sapling(&tx) || transparent_only {
         Class::Migration
     } else {
@@ -451,8 +479,12 @@ pub fn classify_with_evidence(raw: &[u8]) -> Evidence {
         sapling_spends,
         sapling_outputs,
         expiry_height: tx.expiry_height().map(|height| height.0),
-        inputs: tx.inputs().len(),
-        outputs: tx.outputs().len(),
+        // `inputs()` and `outputs()` count legacy entries only.
+        inputs: tx
+            .inputs()
+            .len()
+            .saturating_add(tx.pq_spent_outpoints().count()),
+        outputs: tx.outputs().len().saturating_add(tx.pq_output_count()),
         len: raw.len(),
         error: None,
         class,
@@ -612,9 +644,9 @@ mod tests {
 mod branch_id_tests {
     use super::*;
 
-    /// A V5 or V6 transaction header naming `branch`.
+    /// A V5, V6 or V7 transaction header naming `branch`.
     ///
-    /// With a branch that does not exist, this is what every V5 and V6
+    /// With a branch that does not exist, this is what every V5, V6 and V7
     /// transaction looks like to a shim built before the upgrade that
     /// introduced the branch.
     fn header_with_branch(version: u32, version_group: u32, branch: u32) -> Vec<u8> {
@@ -631,11 +663,12 @@ mod branch_id_tests {
     #[test]
     fn an_unknown_consensus_branch_is_reported_as_such() {
         // Pins the parser's wording, which the matcher depends on. Measured,
-        // not assumed: with `zebra-chain` 15 the observed string, for V5 and V6
-        // alike, is "io error: invalid consensus branch id 0xdeadbeef". An
+        // not assumed: with `zebra-chain` 19 the observed string is "io error:
+        // invalid consensus branch id 0xdeadbeef" for V5 and V6, and "io
+        // error: unrecognized consensus branch ID 0xdeadbeef" for V7. An
         // upstream rewording must fail here rather than silently turning the
         // signal off, because a shim with a hub refuses on it.
-        for (version, version_group) in [(5, 0x26A7_270A), (6, 0xD884_B698)] {
+        for (version, version_group) in [(5, 0x26A7_270A), (6, 0xD884_B698), (7, 0x8787_A320)] {
             let ev =
                 classify_with_evidence(&header_with_branch(version, version_group, 0xDEAD_BEEF));
             assert_eq!(
@@ -671,5 +704,141 @@ mod branch_id_tests {
         assert!(!fits_a_flush(PROVEN_LANE_BUDGET + 1, true));
         assert!(fits_a_flush(UNVERIFIED_LANE_BUDGET, false));
         assert!(!fits_a_flush(UNVERIFIED_LANE_BUDGET + 1, false));
+    }
+}
+
+/// NU8: V7 transactions (ZIP 248) and their post-quantum (PQ) transparent
+/// inputs and outputs (ZIP 273). Written against the ZIP behaviour, so a
+/// change in either ZIP or in `zebra-chain`'s reading of it fails here.
+#[cfg(test)]
+mod nu8_tests {
+    use super::*;
+    use zebra_chain::{
+        amount::Amount,
+        block::Height,
+        serialization::ZcashSerialize,
+        transaction::{Hash, LockTime},
+        transparent::{OutPoint, Output, PqFormat, PqInput, PqLock, PqOutput, PqScheme, Script},
+    };
+
+    /// About the input script of a single-key Bonsai spend: ZIP 273's worked
+    /// example is 7 903 bytes for the whole input.
+    const BONSAI_SCRIPT_BYTES: usize = 7_800;
+
+    fn pq_input(index: u32) -> PqInput {
+        PqInput {
+            outpoint: OutPoint {
+                hash: Hash([1; 32]),
+                index,
+            },
+            sequence: u32::MAX,
+            unlock_script: Script::new(&[0x51; BONSAI_SCRIPT_BYTES]),
+        }
+    }
+
+    fn pq_output() -> PqOutput {
+        PqOutput::new(
+            Amount::try_from(1_000).expect("a valid amount"),
+            PqLock {
+                format: PqFormat::ZERO,
+                scheme: PqScheme::BONSAI,
+                commitment: [9; 32],
+            },
+        )
+    }
+
+    fn legacy_output() -> Output {
+        Output {
+            value: Amount::try_from(1_000).expect("a valid amount"),
+            lock_script: Script::new(&[0x51]),
+        }
+    }
+
+    /// A transparent-only V7 transaction spending `inputs` PQ coins.
+    fn pq_spend(inputs: u32, outputs: Vec<Output>, pq_outputs: Vec<PqOutput>) -> Vec<u8> {
+        Transaction::test_v7(
+            vec![],
+            outputs,
+            (0..inputs).map(pq_input).collect(),
+            pq_outputs,
+            LockTime::unlocked(),
+            Height(0),
+        )
+        .zcash_serialize_to_vec()
+        .expect("serializing to a Vec cannot fail")
+    }
+
+    #[test]
+    fn a_pq_spend_is_a_transparent_only_spend() {
+        // Decision 1, option A: a PQ input names its parent's txid as a legacy
+        // input does, so the second arm counts it.
+        let raw = pq_spend(1, vec![legacy_output()], vec![]);
+        let tx = parse_exact(&raw).expect("it parses");
+        assert!(tx.inputs().is_empty(), "no legacy input");
+        assert!(is_transparent_only_spend(&tx));
+        let evidence = classify_with_evidence(&raw);
+        assert_eq!(evidence.class, Class::Migration);
+        assert!(evidence.transparent_only);
+        assert_eq!(evidence.version, "V7");
+    }
+
+    #[test]
+    fn pq_inputs_and_outputs_are_counted() {
+        // `inputs()` and `outputs()` count legacy entries only.
+        let raw = pq_spend(2, vec![legacy_output()], vec![pq_output()]);
+        let evidence = classify_with_evidence(&raw);
+        assert_eq!((evidence.inputs, evidence.outputs), (2, 2));
+    }
+
+    #[test]
+    fn a_pq_output_alone_is_no_spend() {
+        // Paying a PQ receiver spends nothing: no arm diverts it by itself.
+        let raw = Transaction::test_v7(
+            vec![],
+            vec![],
+            vec![],
+            vec![pq_output()],
+            LockTime::unlocked(),
+            Height(0),
+        )
+        .zcash_serialize_to_vec()
+        .expect("serializing to a Vec cannot fail");
+        assert_eq!(classify(&raw), Class::PassThrough);
+    }
+
+    #[test]
+    fn a_transparent_only_spend_too_large_for_the_hub_frame_passes_through() {
+        // Decision 1b-i. Eight Bonsai-sized inputs fit the frame; nine do not,
+        // and the hub client would refuse them before any dial.
+        let fits = pq_spend(8, vec![legacy_output()], vec![]);
+        assert!(fits.len() <= crate::wire::MAX_NYM_TX_BYTES);
+        assert_eq!(classify(&fits), Class::Migration);
+
+        let oversized = pq_spend(9, vec![legacy_output()], vec![]);
+        assert!(oversized.len() > crate::wire::MAX_NYM_TX_BYTES);
+        let tx = parse_exact(&oversized).expect("it parses");
+        assert!(is_transparent_only_spend(&tx), "the shape still matches");
+        assert!(!is_divertible_transparent(&tx, oversized.len()));
+        let evidence = classify_with_evidence(&oversized);
+        assert_eq!(evidence.class, Class::PassThrough);
+        assert!(!evidence.transparent_only);
+    }
+
+    #[test]
+    fn a_v7_with_an_unregistered_bundle_type_is_unparseable() {
+        // ZIP 248 lets a parser read an unknown bundle opaquely. One that did
+        // would hide a future pool from the presence-based arms, so this pins
+        // `zebra-chain` 19's refusal: such bytes stay fail-safe.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&(0x8000_0000u32 | 7).to_le_bytes()); // fOverwintered | version
+        raw.extend_from_slice(&0x8787_A320u32.to_le_bytes()); // nVersionGroupId
+        raw.extend_from_slice(&0x42E1_3092u32.to_le_bytes()); // nConsensusBranchId (NU8)
+        raw.extend_from_slice(&0u32.to_le_bytes()); // nExpiryHeight
+        raw.push(0); // nValuePoolDeltas
+        raw.extend_from_slice(&[1, 7, 0, 0]); // one effect bundle: type 7, variant 0, empty
+        raw.push(0); // nAuthBundles
+        let evidence = classify_with_evidence(&raw);
+        assert_eq!(evidence.class, Class::Unparseable, "{:?}", evidence.error);
+        assert!(!evidence.is_unrecognised_branch());
     }
 }

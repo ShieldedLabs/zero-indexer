@@ -18,6 +18,13 @@
 //! fresh signatures: different bytes, the same proofs. `v6_proven_a_bad_sig`
 //! carries them signed over the wrong sighash. `v6_proven_b` is independent.
 //!
+//! `v7_proven_a` is a migration built like `v6_proven_a`, in a V7 transaction
+//! (ZIP 248) on the NU8 branch, with a PQ output (ZIP 273) beside the P2PKH
+//! one and an explicit 10 000 zat fee, with each
+//! action and binding signature over its own V7 sighash.
+//! `v7_proven_a_shared_sig` signs them all over the binding sighash alone, the
+//! V5 and V6 convention, which V7 does not accept.
+//!
 //! To regenerate the committed fixtures:
 //!
 //! ```text
@@ -52,14 +59,14 @@ fn v6_bytes(orchard: Signed, ironwood: Signed) -> Vec<u8> {
     let mut p2pkh = vec![0x76, 0xa9, 0x14];
     p2pkh.extend_from_slice(&[9; 20]);
     p2pkh.extend_from_slice(&[0x88, 0xac]);
-    let transparent = zcash_transparent::bundle::Bundle {
-        vin: vec![],
-        vout: vec![zcash_transparent::bundle::TxOut::new(
+    let transparent = zcash_transparent::bundle::Bundle::from_legacy_parts(
+        vec![],
+        vec![zcash_transparent::bundle::TxOut::new(
             Zatoshis::const_from_u64(40_000),
             zebra_chain::transparent::Script::new(&p2pkh).into(),
         )],
-        authorization: zcash_transparent::bundle::Authorized,
-    };
+        zcash_transparent::bundle::Authorized,
+    );
     let data = TransactionData::<Authorized>::from_parts_v6(
         BranchId::Nu6_3,
         0,
@@ -77,17 +84,96 @@ fn v6_bytes(orchard: Signed, ironwood: Signed) -> Vec<u8> {
     bytes
 }
 
+/// The serialized V7 transaction around two signed bundles: a P2PKH output of
+/// 30 000 zat (output 0), a Bonsai PQ output of 10 000 zat (output 1, since
+/// ZIP 248 numbers PQ outputs after the legacy ones), and the fee the
+/// balances leave.
+fn v7_bytes(orchard: Signed, ironwood: Signed) -> Vec<u8> {
+    use zcash_transparent::bundle::pq;
+
+    let mut p2pkh = vec![0x76, 0xa9, 0x14];
+    p2pkh.extend_from_slice(&[9; 20]);
+    p2pkh.extend_from_slice(&[0x88, 0xac]);
+    let transparent = zcash_transparent::bundle::Bundle::from_parts(
+        vec![],
+        vec![zcash_transparent::bundle::TxOut::new(
+            Zatoshis::const_from_u64(30_000),
+            zebra_chain::transparent::Script::new(&p2pkh).into(),
+        )],
+        vec![],
+        vec![pq::Output::new(
+            Zatoshis::const_from_u64(10_000),
+            pq::Scheme::BONSAI,
+            pq::Commitment::from_bytes([9; 32]),
+        )],
+        zcash_transparent::bundle::Authorized,
+    );
+    // 100 000 out of Orchard, 50 000 into Ironwood, 40 000 to the outputs.
+    let data = TransactionData::<Authorized>::from_parts_v7(
+        BranchId::Nu8,
+        0,
+        BlockHeight::from_u32(0),
+        ZatBalance::const_from_i64(-40_000),
+        |_| None,
+        Zatoshis::ZERO,
+        Zatoshis::const_from_u64(10_000),
+        Some(transparent),
+        None,
+        Some(orchard),
+        Some(ironwood),
+    )
+    .expect("the V7 balances sum to zero");
+    let mut bytes = Vec::new();
+    data.freeze()
+        .expect("a V7 transaction freezes")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+    bytes
+}
+
+/// A V7 bundle's signature messages: one per action, and the binding one.
+type V7Messages = (Vec<[u8; 32]>, [u8; 32]);
+
+/// The Orchard and Ironwood sighashes of a V7 transaction, as zebra-chain
+/// computes them for the hub. They exclude every signature (ZIP 248).
+fn v7_sighashes(bytes: &[u8]) -> (V7Messages, V7Messages) {
+    let tx = Transaction::zcash_deserialize(&mut Cursor::new(bytes)).expect("zebra parses it");
+    let nu = tx.network_upgrade().expect("V7 carries its branch id");
+    let sighasher = tx
+        .sighasher(nu, Arc::new(Vec::new()), Arc::new(Vec::new()))
+        .expect("no transparent inputs, so no coins are needed");
+    let plain = |(each, binding): (Vec<zebra_chain::transaction::SigHash>, _)| {
+        let binding: zebra_chain::transaction::SigHash = binding;
+        (each.into_iter().map(|s| s.0).collect(), binding.0)
+    };
+    (
+        plain(sighasher.v7_orchard_sighashes().expect("an Orchard bundle")),
+        plain(
+            sighasher
+                .v7_ironwood_sighashes()
+                .expect("an Ironwood bundle"),
+        ),
+    )
+}
+
 /// The shielded sighash, as zebra-chain computes it for the hub.
 fn sighash(bytes: &[u8]) -> [u8; 32] {
     let tx = Transaction::zcash_deserialize(&mut Cursor::new(bytes)).expect("zebra parses it");
     let nu = tx.network_upgrade().expect("V6 carries its branch id");
-    tx.sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
-        .expect("no transparent inputs, so no prevouts are needed")
-        .0
+    tx.sighash(
+        nu,
+        HashType::ALL,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        None,
+    )
+    .expect("no transparent inputs, so no prevouts are needed")
+    .0
 }
 
-/// One migration: `[well signed, re-signed, signed over the wrong sighash]`.
-fn migration(pk: &ProvingKey, seed: u8) -> [Vec<u8>; 3] {
+/// One migration: `[well signed, re-signed, signed over the wrong sighash]`
+/// in V6, and `[well signed, signed over the binding sighash alone]` in V7.
+fn migration(pk: &ProvingKey, seed: u8) -> ([Vec<u8>; 3], [Vec<u8>; 2]) {
     let sk = SpendingKey::from_bytes([seed; 32]).expect("a valid spending key");
     let fvk = FullViewingKey::from(&sk);
     let recipient = fvk.address_at(0u32, Scope::External);
@@ -179,7 +265,30 @@ fn migration(pk: &ProvingKey, seed: u8) -> [Vec<u8>; 3] {
     let resigned = sign(real);
     assert_eq!(sighash(&proven), real);
     assert_ne!(proven, resigned, "fresh signatures change the bytes");
-    [proven, resigned, sign([0; 32])]
+
+    let sign_v7 = |(orchard_each, orchard_binding): &V7Messages,
+                   (ironwood_each, ironwood_binding): &V7Messages| {
+        v7_bytes(
+            orchard
+                .clone()
+                .apply_signatures_with_sighashes(rng(), orchard_each, *orchard_binding, &keys)
+                .expect("the spend's key signs"),
+            ironwood
+                .clone()
+                .apply_signatures_with_sighashes(rng(), ironwood_each, *ironwood_binding, &[])
+                .expect("dummy spends sign themselves"),
+        )
+    };
+    let placeholder: V7Messages = (vec![[0; 32]; 2], [0; 32]);
+    let (orchard_v7, ironwood_v7) = v7_sighashes(&sign_v7(&placeholder, &placeholder));
+    let v7_proven = sign_v7(&orchard_v7, &ironwood_v7);
+    assert_eq!(
+        v7_sighashes(&v7_proven),
+        (orchard_v7.clone(), ironwood_v7.clone())
+    );
+    let shared = |(each, binding): &V7Messages| (vec![*binding; each.len()], *binding);
+    let v7_shared = sign_v7(&shared(&orchard_v7), &shared(&ironwood_v7));
+    ([proven, resigned, sign([0; 32])], [v7_proven, v7_shared])
 }
 
 #[test]
@@ -190,8 +299,8 @@ fn regenerate_fixtures() {
         "set ZIH_WRITE_FIXTURES=1 to confirm overwriting the committed fixtures"
     );
     let pk = ProvingKey::build(OrchardCircuitVersion::PostNu6_3);
-    let [a, a_resigned, a_bad_sig] = migration(&pk, 7);
-    let [b, _, _] = migration(&pk, 8);
+    let ([a, a_resigned, a_bad_sig], [a_v7, a_v7_shared_sig]) = migration(&pk, 7);
+    let ([b, _, _], _) = migration(&pk, 8);
 
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for (name, bytes) in [
@@ -199,6 +308,8 @@ fn regenerate_fixtures() {
         ("v6_proven_a_resigned", a_resigned),
         ("v6_proven_a_bad_sig", a_bad_sig),
         ("v6_proven_b", b),
+        ("v7_proven_a", a_v7),
+        ("v7_proven_a_shared_sig", a_v7_shared_sig),
     ] {
         std::fs::write(dir.join(format!("{name}.bin")), bytes).expect("fixture written");
     }
