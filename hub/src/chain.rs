@@ -111,17 +111,21 @@ const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
 const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 
-/// The same window for `GetBlockRangeNullifiers`, one call at a time per
-/// indexer.
+/// The same window for the two calls with a large honest reply:
+/// `GetBlockRangeNullifiers`, and `GetTransaction` for a mined transaction of
+/// up to 2 MB.
 ///
 /// An indexer sends one DATA frame per block, about 84 bytes for a block with
 /// no shielded spend. h2 charges each unread frame under 256 bytes
 /// `256 - len` against half this window, and ends the connection when that
 /// is spent. 2 MiB holds a whole chunk of `SYNC_CHUNK_BLOCKS` such frames
-/// unread (860 000 of 1 048 576). It also carries a reply of
-/// [`MAX_INDEXER_RESPONSE_BYTES`] in two windows, so a high round-trip time
-/// stays inside [`RPC_TIMEOUT`].
-const NULLIFIER_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
+/// unread (860 000 of 1 048 576).
+///
+/// It also carries a reply of [`MAX_INDEXER_RESPONSE_BYTES`] in two windows, so
+/// TCP slow start sets the round trips of a large read, and the window adds
+/// few. A 2 MB read still needs about 10 of them with the handshakes, so a
+/// round-trip time near 1 s reaches [`RPC_TIMEOUT`] at any window.
+const LARGE_REPLY_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer
 /// answered, and this txid is not one it knows", distinct from the indexer being
@@ -537,10 +541,9 @@ impl ChainClient {
             None => addr.to_string(),
         };
 
-        let window = if path == GET_BLOCK_RANGE_NULLIFIERS {
-            NULLIFIER_RECEIVE_WINDOW
-        } else {
-            INDEXER_RECEIVE_WINDOW
+        let window = match path {
+            GET_BLOCK_RANGE_NULLIFIERS | GET_TRANSACTION => LARGE_REPLY_RECEIVE_WINDOW,
+            _ => INDEXER_RECEIVE_WINDOW,
         };
 
         let request = hyper::Request::builder()
@@ -602,7 +605,7 @@ where
     // whole buffer alive: an indexer that sends 1-byte frames would make each
     // byte of the body cost a read buffer of hub memory.
     let mut incoming = response.into_body();
-    let mut buffer = BytesMut::with_capacity(window as usize);
+    let mut buffer = BytesMut::new();
     let mut trailers = None;
     while let Some(frame) = incoming.frame().await {
         match frame?.into_data() {

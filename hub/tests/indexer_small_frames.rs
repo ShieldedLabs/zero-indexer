@@ -24,10 +24,10 @@ use hyper::{HeaderMap, Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use tokio::net::TcpListener;
-use zero_indexer_hub::chain::{ChainClient, Publish};
+use zero_indexer_hub::chain::{ChainClient, Publish, TxLookup};
 use zero_indexer_hub::spent::SYNC_CHUNK_BLOCKS;
 use zero_indexer_proto::compact_formats::CompactBlock;
-use zero_indexer_proto::service::{PoolType, SendResponse};
+use zero_indexer_proto::service::{PoolType, RawTransaction, SendResponse};
 
 struct Counting;
 
@@ -66,6 +66,8 @@ unsafe impl GlobalAlloc for Counting {
 static ALLOCATOR: Counting = Counting;
 
 const MESSAGE_BYTES: usize = 300_000;
+/// The size of the largest mined transaction, about one full block.
+const TRANSACTION_BYTES: usize = 2_000_000;
 const EMPTY_FRAME_FLOOD: usize = 200_000;
 
 /// A gRPC body sent `chunk` bytes per DATA frame (or `EMPTY_FRAME_FLOOD`
@@ -205,16 +207,31 @@ async fn broadcast_in_frames_of(chunk: usize) -> (String, usize) {
 }
 
 /// The hub-only peak heap of a call with the default receive window. Measured:
-/// 276 KiB, 531 KiB and 938 KiB for the three cases below.
+/// 57 KiB, 428 KiB and 946 KiB for the three cases below.
 const BROADCAST_PEAK: usize = 3 << 19;
 
-/// The same for `GetBlockRangeNullifiers`, which has a larger window. Measured:
-/// 2 to 6 MiB, the 2 MiB read buffer included.
-const NULLIFIERS_PEAK: usize = 8 << 20;
+/// The same for `GetBlockRangeNullifiers` and `GetTransaction`, which have a
+/// larger window. Measured: up to 4.4 MiB.
+const LARGE_REPLY_PEAK: usize = 8 << 20;
+
+/// The same for a 100-byte reply on the larger window: the window itself is
+/// not reserved.
+const SMALL_REPLY_PEAK: usize = 256 << 10;
 
 /// One test, because the allocation counter is shared by the whole process.
 #[tokio::test]
 async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
+    let small = framed(&RawTransaction {
+        data: vec![7; 100].into(),
+        height: 1,
+    });
+    let (found, over) = peak_of(small, 16_384, async |chain, _| {
+        chain.get_transaction(&[0; 32]).await
+    })
+    .await;
+    assert!(matches!(found, Ok(TxLookup::Found { .. })));
+    assert!(over < SMALL_REPLY_PEAK, "small: {} KiB", over >> 10);
+
     // Empty frames, then 1-byte frames: h2 ends the connection once too many
     // wait unread, so this is no timeout.
     for chunk in [0, 1] {
@@ -254,12 +271,40 @@ async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
     };
     let (read, over) = nullifiers_in_frames_of(blocks[0].len()).await;
     assert_eq!(read.unwrap().len(), blocks.len());
-    assert!(over < NULLIFIERS_PEAK, "blocks: {} KiB", over >> 10);
+    assert!(over < LARGE_REPLY_PEAK, "blocks: {} KiB", over >> 10);
 
     for chunk in [0, 1] {
         let (read, over) = nullifiers_in_frames_of(chunk).await;
         let reason = read.unwrap_err().to_string();
         assert!(!reason.contains("call budget"), "{chunk}: {reason}");
-        assert!(over < NULLIFIERS_PEAK, "{chunk}: {} KiB", over >> 10);
+        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
+    }
+
+    // A mined transaction of the largest size, then the same hostile frames.
+    let transaction = framed(&RawTransaction {
+        data: vec![7; TRANSACTION_BYTES].into(),
+        height: 1,
+    });
+    let lookup_in_frames_of = |chunk| {
+        peak_of(transaction.clone(), chunk, async |chain, _| {
+            chain.get_transaction(&[0; 32]).await
+        })
+    };
+    for chunk in [256, 16_384] {
+        let (found, over) = lookup_in_frames_of(chunk).await;
+        let Ok(TxLookup::Found { data, .. }) = found else {
+            panic!("{chunk}: the transaction was not read");
+        };
+        assert_eq!(data.len(), TRANSACTION_BYTES, "{chunk}");
+        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
+    }
+    for chunk in [0, 1] {
+        let (found, over) = lookup_in_frames_of(chunk).await;
+        let Err(err) = found else {
+            panic!("{chunk}: hostile frames were read");
+        };
+        let reason = err.to_string();
+        assert!(!reason.contains("call budget"), "{chunk}: {reason}");
+        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
     }
 }
