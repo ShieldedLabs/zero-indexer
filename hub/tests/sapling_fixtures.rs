@@ -29,6 +29,13 @@
 //! * `v6_sapling_to_ironwood_bad_proof`: the spend proof of an independent
 //!   bundle in place of the real one. The sighash excludes proofs, so the
 //!   signatures stay valid and only the Groth16 check fails.
+//! * `v7_sapling_to_ironwood`: the `v6_sapling_to_ironwood` shape as a V7
+//!   transaction (ZIP 248) on the NU8 branch, with an explicit 10 000 zat fee
+//!   and each Sapling spend, Ironwood action and binding signature over its
+//!   own V7 sighash.
+//! * `v7_sapling_to_ironwood_shared_sig`: the same bundles with every Sapling
+//!   signature over the Sapling binding sighash, the V5 and V6 convention,
+//!   and the Ironwood signatures correct.
 //!
 //! The builder pads each Sapling bundle to two outputs with dummy outputs.
 //! All use `BranchId::Nu6_3` and no expiry, the same as the Orchard fixtures.
@@ -298,6 +305,32 @@ fn ironwood_bundle(
         .expect("the proof builds")
 }
 
+/// A V7 bundle's signature messages: one per Sapling spend or Orchard-protocol
+/// action, and the binding signature's.
+type V7Messages = (Vec<[u8; 32]>, [u8; 32]);
+
+/// The Sapling and Ironwood sighashes of a V7 transaction, as zebra-chain
+/// computes them for the hub. They exclude every signature (ZIP 248).
+fn v7_sighashes(bytes: &[u8]) -> (V7Messages, V7Messages) {
+    let tx = Transaction::zcash_deserialize(&mut Cursor::new(bytes)).expect("zebra parses it");
+    let nu = tx.network_upgrade().expect("V7 carries its branch id");
+    let sighasher = tx
+        .sighasher(nu, Arc::new(Vec::new()), Arc::new(Vec::new()))
+        .expect("no transparent inputs, so no coins are needed");
+    let plain = |(each, binding): (Vec<zebra_chain::transaction::SigHash>, _)| {
+        let binding: zebra_chain::transaction::SigHash = binding;
+        (each.into_iter().map(|s| s.0).collect(), binding.0)
+    };
+    (
+        plain(sighasher.v7_sapling_sighashes().expect("a Sapling bundle")),
+        plain(
+            sighasher
+                .v7_ironwood_sighashes()
+                .expect("an Ironwood bundle"),
+        ),
+    )
+}
+
 /// One transaction shape, signed over the real sighash.
 struct Shape {
     v5: bool,
@@ -336,6 +369,75 @@ impl Shape {
                 .expect("the spend's key signs")
         });
         tx_bytes(self.v5, self.input, &self.outputs, sapling, ironwood)
+    }
+
+    /// The V7 bytes on the NU8 branch, each signature over its own message.
+    /// The fee is what the balances leave. Only for a shape with Sapling and
+    /// Ironwood bundles and no transparent input.
+    fn sign_v7(&self, sapling: &V7Messages, ironwood: &V7Messages) -> Vec<u8> {
+        assert!(!self.input, "the V7 balance needs no prevouts");
+        let (sapling_bundle, sapling_seed) = self.sapling.as_ref().expect("a Sapling bundle");
+        let (ironwood_bundle, ironwood_seed) = self.ironwood.as_ref().expect("an Ironwood bundle");
+        let sapling_keys: Vec<_> = sapling_seed.iter().map(|seed| sapling_ask(*seed)).collect();
+        let ironwood_keys: Vec<_> = ironwood_seed
+            .iter()
+            .map(|seed| {
+                OrchardAsk::from(&SpendingKey::from_bytes([*seed; 32]).expect("a valid key"))
+            })
+            .collect();
+        let sapling_signed = sapling_bundle
+            .clone()
+            .apply_signatures_with_sighashes(rng(), &sapling.0, sapling.1, &sapling_keys)
+            .expect("the spend's key signs");
+        let ironwood_signed = ironwood_bundle
+            .clone()
+            .apply_signatures_with_sighashes(rng(), &ironwood.0, ironwood.1, &ironwood_keys)
+            .expect("the spend's key signs");
+        let out: i64 = self
+            .outputs
+            .iter()
+            .map(|v| i64::try_from(*v).expect("fits"))
+            .sum();
+        let mut bytes = Vec::new();
+        TransactionData::<Authorized>::from_parts_v7_balanced(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(0),
+            ZatBalance::from_i64(-out).expect("in range"),
+            |_| None,
+            Zatoshis::ZERO,
+            transparent(false, &self.outputs),
+            Some(sapling_signed),
+            None,
+            Some(ironwood_signed),
+        )
+        .expect("the V7 transaction balances")
+        .freeze()
+        .expect("a V7 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    /// `[well signed, Sapling signed over its binding sighash alone]` in V7.
+    /// The second has good Ironwood signatures, so only Sapling can fail it.
+    fn signed_v7(&self) -> [Vec<u8>; 2] {
+        let spends = self
+            .sapling
+            .as_ref()
+            .map_or(0, |(bundle, _)| bundle.shielded_spends().len());
+        let actions = self
+            .ironwood
+            .as_ref()
+            .map_or(0, |(bundle, _)| bundle.actions().len());
+        let placeholder = |n: usize| -> V7Messages { (vec![[0; 32]; n], [0; 32]) };
+        let (sapling, ironwood) =
+            v7_sighashes(&self.sign_v7(&placeholder(spends), &placeholder(actions)));
+        let proven = self.sign_v7(&sapling, &ironwood);
+        assert_eq!(v7_sighashes(&proven), (sapling.clone(), ironwood.clone()));
+        let shared =
+            |(each, binding): &V7Messages| -> V7Messages { (vec![*binding; each.len()], *binding) };
+        [proven, self.sign_v7(&shared(&sapling), &ironwood)]
     }
 
     /// `[well signed, re-signed]`. A shape with a transparent input is signed
@@ -424,6 +526,7 @@ fn regenerate_fixtures() {
     };
 
     let [s2i, s2i_resigned] = sapling_to_ironwood.signed();
+    let [s2i_v7, s2i_v7_shared_sig] = sapling_to_ironwood.signed_v7();
     let s2i_bad_sig = sapling_to_ironwood.sign([0; 32]);
 
     // The spend proof of an independent bundle, under the real bundle's
@@ -511,6 +614,12 @@ fn regenerate_fixtures() {
     write(&hub, "v6_sapling_to_ironwood_resigned", &s2i_resigned);
     write(&hub, "v6_sapling_to_ironwood_bad_sig", &s2i_bad_sig);
     write(&hub, "v6_sapling_to_ironwood_bad_proof", &s2i_bad_proof);
+    write(&hub, "v7_sapling_to_ironwood", &s2i_v7);
+    write(
+        &hub,
+        "v7_sapling_to_ironwood_shared_sig",
+        &s2i_v7_shared_sig,
+    );
 
     let src = root.join("src");
     std::fs::write(src.join("sapling-spend.vk"), verifying_key(&spend)).expect("key written");

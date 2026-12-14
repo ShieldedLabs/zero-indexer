@@ -1528,6 +1528,58 @@ mod tests {
         bytes
     }
 
+    /// A V7 transparent-only spend (ZIP 248) of `(txid(parent), index)` by a
+    /// post-quantum input (ZIP 273), stating a 10 000 zat fee. `value` tells
+    /// two such legs apart.
+    fn pq_second_leg_at(parent: &[u8], index: u32, value: u64) -> Vec<u8> {
+        use zcash_primitives::transaction::TransactionData;
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::bundle::{pq, Authorized, Bundle, OutPoint, TxOut};
+        use zebra_chain::serialization::ZcashDeserialize;
+        use zebra_chain::transaction::Transaction;
+        use zebra_chain::transparent::Script;
+
+        const FEE: u64 = 10_000;
+        let parent = Transaction::zcash_deserialize(parent).unwrap();
+        let input = pq::Input::new(
+            OutPoint::new(parent.hash().0, index),
+            Script::new(&[0x51]).into(),
+            u32::MAX,
+        )
+        .unwrap();
+        let output = TxOut::new(
+            Zatoshis::from_u64(value).unwrap(),
+            Script::new(&[0x51]).into(),
+        );
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(0),
+            ZatBalance::from_u64(FEE).unwrap(),
+            |_| Zatoshis::from_u64(value + FEE).ok(),
+            Zatoshis::ZERO,
+            Zatoshis::from_u64(FEE).unwrap(),
+            Some(Bundle::from_parts(
+                vec![],
+                vec![output],
+                vec![input],
+                vec![],
+                Authorized,
+            )),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+        .freeze()
+        .unwrap()
+        .write(&mut bytes)
+        .unwrap();
+        bytes
+    }
+
     fn admitted(admission: Admission) -> bool {
         matches!(admission, Admission::Admitted { .. })
     }
@@ -2153,7 +2205,8 @@ mod tests {
     fn a_second_leg_of_a_pq_output_rides_on_its_held_parent() {
         // V7_PROVEN_A has a legacy output and a PQ output. ZIP 248 numbers the
         // PQ output after the legacy one, so a spend of it names index 1, and
-        // index 2 is no output at all.
+        // index 2 is no output at all. The child is V7 too, and its only input
+        // is a PQ input, the shape a wallet that spends PQ coins sends.
         let legs = |q: &Queue| -> Vec<Lane> {
             q.drain_shuffled()
                 .iter()
@@ -2162,21 +2215,28 @@ mod tests {
                 .collect()
         };
         assert_eq!(admission::inspect(V7_PROVEN_A).transparent_outputs, 2);
+        let child = pq_second_leg_at(V7_PROVEN_A, 1, 1000);
+        let inspected = admission::inspect(&child);
+        assert_eq!(inspected.lane, Lane::Transparent);
+        assert!(!inspected.underpaid);
+        assert_eq!(inspected.spends.len(), 1);
+        assert_eq!(inspected.spends[0].index, 1);
+        {
+            use zebra_chain::serialization::ZcashDeserialize;
+            let tx = zebra_chain::transaction::Transaction::zcash_deserialize(&child[..]).unwrap();
+            assert!(tx.inputs().is_empty(), "no legacy input");
+            assert_eq!(tx.pq_inputs().len(), 1);
+        }
 
         let q = Queue::new();
         assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
-        assert!(admitted(q.admit(
-            &second_leg_at(V7_PROVEN_A, 1, 1000),
-            100,
-            N,
-            MARGIN
-        )));
+        assert!(admitted(q.admit(&child, 100, N, MARGIN)));
         assert_eq!(legs(&q), [Lane::Proven]);
 
         let q = Queue::new();
         assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
         assert!(admitted(q.admit(
-            &second_leg_at(V7_PROVEN_A, 2, 1000),
+            &pq_second_leg_at(V7_PROVEN_A, 2, 1000),
             100,
             N,
             MARGIN

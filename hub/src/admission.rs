@@ -554,6 +554,13 @@ pub(crate) mod tests {
     const V7_PROVEN_A: &[u8] = include_bytes!("../tests/fixtures/v7_proven_a.bin");
     const V7_PROVEN_A_SHARED_SIG: &[u8] =
         include_bytes!("../tests/fixtures/v7_proven_a_shared_sig.bin");
+    // A V7 Sapling spend into Ironwood (tests/sapling_fixtures.rs), and the
+    // same bundles with every Sapling signature over the Sapling binding
+    // sighash alone. Its Ironwood signatures are good.
+    const V7_SAPLING_TO_IRONWOOD: &[u8] =
+        include_bytes!("../tests/fixtures/v7_sapling_to_ironwood.bin");
+    const V7_SAPLING_TO_IRONWOOD_SHARED_SIG: &[u8] =
+        include_bytes!("../tests/fixtures/v7_sapling_to_ironwood_shared_sig.bin");
     // The shim's fixtures parse, and their proofs are zero-filled.
     const ZERO_PROOF: &[u8] = include_bytes!("../../shim/tests/fixtures/v6_migration.bin");
     const IRONWOOD_ONLY: &[u8] = include_bytes!("../../shim/tests/fixtures/v6_ironwood_only.bin");
@@ -840,6 +847,35 @@ pub(crate) mod tests {
         assert_eq!(inspected.orchard_nullifiers.len(), 2);
         assert!(!inspected.underpaid, "it states a 10 000 zat fee");
         assert!(inspected.verify());
+    }
+
+    #[test]
+    fn a_v7_sapling_spend_verifies_with_a_sighash_per_signature() {
+        // Each Sapling spend authorization signature and the Sapling binding
+        // signature have their own V7 sighash, apart from the Ironwood ones.
+        let tx = Transaction::zcash_deserialize(V7_SAPLING_TO_IRONWOOD).unwrap();
+        assert_eq!(tx.version(), 7);
+        let inspected = inspect(V7_SAPLING_TO_IRONWOOD);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(
+            inspected.bundle_keys.len(),
+            4,
+            "an Ironwood bundle, and one key per Sapling description"
+        );
+        assert_eq!(inspected.sapling_nullifiers.len(), 1);
+        assert!(!inspected.underpaid, "it states a 10 000 zat fee");
+        assert!(inspected.verify());
+    }
+
+    #[test]
+    fn a_v7_sapling_bundle_signed_over_one_shared_sighash_fails() {
+        let inspected = inspect(V7_SAPLING_TO_IRONWOOD_SHARED_SIG);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(
+            inspected.bundle_keys,
+            inspect(V7_SAPLING_TO_IRONWOOD).bundle_keys
+        );
+        assert!(!inspected.verify());
     }
 
     #[test]
