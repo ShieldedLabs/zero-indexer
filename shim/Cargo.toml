@@ -58,7 +58,10 @@ zebra-chain = "=19.0.0"
 zero-indexer-proto = { path = "../proto" }
 prost = "0.14"
 
-# Wipe framed transaction buffers on drop (wire.rs), the same discipline the
+# The shim-to-hub wire frames and the lane rules that the hub shares.
+zero-indexer-wire = { path = "../wire" }
+
+# Wipe framed transaction buffers on drop (nym.rs), the same discipline the
 # hub's queue uses. Pinned to the hub's version so the two lockfiles agree.
 zeroize = "1"
 

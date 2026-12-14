@@ -372,7 +372,7 @@ pub fn is_transparent_only_spend(tx: &Transaction) -> bool {
 }
 
 /// The second arm's verdict: a transparent-only spend whose `len` raw bytes
-/// fit the hub frame ([`crate::wire::MAX_NYM_TX_BYTES`]). A larger one is
+/// fit the hub frame ([`zero_indexer_wire::MAX_NYM_TX_BYTES`]). A larger one is
 /// refused by the shim's hub client before any dial, so diverting it would
 /// leave the wallet no way to send it; it passes through instead. The residual
 /// leak is an oversized spend of an output of a transaction the hub still
@@ -456,9 +456,9 @@ impl DivertFacts {
     }
 
     /// The second arm's verdict: a transparent-only spend that fits the hub
-    /// frame ([`crate::wire::MAX_NYM_TX_BYTES`]).
+    /// frame ([`zero_indexer_wire::MAX_NYM_TX_BYTES`]).
     pub fn divertible_transparent(&self) -> bool {
-        self.transparent_only_spend() && self.len <= crate::wire::MAX_NYM_TX_BYTES
+        self.transparent_only_spend() && self.len <= zero_indexer_wire::MAX_NYM_TX_BYTES
     }
 }
 
@@ -878,11 +878,11 @@ mod nu8_tests {
         // Decision 1b-i. Eight Bonsai-sized inputs fit the frame; nine do not,
         // and the hub client would refuse them before any dial.
         let fits = pq_spend(8, vec![legacy_output()], vec![]);
-        assert!(fits.len() <= crate::wire::MAX_NYM_TX_BYTES);
+        assert!(fits.len() <= zero_indexer_wire::MAX_NYM_TX_BYTES);
         assert_eq!(classify(&fits), Class::Migration);
 
         let oversized = pq_spend(9, vec![legacy_output()], vec![]);
-        assert!(oversized.len() > crate::wire::MAX_NYM_TX_BYTES);
+        assert!(oversized.len() > zero_indexer_wire::MAX_NYM_TX_BYTES);
         let tx = parse_exact(&oversized).expect("it parses");
         assert!(is_transparent_only_spend(&tx), "the shape still matches");
         assert!(!is_divertible_transparent(&tx, oversized.len()));
@@ -936,7 +936,7 @@ mod kani_proofs {
         let sapling = f.sapling && cost <= u128::from(budget);
         let shape =
             f.spends_outpoint && f.joinsplits == 0 && !f.sapling && !f.orchard && !f.ironwood;
-        let transparent = shape && wide(f.len) <= wide(crate::wire::MAX_NYM_TX_BYTES);
+        let transparent = shape && wide(f.len) <= wide(zero_indexer_wire::MAX_NYM_TX_BYTES);
         let diverted = f.divert();
         assert_eq!(diverted, f.orchard || sapling || transparent);
         if f.ironwood && !f.orchard && !f.sapling {

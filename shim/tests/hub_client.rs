@@ -17,7 +17,7 @@ use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
 use zero_indexer_shim::hub::{HubClient, Submit};
-use zero_indexer_shim::wire::FRAME_BYTES;
+use zero_indexer_wire::FRAME_BYTES;
 
 /// A hub that answers every POST with `413 Payload Too Large` and a plain-text
 /// body, exactly as the real hub does when a submission exceeds its frame.
