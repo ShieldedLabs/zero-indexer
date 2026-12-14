@@ -104,6 +104,10 @@ pub const PROVEN_LANE_ENTRIES: usize = 896;
 /// Ironwood-funded TEX payments and ordinary transparent sends, which the shim
 /// diverts and which carry nothing to verify. Free to fill, so a flood here
 /// shuts this lane alone.
+///
+/// Accepted: one burst of entries that the nodes do not judge can hold a free
+/// lane for `MAX_REQUEUE_ATTEMPTS + 1` flushes, because the batch in flight
+/// counts against the cap. `OPERATORS.md` gives the time.
 pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 
 /// The share for what the hub cannot price: unparseable bytes (REVIEW #5), a
@@ -602,11 +606,11 @@ impl Inner {
         resident.saturating_add(in_flight).saturating_add(new)
     }
 
-    /// Lane counts, entry count and bytes of the batch in flight, less the
-    /// entries resident again and `key`. Admission charges them, as
+    /// Lane counts and bytes of the batch in flight, less the entries
+    /// resident again and `key`. Admission charges them, as
     /// [`Self::group_cost`] charges their cost, so a requeue stays within
     /// the caps.
-    fn flight_load(&self, key: &[u8; 32]) -> ([usize; 3], usize, usize) {
+    fn flight_load(&self, key: &[u8; 32]) -> ([usize; 3], usize) {
         let mut lanes = [0; 3];
         let mut bytes = 0usize;
         for (held, flight) in &self.in_flight {
@@ -615,7 +619,7 @@ impl Inner {
                 bytes = bytes.saturating_add(flight.bytes);
             }
         }
-        (lanes, lanes.iter().sum(), bytes)
+        (lanes, bytes)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -701,15 +705,15 @@ impl Inner {
 
         // Reserve the budget and insert BEFORE the caller acknowledges. An
         // acknowledgement is a promise; never emit one for an entry that is not
-        // resident. Full by bytes, by the lane's count, and by the total count,
-        // each with the batch in flight charged, because a requeue puts that
-        // batch back; the same refusal for each, because the shim reacts to
+        // resident. Full by bytes and by the lane's count, each with the batch
+        // in flight charged, because a requeue puts that batch back; and by the
+        // total count. The same refusal for each, because the shim reacts to
         // "this hub cannot take it" identically.
-        let (flight_lanes, flight_len, flight_bytes) = self.flight_load(key);
+        let (flight_lanes, flight_bytes) = self.flight_load(key);
         let i = lane_index(lane);
         if self.bytes.saturating_add(flight_bytes).saturating_add(len) > max_bytes
             || self.lanes[i] + flight_lanes[i] >= lane_cap(lane)
-            || self.entries.len() + flight_len >= MAX_QUEUE_ENTRIES
+            || self.entries.len() >= MAX_QUEUE_ENTRIES
         {
             return Err(Admission::Refused(Refusal::Full));
         }
@@ -1203,10 +1207,12 @@ impl Queue {
     /// Put back entries a flush drained but could not get a verdict on, so the
     /// next flush offers them again. Returns how many were reinserted.
     ///
-    /// The byte budget and the lane counts are charged again. They stay
-    /// within their caps: admission during the flight charged this batch
-    /// (see `Inner::flight_load`), so the queue refilled only into the room
-    /// the batch left.
+    /// The byte budget and the lane counts are charged again. For a batch from
+    /// [`begin_flight`](Self::begin_flight) they stay within their caps:
+    /// admission during the flight charged that batch (see
+    /// `Inner::flight_load`), so the queue refilled only into the room the
+    /// batch left. A batch from [`drain_shuffled`](Self::drain_shuffled) is
+    /// not charged, and can overrun them.
     ///
     /// Same bytes or same proofs already resident (a shim resent during the
     /// window) win, and the returning copy is dropped, so no key is ever counted
@@ -2502,8 +2508,9 @@ mod tests {
     }
 
     #[test]
-    fn a_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
-        // The queue refilled while the batch was out. Both sets were admitted,
+    fn an_uncharged_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
+        // `drain_shuffled` charges no flight, so the queue refilled while the
+        // batch was out. Both sets were admitted,
         // both admissions were promises; the older one is honoured by holding
         // it, the door refuses until the next flush clears the overrun.
         let q = Queue::with_capacity(200);
@@ -3156,6 +3163,46 @@ mod tests {
             }
         );
         assert_eq!(q.len(), 1);
+    }
+
+    /// The batch in flight holds its bytes, so the queue refills only to the
+    /// byte budget and the requeue lands exactly on it.
+    #[test]
+    fn a_requeue_lands_within_the_byte_budget() {
+        let budget = 3 * junk(1).len();
+        let q = Queue::with_capacity(budget);
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert!(admitted(q.admit(&junk(2), 100, N, MARGIN)));
+        let (batch, flight) = q.begin_flight(100, None);
+        assert!(admitted(q.admit(&junk(3), 100, N, MARGIN)));
+        assert_eq!(
+            q.admit(&junk(4), 100, N, MARGIN),
+            Admission::Refused(Refusal::Full),
+            "the bytes in flight count against the budget"
+        );
+        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
+        drop(flight);
+        assert_eq!(q.lock().bytes, budget);
+    }
+
+    /// A resend of bytes in flight takes the place of its own copy, so a lane
+    /// full in flight still admits it, and then admits nothing else.
+    #[test]
+    fn a_resend_of_bytes_in_flight_is_not_charged_twice() {
+        let q = Queue::new();
+        for i in 0..UNVERIFIED_LANE_ENTRIES as u8 {
+            assert!(admitted(q.admit(&junk(i), 100, N, MARGIN)));
+        }
+        let (batch, flight) = q.begin_flight(100, None);
+        assert!(admitted(q.admit(&junk(0), 100, N, MARGIN)));
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert_eq!(
+            q.admit(&junk(0xfe), 100, N, MARGIN),
+            Admission::Refused(Refusal::Full)
+        );
+        q.requeue(batch, 100, N, MARGIN);
+        drop(flight);
+        assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
     }
 
     /// Free junk admitted while a batch is out, and the batch put back, stay
