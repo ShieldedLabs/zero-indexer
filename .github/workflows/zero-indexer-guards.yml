@@ -339,21 +339,18 @@ jobs:
         working-directory: shim
         run: cargo test --all-targets --features mixnet-driver
 
-  # Kani proof harnesses in the wire crate, the hub and the shim
-  # (`kani_proofs` modules). The wire crate's: the AckV1 and LookupV1 decoders
-  # and both nonce peeks never panic on any input up to 72 bytes,
-  # decode_submit and decode_lookup_reply never panic on any frame, every
-  # refusal code and both small frames round-trip for every input. The
-  # shim's: the turnstile's cost check agrees with u128 sums. The hub's: a
+  # Kani proof harnesses in the hub and the shim (`kani_proofs` modules).
+  # The shim's: the turnstile's cost check agrees with u128 sums. The hub's: a
   # dispatched lookup that fails to decode still has a nonce;
   # BatchParams::validate is Ok exactly when every check it documents holds; the tip_guard bounds never
   # panic or overflow for any clock value. The saturation sweep: flush_at,
   # survives_flush_at and the hold check agree with u64 sums except at the one
   # u32::MAX input each harness states, and the nullifier views' chunk and
   # currency checks agree with wide arithmetic. Harnesses that build a HashMap
-  # stub RandomState::new, which needs `-Z stubbing`. About nine minutes of
-  # proving, most of it decode_lookup_reply and decode_submit in the wire
-  # crate; the rest is installing Kani and compiling the hub. It runs
+  # stub RandomState::new, which needs `-Z stubbing`. The wire crate's harnesses
+  # (AckV1 / LookupV1 / decode_submit / decode_lookup_reply) run in `kani-wire`
+  # on a 16-vcpu runner: a single FRAME_BYTES harness peaks the solver hard
+  # enough that the shared 8-vcpu job killed CBMC with "No exit code?". It runs
   # code fetched at run time (cargo install), so it gets a read-only token and
   # a pinned checkout. Kani is pinned to the version the harnesses were
   # written against.
@@ -405,12 +402,42 @@ jobs:
         working-directory: hub
         run: cargo kani --lib -Z stubbing
 
-      # The shim needs no LFS objects and no stubs.
+      # The shim needs no LFS objects and no stubs. Wire harnesses are in
+      # `kani-wire` (16-vcpu): see that job's comment.
       - name: Kani proofs (shim)
         working-directory: shim
         run: cargo kani --lib
 
-      # The wire crate needs no LFS objects and no stubs.
+  # Wire-crate Kani harnesses. Same pin and cache key as `kani`. Own 16-vcpu
+  # runner so the FRAME_BYTES proofs (`decode_lookup_reply_never_panics`,
+  # `decode_submit_never_panics`) do not share an 8-vcpu box with the hub.
+  kani-wire:
+    runs-on: blacksmith-16vcpu-ubuntu-2404
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Kani
+        id: kani-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/kani
+            ~/.cargo/bin/cargo-kani
+            ~/.kani
+            ~/.rustup/toolchains/nightly-2026-08-21-x86_64-unknown-linux-gnu
+          key: kani-0.68.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install Kani
+        if: steps.kani-cache.outputs.cache-hit != 'true'
+        run: |
+          cargo install --locked kani-verifier --version 0.68.0
+          cargo kani setup
+
       - name: Kani proofs (wire)
         working-directory: wire
         run: cargo kani --lib
