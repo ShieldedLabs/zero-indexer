@@ -191,15 +191,16 @@ async fn every_transaction_in_the_latest_blocks_parses() {
     // A compact block can be empty from NU8: a V7 coinbase (ZIP 248) that
     // pays only post-quantum outputs (ZIP 273) has nothing in any pool a
     // compact block carries, and testnet mines such blocks (4,742,473 and
-    // 4,742,497 among them). Most blocks still carry their coinbase, so an
-    // indexer that returned empty blocks fails here with little parsed.
+    // 4,742,497 among them). A strict majority of blocks must still carry
+    // their coinbase, so an indexer that returned empty blocks fails here
+    // with little parsed.
     let empty: Vec<u64> = blocks
         .iter()
         .filter(|block| block.vtx.is_empty())
         .map(|block| block.height)
         .collect();
     assert!(
-        empty.len() * 2 <= blocks.len(),
+        empty.len() * 2 < blocks.len(),
         "{} of {} blocks came back with no transactions: {empty:?}",
         empty.len(),
         blocks.len()
