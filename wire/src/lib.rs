@@ -70,6 +70,8 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+pub mod lane;
+
 use zeroize::Zeroizing;
 
 /// The fixed on-wire size of every `SubmitV1`. Matches the hub's per-entry byte

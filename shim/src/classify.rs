@@ -105,6 +105,7 @@
 use std::io::Cursor;
 
 use zebra_chain::{serialization::ZcashDeserialize, transaction::Transaction};
+use zero_indexer_wire::lane::{self, ShieldedCounts};
 
 /// The verdict for one `SendTransaction` body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -329,25 +330,6 @@ pub fn is_sapling_touching(tx: &Transaction) -> bool {
     tx.has_sapling_shielded_data()
 }
 
-/// The hub's lane shares of one flush (`hub/src/queue.rs`): the proven lane
-/// gets `FLUSH_BUDGET - UNVERIFIED_FLUSH_BUDGET`, the unverified lane
-/// `UNVERIFIED_FLUSH_BUDGET`. `hub/tests/shim_budgets.rs` keeps these equal.
-// shortcut: copied from the hub; move to the shared wire crate (#32) when it lands.
-pub const PROVEN_LANE_BUDGET: u32 = 216;
-/// See [`PROVEN_LANE_BUDGET`].
-pub const UNVERIFIED_LANE_BUDGET: u32 = 64;
-
-/// Whether a transaction of ZIP 218 shielded `cost` fits its hub lane in one
-/// flush. `proven_eligible` follows the hub: no transparent inputs, legacy or
-/// PQ, and a Sapling spend or an Orchard-protocol bundle.
-pub fn fits_a_flush(cost: u32, proven_eligible: bool) -> bool {
-    cost <= if proven_eligible {
-        PROVEN_LANE_BUDGET
-    } else {
-        UNVERIFIED_LANE_BUDGET
-    }
-}
-
 /// The Sapling arm's verdict. A Sapling transaction too large for its hub
 /// lane can never leave the hub queue, so it passes through. Such a large
 /// transaction is distinct on chain anyway, so a batch hides little of it.
@@ -432,18 +414,25 @@ impl DivertFacts {
         self.orchard || self.divertible_sapling() || self.divertible_transparent()
     }
 
-    /// The Sapling arm: Sapling data that fits its hub lane in one flush.
+    /// The Sapling arm: Sapling data that fits its hub lane in one flush, by
+    /// the lane rules the hub shares ([`zero_indexer_wire::lane`]).
     /// `inputs()` counts legacy inputs only; `transparent_inputs` counts PQ
     /// inputs too, which the hub's proven lane refuses (ZIP 248 commits the
     /// shielded sighashes to the spent PQ coins).
     pub fn divertible_sapling(&self) -> bool {
-        let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-        let halo2 = count(self.orchard_actions).saturating_add(count(self.ironwood_actions));
-        let cost = count(self.sapling_spends)
-            .saturating_add(count(self.sapling_outputs))
-            .saturating_add(halo2);
-        let proven_eligible = !self.transparent_inputs && (self.sapling_spends > 0 || halo2 > 0);
-        self.sapling && fits_a_flush(cost, proven_eligible)
+        let cost = lane::shielded_cost(&ShieldedCounts {
+            joinsplits: self.joinsplits,
+            sapling_spends: self.sapling_spends,
+            sapling_outputs: self.sapling_outputs,
+            orchard_actions: self.orchard_actions,
+            ironwood_actions: self.ironwood_actions,
+        });
+        let proven_eligible = lane::proven_eligible(
+            self.transparent_inputs,
+            self.sapling_spends > 0,
+            self.orchard_actions > 0 || self.ironwood_actions > 0,
+        );
+        self.sapling && lane::fits_a_flush(cost, proven_eligible)
     }
 
     /// The shape of the second arm: a transparent-only spend.
@@ -765,13 +754,6 @@ mod branch_id_tests {
             );
         }
     }
-    #[test]
-    fn a_sapling_transaction_too_large_for_its_lane_passes_through() {
-        assert!(fits_a_flush(PROVEN_LANE_BUDGET, true));
-        assert!(!fits_a_flush(PROVEN_LANE_BUDGET + 1, true));
-        assert!(fits_a_flush(UNVERIFIED_LANE_BUDGET, false));
-        assert!(!fits_a_flush(UNVERIFIED_LANE_BUDGET + 1, false));
-    }
 }
 
 /// NU8: V7 transactions (ZIP 248) and their post-quantum (PQ) transparent
@@ -917,7 +899,8 @@ mod kani_proofs {
     use super::*;
 
     /// For every set of facts, `divert` is the Orchard arm, or Sapling data
-    /// whose cost, summed in `u128`, fits its lane, or a transparent-only
+    /// whose ZIP 218 cost, summed in `u128` with 2 for each JoinSplit, fits
+    /// its lane, or a transparent-only
     /// spend, legacy or post-quantum, that fits the hub frame. The saturated
     /// `u32` cost decides as the wide sum does, for every count up to
     /// `usize::MAX`. An Ironwood-only transaction passes through.
@@ -926,12 +909,13 @@ mod kani_proofs {
         let f: DivertFacts = kani::any();
         let wide = |n: usize| n as u128;
         let halo2 = wide(f.orchard_actions) + wide(f.ironwood_actions);
-        let cost = wide(f.sapling_spends) + wide(f.sapling_outputs) + halo2;
+        let cost =
+            wide(f.sapling_spends) + wide(f.sapling_outputs) + halo2 + 2 * wide(f.joinsplits);
         let proven = !f.transparent_inputs && (f.sapling_spends > 0 || halo2 > 0);
         let budget = if proven {
-            PROVEN_LANE_BUDGET
+            lane::PROVEN_FLUSH_BUDGET
         } else {
-            UNVERIFIED_LANE_BUDGET
+            lane::UNVERIFIED_FLUSH_BUDGET
         };
         let sapling = f.sapling && cost <= u128::from(budget);
         let shape =
@@ -953,7 +937,7 @@ mod kani_proofs {
             "a Sapling cost past u32::MAX passes through"
         );
         kani::cover!(
-            f.sapling && diverted && proven && cost == u128::from(PROVEN_LANE_BUDGET),
+            f.sapling && diverted && proven && cost == u128::from(lane::PROVEN_FLUSH_BUDGET),
             "a full proven lane diverts"
         );
     }

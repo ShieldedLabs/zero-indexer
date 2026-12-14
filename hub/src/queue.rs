@@ -42,11 +42,16 @@
 //!   candidate with proofs to verify that spends one of them is refused. Only
 //!   a verified entry adds nullifiers, and only such a candidate is checked.
 //! * **A shielded-cost budget per flush.** From NU7 a block holds 330 units
-//!   of ZIP 218 shielded cost, and at most [`SAPLING_BLOCK_IO_LIMIT`] of it
-//!   Sapling. The queue keeps [`RESERVE`] of that for other traffic, so one
-//!   batch fits one block, Sapling only included. Proven and transparent entries
-//!   share [`FLUSH_BUDGET`] less [`UNVERIFIED_FLUSH_BUDGET`]. Unverified
-//!   entries have [`UNVERIFIED_FLUSH_BUDGET`] alone, so free bytes cannot
+//!   of ZIP 218 shielded cost, and at most
+//!   [`SAPLING_BLOCK_IO_LIMIT`](zero_indexer_wire::lane::SAPLING_BLOCK_IO_LIMIT)
+//!   of it Sapling. The queue keeps [`RESERVE`](zero_indexer_wire::lane::RESERVE)
+//!   of that for other traffic, so one batch fits one block, Sapling only
+//!   included. Proven and transparent entries share
+//!   [`PROVEN_FLUSH_BUDGET`](zero_indexer_wire::lane::PROVEN_FLUSH_BUDGET), the
+//!   part of [`FLUSH_BUDGET`](zero_indexer_wire::lane::FLUSH_BUDGET) that the
+//!   unverified lane does not take. Unverified entries have
+//!   [`UNVERIFIED_FLUSH_BUDGET`](zero_indexer_wire::lane::UNVERIFIED_FLUSH_BUDGET)
+//!   alone, so free bytes cannot
 //!   spend the proven room. A batch in flight counts until its flush ends.
 //!   Past a cap, admission refuses `Full`.
 //! * **A holdoff after each relay.** After a non-empty flush, and from the
@@ -82,6 +87,7 @@ use zeroize::Zeroizing;
 use crate::admission::{self, Inspected, Lane};
 use crate::spent::ChainNullifiers;
 use zebra_chain::transparent::OutPoint;
+use zero_indexer_wire::lane::{PROVEN_FLUSH_BUDGET, UNVERIFIED_FLUSH_BUDGET};
 
 /// Per-entry ceiling, matching the fixed frame the batching design pads to.
 ///
@@ -159,29 +165,6 @@ pub const MAX_BURNED_KEYS: usize = 1 << 20;
 /// A slot covers the proof check alone, so a refusal that needs no proof never
 /// waits on one.
 pub const VERIFY_SLOTS: usize = 3;
-
-/// The ZIP 218 shielded cost one block holds from NU7.
-pub const BLOCK_SHIELDED_BUDGET: u32 = 330;
-
-/// The shielded cost kept free in each block for traffic this hub does not
-/// relay.
-pub const RESERVE: u32 = 50;
-
-/// The shielded cost one flush may carry: the block less the reserve.
-pub const FLUSH_BUDGET: u32 = BLOCK_SHIELDED_BUDGET - RESERVE;
-
-// A flush of Sapling only must fit one block.
-const _: () = assert!(FLUSH_BUDGET <= SAPLING_BLOCK_IO_LIMIT);
-
-/// The Sapling spends and outputs one block holds from NU7 (ZIP 218,
-/// `SAPLING_BLOCK_IO_LIMIT` in `zebra-consensus`'s `block.rs`).
-pub const SAPLING_BLOCK_IO_LIMIT: u32 = 300;
-
-/// The share of [`FLUSH_BUDGET`] for the unverified lane. The proven and
-/// transparent lanes share the rest. 64 covers the measured peak of
-/// unverified Sapling and Orchard load per 60-block window (62, mainnet,
-/// 13.5 days to height 3,589,999), mostly shielding into Sapling.
-pub const UNVERIFIED_FLUSH_BUDGET: u32 = 64;
 
 /// Blocks a flush waits after the hold starts: the reorg allowance (10) plus
 /// the mining margin (12). `batcher` owns both constants.
@@ -843,7 +826,7 @@ impl Queue {
                 hold_from: None,
                 hold_span: HOLDOFF_BLOCKS,
                 spent_boundary: None,
-                proven_budget: FLUSH_BUDGET - UNVERIFIED_FLUSH_BUDGET,
+                proven_budget: PROVEN_FLUSH_BUDGET,
                 unverified_budget: UNVERIFIED_FLUSH_BUDGET,
             }),
             max_bytes,
@@ -3038,7 +3021,7 @@ mod tests {
         // bytes still parse, so they carry the bundle's cost.
         let a = admission::tests::with_transparent_input(V6_ORCHARD_ONLY);
         let b = admission::tests::with_transparent_input(PROVEN_B);
-        let q = Queue::new().with_lane_budgets(FLUSH_BUDGET - UNVERIFIED_FLUSH_BUDGET, cost(&a));
+        let q = Queue::new().with_lane_budgets(PROVEN_FLUSH_BUDGET, cost(&a));
         assert!(admitted(q.admit(&a, 100, N, MARGIN)));
         assert_eq!(
             q.admit(&b, 100, N, MARGIN),

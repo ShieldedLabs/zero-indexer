@@ -71,6 +71,7 @@ use zebra_chain::parameters::NetworkUpgrade;
 use zebra_chain::serialization::ZcashDeserialize;
 use zebra_chain::transaction::{zip317, HashType, SigHash, SigHasher, Transaction, UnminedTx};
 use zebra_chain::transparent::{OutPoint, Utxo};
+use zero_indexer_wire::lane::{self, ShieldedCounts};
 
 /// The verifying key for the NU6.3 Action circuit, which every Orchard and
 /// Ironwood bundle from NU6.3 onward commits to (`zebra-consensus`'s
@@ -354,7 +355,7 @@ fn prove_candidate(tx: &Transaction) -> Option<Pending> {
         .sapling
         .as_ref()
         .is_some_and(|(bundle, _)| !bundle.shielded_spends().is_empty());
-    (halo2 || sapling_spends).then_some(pending)
+    lane::proven_eligible(tx.has_transparent_inputs(), sapling_spends, halo2).then_some(pending)
 }
 
 /// The bundles of a V5 or V6 transaction, whose signatures all sign the one
@@ -514,18 +515,16 @@ fn has_duplicates(items: &[[u8; 32]]) -> bool {
     items.iter().any(|item| !seen.insert(item))
 }
 
-/// The ZIP 218 shielded cost of `tx`. A JoinSplit costs two, the Sprout
-/// weight in zebra's global block budget. Saturating, so a hostile count
-/// cannot wrap.
+/// The ZIP 218 shielded cost of `tx`, by the shared formula
+/// ([`lane::shielded_cost`]).
 fn shielded_cost(tx: &Transaction) -> u32 {
-    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
-    count(tx.sapling_spends_count())
-        .saturating_add(count(tx.sapling_outputs().count()))
-        .saturating_add(count(tx.orchard_actions().count()))
-        .saturating_add(count(tx.ironwood_actions().count()))
-        // v4 is refused and v5/v6 carry no JoinSplits, so this is 0 on
-        // everything this hub admits. The weight stays because ZIP 218 counts 2.
-        .saturating_add(count(tx.joinsplit_count()).saturating_mul(2))
+    lane::shielded_cost(&ShieldedCounts {
+        joinsplits: tx.joinsplit_count(),
+        sapling_spends: tx.sapling_spends_count(),
+        sapling_outputs: tx.sapling_outputs().count(),
+        orchard_actions: tx.orchard_actions().count(),
+        ironwood_actions: tx.ironwood_actions().count(),
+    })
 }
 
 /// The shape of the shim's second arm: the transaction spends a transparent
