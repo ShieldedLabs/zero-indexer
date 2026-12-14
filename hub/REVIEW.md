@@ -334,8 +334,8 @@ wait for it. `THREAT-MODEL.md` states what the hub host sees.
   measurements. Pin the parse-critical crates identically across both
   lockfiles. Add a differential test that runs the classifiers of both
   binaries over one corpus and fails on a disagreement. **Status:** both
-  lockfiles pin `orchard` 0.16.0, `halo2_proofs` 0.4.1 and `zebra-chain`
-  15.0.0.
+  lockfiles pin `orchard` 0.17.0-pre.0, `halo2_proofs` 0.4.2 and `zebra-chain`
+  19.0.0.
 
 - Do not make attested build-id equality a runtime gate on the shim side.
   That gate is the unreachable-hub condition, and it turns a version skew into
