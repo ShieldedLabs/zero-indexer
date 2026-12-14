@@ -335,11 +335,12 @@ jobs:
   # survives_flush_at and the hold check agree with u64 sums except at the one
   # u32::MAX input each harness states, and the nullifier views' chunk and
   # currency checks agree with wide arithmetic. Harnesses that build a HashMap
-  # stub RandomState::new, which needs `-Z stubbing`. About two minutes of
-  # proving, most of it decode_submit; the rest is installing Kani and
-  # compiling the hub. It runs code fetched at run time (cargo install), so it
-  # gets a read-only token and a pinned checkout. Kani is pinned to the
-  # version the harnesses were written against.
+  # stub RandomState::new, which needs `-Z stubbing`. About nine minutes of
+  # proving, most of it the shim's decode_lookup_reply and the hub's
+  # decode_submit; the rest is installing Kani and compiling the hub. It runs
+  # code fetched at run time (cargo install), so it gets a read-only token and
+  # a pinned checkout. Kani is pinned to the version the harnesses were
+  # written against.
   kani:
     runs-on: blacksmith-8vcpu-ubuntu-2404
     timeout-minutes: 30

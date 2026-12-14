@@ -1038,8 +1038,9 @@ mod kani_proofs {
 
     /// `decode_lookup_reply` returns (never panics) on every `FRAME_BYTES`
     /// frame and on every shorter prefix of one. When it decodes a `Found`,
-    /// the transaction is exactly the declared length and within the budget;
-    /// a `NotFound` or `Error` carries a zero height and length.
+    /// the transaction is exactly the declared bytes of the frame, within the
+    /// budget; a `NotFound` or `Error` is the disposition byte that names it,
+    /// with a zero height and length.
     #[kani::proof]
     fn decode_lookup_reply_never_panics() {
         let buf: Box<[u8; FRAME_BYTES]> = Box::new(kani::any());
@@ -1056,16 +1057,26 @@ mod kani_proofs {
             match reply {
                 LookupReply::Found { height: got, tx } => {
                     assert_eq!(got, height);
+                    assert_eq!(frame[20], 0);
                     assert_eq!(tx.len(), declared as usize);
                     assert!(tx.len() <= MAX_LOOKUP_REPLY_TX_BYTES);
+                    // One symbolic index covers every byte of the transaction.
+                    let i: usize = kani::any();
+                    if i < tx.len() {
+                        assert_eq!(tx[i], frame[LOOKUP_REPLY_HEADER_BYTES + i]);
+                    }
                     kani::cover!(tx.len() == MAX_LOOKUP_REPLY_TX_BYTES, "a full-budget reply");
                     // Skip the zeroizing drop: it wipes up to the budget one
                     // byte at a time, which Kani unrolls.
                     std::mem::forget(tx);
                 }
-                LookupReply::NotFound | LookupReply::Error => {
-                    assert!(height == 0 && declared == 0);
-                    kani::cover!(true, "a not_found or error decodes");
+                LookupReply::NotFound => {
+                    assert!(frame[20] == 1 && height == 0 && declared == 0);
+                    kani::cover!(true, "a not_found decodes");
+                }
+                LookupReply::Error => {
+                    assert!(frame[20] == 2 && height == 0 && declared == 0);
+                    kani::cover!(true, "an error decodes");
                 }
             }
         }
