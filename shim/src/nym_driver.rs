@@ -311,9 +311,11 @@ pub async fn run_driver(
     loop {
         // Read each turn: the SDK publishes its lane lengths at each emitted
         // packet, so a turn taken while the SDK is backlogged comes back on
-        // the recheck arm below and reads the shorter length.
-        let queued = sdk_general_backlog(&client.shared_lane_queue_lengths());
-        let backlogged = queued >= MAX_SDK_BACKLOG_PACKETS;
+        // the recheck arm below and reads the shorter length. This reading is
+        // for the frame arm's guard alone: the select can wait a whole probe
+        // interval, so every later use reads `lanes` again.
+        let lanes = client.shared_lane_queue_lengths();
+        let backlogged = sdk_general_backlog(&lanes) >= MAX_SDK_BACKLOG_PACKETS;
         let step = tokio::select! {
             // Inbound liveness. Cheap to keep in the select: the tick itself does
             // no I/O, and the probe send is a single empty message. Guarded on
@@ -322,6 +324,7 @@ pub async fn run_driver(
             // next turn, which is what MissedTickBehavior::Delay is already set for.
             _ = probe.tick(), if in_flight.is_none() => {
                 let seen = status.inbound_total();
+                let queued = sdk_general_backlog(&lanes);
                 match liveness.on_tick(seen, out_frames.is_empty(), queued) {
                     ProbeAction::Rebuild => {
                         tracing::error!(
@@ -381,10 +384,16 @@ pub async fn run_driver(
                 // The transport loop is gone; there is nothing to carry.
                 None => Step::Stop,
             },
-            // While the SDK is backlogged nothing else may fire, so recheck its
-            // length on a short timer.
+            // The frame arm is off while the SDK is backlogged, and no other arm
+            // is sure to fire soon, so recheck the length on a short timer. The
+            // frame arm is also what sees the transport go away, so look for
+            // that here.
             () = tokio::time::sleep(BACKLOG_RECHECK), if in_flight.is_none() && backlogged => {
-                Step::Ferried
+                if out_frames.is_closed() && out_frames.is_empty() {
+                    Step::Stop
+                } else {
+                    Step::Ferried
+                }
             },
             // The outstanding send, if there is one. Losing a turn here to inbound
             // traffic costs nothing: only `drive`'s own future is dropped, never the
@@ -429,7 +438,12 @@ pub async fn run_driver(
         match step {
             Step::Ferried => {}
             Step::Stop => {
-                report_abandoned!("stop", out_frames.len(), queued, in_flight.is_some());
+                report_abandoned!(
+                    "stop",
+                    out_frames.len(),
+                    sdk_general_backlog(&lanes),
+                    in_flight.is_some()
+                );
                 client.disconnect().await;
                 return;
             }
@@ -454,7 +468,12 @@ pub async fn run_driver(
                 // deferral ran out -- while its buffer is non-empty; that window
                 // is real, bounded by the drain rate, and recorded in
                 // PRODUCTION.md rather than papered over here.
-                report_abandoned!("rebuild", out_frames.len(), queued, in_flight.is_some());
+                report_abandoned!(
+                    "rebuild",
+                    out_frames.len(),
+                    sdk_general_backlog(&lanes),
+                    in_flight.is_some()
+                );
                 in_flight = None;
                 // A live rotation: disconnect the current identity to completion
                 // (D12: disconnect is not cancel-safe), then mint a fresh one.
@@ -494,7 +513,12 @@ pub async fn run_driver(
                 liveness.reset();
             }
             Step::Died => {
-                report_abandoned!("died", out_frames.len(), queued, in_flight.is_some());
+                report_abandoned!(
+                    "died",
+                    out_frames.len(),
+                    sdk_general_backlog(&lanes),
+                    in_flight.is_some()
+                );
                 // Dropped with the client it was addressed to, for the same reason
                 // as the rebuild path above.
                 in_flight = None;
@@ -603,8 +627,13 @@ fn probe_send(sender: nym_sdk::mixnet::MixnetClientSender, own: Recipient) -> In
 ///
 /// Kept at 48 (about one 64 KiB divert frame) so `General` usually stays in the
 /// SDK's small-lane pool (`len < 100`, which `TransmissionBuffer` serves before
-/// larger lanes). The SDK's one-slot input and 8-deep batch channel hold more
-/// frames uncounted.
+/// larger lanes).
+///
+/// The SDK takes in one message per packet it emits, and publishes the length
+/// only when it emits from this lane. So the reading can miss the messages in
+/// its one-slot input and 8-deep batch channel, about nine frames. While
+/// busier lanes (reply SURBs, retransmissions) hold this lane back, the reading
+/// stays old for longer and the bound is not exact.
 ///
 /// Only the general lane counts: every frame and probe this driver sends goes
 /// there. This limits the shim's own send buffer; a hostile hub can still delay
@@ -614,8 +643,9 @@ const MAX_SDK_BACKLOG_PACKETS: usize = 48;
 /// How often a backlogged driver reads the SDK's lane lengths again.
 const BACKLOG_RECHECK: std::time::Duration = std::time::Duration::from_millis(50);
 
-/// Consecutive probe rounds that may be deferred while the SDK send backlog is
-/// draining before counting a silent round anyway.
+/// Probe rounds that may be deferred while the SDK send backlog is draining.
+/// Only inbound traffic or a rebuild renews them, so a silent gateway is rebuilt
+/// within `SILENT_ROUNDS_BEFORE_REBUILD + MAX_LIVENESS_DEFERRALS` rounds.
 const MAX_LIVENESS_DEFERRALS: u32 = 2;
 
 /// Outcome of one [`LivenessProbe::on_tick`] evaluation.
@@ -681,7 +711,6 @@ impl LivenessProbe {
             return ProbeAction::Defer;
         }
 
-        self.deferrals = 0;
         self.silent_rounds += 1;
         if self.silent_rounds >= SILENT_ROUNDS_BEFORE_REBUILD {
             self.reset();
@@ -833,14 +862,26 @@ mod tests {
         let mut probe = LivenessProbe::default();
         assert_eq!(probe.on_tick(10, true, 0), ProbeAction::SendProbe);
         probe.record_probe_sent(10);
-        // First silent round while idle.
-        assert_eq!(probe.on_tick(10, true, 0), ProbeAction::SilentWatch(1));
+        // The backlog grows: a silent round.
+        assert_eq!(probe.on_tick(10, false, 40), ProbeAction::SilentWatch(1));
         probe.record_probe_sent(10);
-        // Backlog grows, then drains: should defer without resetting silent_rounds.
-        probe.prev_queued = Some(40);
+        // Then it drains: defer without resetting silent_rounds.
         assert_eq!(probe.on_tick(10, false, 20), ProbeAction::Defer);
         assert_eq!(probe.on_tick(10, false, 10), ProbeAction::Defer);
         // Deferral cap reached: next tick counts the 2nd silent round and rebuilds.
+        assert_eq!(probe.on_tick(10, false, 5), ProbeAction::Rebuild);
+    }
+
+    #[test]
+    fn a_silent_round_does_not_renew_the_deferrals() {
+        let mut probe = LivenessProbe::default();
+        assert_eq!(probe.on_tick(10, false, 40), ProbeAction::SendProbe);
+        probe.record_probe_sent(10);
+        assert_eq!(probe.on_tick(10, false, 30), ProbeAction::Defer);
+        assert_eq!(probe.on_tick(10, false, 20), ProbeAction::Defer);
+        assert_eq!(probe.on_tick(10, false, 10), ProbeAction::SilentWatch(1));
+        probe.record_probe_sent(10);
+        // Still draining, with no deferral left.
         assert_eq!(probe.on_tick(10, false, 5), ProbeAction::Rebuild);
     }
 
