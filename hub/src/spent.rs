@@ -1094,4 +1094,35 @@ mod kani_proofs {
         assert_eq!(view.is_current(tip), expected);
         kani::cover!(expected && tip < RESYNC_DEPTH, "current below RESYNC_DEPTH");
     }
+
+    /// `pinned_holds` on a file of `N` strictly ascending entries, the form
+    /// `encode_pinned` writes, finds a nullifier exactly when its first 16
+    /// bytes are an entry. The file has a fixed length, so the solver
+    /// finishes. The unit test
+    /// `the_pinned_encoding_sorts_dedups_and_writes_the_held_form` covers
+    /// `encode_pinned` itself.
+    fn check_holds<const N: usize>() {
+        let entries: [Held; N] = kani::any();
+        kani::assume(entries.windows(2).all(|pair| pair[0] < pair[1]));
+        let mut pinned = Vec::with_capacity(N * 16);
+        for entry in &entries {
+            pinned.extend_from_slice(&entry.to_le_bytes());
+        }
+        let query: [u8; 32] = kani::any();
+        let found = pinned_holds(&pinned, &query);
+        // A nullifier's held form is its first 16 bytes, little-endian. The
+        // last 16 are symbolic too, so the lookup is shown to ignore them.
+        let mut prefix = [0; 16];
+        prefix.copy_from_slice(&query[..16]);
+        assert_eq!(found, entries.contains(&Held::from_le_bytes(prefix)));
+        kani::cover!(found, "a query is found");
+        kani::cover!(!found, "a query is absent");
+    }
+
+    /// [`check_holds`] on a file of three entries.
+    #[kani::proof]
+    #[kani::unwind(50)]
+    fn pinned_holds_finds_exactly_three_entries() {
+        check_holds::<3>();
+    }
 }

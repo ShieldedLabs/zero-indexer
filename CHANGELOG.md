@@ -30,6 +30,12 @@ changelog under `zero-indexer`.
   SDK's send buffer had no cap, and it grew while wallets sent faster than the
   mixnet rate, until the enclave ran out of memory. This limits the shim's own
   send buffer; a hostile hub can still delay frames through SDK lane priority.
+- The hub keys each Sapling spend and output description on its own proof
+  inputs. Before, one key covered a whole Sapling bundle, so old descriptions
+  put in a new group or order made a new key, and the same proofs took a
+  proven slot again after a burn.
+- The hub refuses a proven candidate that repeats a proof key or a nullifier
+  within one transaction, before verifying signatures or proofs.
 - The hub refuses a proven-lane candidate at admission (before proof
   verification) when it fails the ZIP 317 mempool fee rules, and burns a proof
   that every node refuses under those rules (unpaid actions, or a fee below the
