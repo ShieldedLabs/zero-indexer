@@ -34,7 +34,7 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use futures_util::future::join_all;
 use futures_util::stream::StreamExt;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use percent_encoding::percent_decode_str;
@@ -104,6 +104,33 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 /// was collected with no limit at all. Same value and same reasoning as the
 /// shim's `MAX_HUB_RESPONSE_BYTES`, which bounds the mirror-image hop.
 const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The HTTP/2 receive window of an indexer call, per stream and per
+/// connection: what an indexer can send ahead of what the hub has read. It
+/// bounds the unread DATA frames queued in h2, which cost far more heap than
+/// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
+const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
+
+/// The same window for the two calls with a large honest reply:
+/// `GetBlockRangeNullifiers`, and `GetTransaction` for a mined transaction of
+/// up to 2 MB.
+///
+/// For `GetBlockRangeNullifiers`, an indexer sends one DATA frame per block,
+/// about 84 bytes for a block with no shielded spend. h2 charges each unread
+/// frame under 256 bytes `256 - len` against half this window, and ends the
+/// connection when that is spent. 2 MiB holds a whole chunk of `SYNC_CHUNK_BLOCKS` such frames
+/// unread (860 000 of 1 048 576).
+///
+/// It also carries a reply of [`MAX_INDEXER_RESPONSE_BYTES`] in two windows, so
+/// TCP slow start sets the round trips of a large read, and the window adds
+/// few. A 2 MB read still needs about 10 of them with the handshakes, so a
+/// round-trip time near 1 s reaches [`RPC_TIMEOUT`] at any window.
+///
+/// Lookups run many at a time, and this window lets a hostile indexer hold
+/// about 3 MiB per call in 1-byte frames. A full reply of
+/// [`MAX_INDEXER_RESPONSE_BYTES`] costs about 8 MiB (the body and its copy) at
+/// any window, so the window does not set the worst case.
+const LARGE_REPLY_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer
 /// answered, and this txid is not one it knows", distinct from the indexer being
@@ -519,6 +546,11 @@ impl ChainClient {
             None => addr.to_string(),
         };
 
+        let window = match path {
+            GET_BLOCK_RANGE_NULLIFIERS | GET_TRANSACTION => LARGE_REPLY_RECEIVE_WINDOW,
+            _ => INDEXER_RECEIVE_WINDOW,
+        };
+
         let request = hyper::Request::builder()
             .method("POST")
             .uri(format!("http://{authority}{path}"))
@@ -529,9 +561,9 @@ impl ChainClient {
         match &self.tls {
             Some(tls) => {
                 let stream = tls.connect(addr, stream).await?;
-                round_trip(stream, request).await
+                round_trip(stream, request, window).await
             }
-            None => round_trip(stream, request).await,
+            None => round_trip(stream, request, window).await,
         }
     }
 }
@@ -540,11 +572,17 @@ impl ChainClient {
 ///
 /// Returns the response body only after checking `grpc-status`, so a call that
 /// failed at the gRPC layer is an `Err` here rather than an empty success.
-async fn round_trip<IO>(stream: IO, request: hyper::Request<Full<Bytes>>) -> Result<Bytes, BoxError>
+async fn round_trip<IO>(
+    stream: IO,
+    request: hyper::Request<Full<Bytes>>,
+    window: u32,
+) -> Result<Bytes, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
+        .initial_stream_window_size(window)
+        .initial_connection_window_size(window)
         .handshake(TokioIo::new(stream))
         .await?;
     tokio::spawn(async move {
@@ -567,12 +605,35 @@ where
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_owned());
 
-    let collected = Limited::new(response.into_body(), MAX_INDEXER_RESPONSE_BYTES)
-        .collect()
-        .await
-        .map_err(|_| -> BoxError { "indexer response exceeded the size limit".into() })?;
-    let trailers = collected.trailers().cloned();
-    let body = collected.to_bytes();
+    // Each DATA frame is copied into one buffer as it arrives. A received
+    // frame shares the connection's read buffer, so holding it would keep that
+    // whole buffer alive: an indexer that sends 1-byte frames would make each
+    // byte of the body cost a read buffer of hub memory.
+    let mut incoming = response.into_body();
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut trailers = None;
+    while let Some(frame) = incoming.frame().await {
+        match frame?.into_data() {
+            Ok(data) => {
+                let needed = buffer.len().saturating_add(data.len());
+                if needed > MAX_INDEXER_RESPONSE_BYTES {
+                    return Err("indexer response exceeded the size limit".into());
+                }
+                // Double the buffer, but never past the limit.
+                if needed > buffer.capacity() {
+                    let target = (2 * buffer.capacity()).clamp(needed, MAX_INDEXER_RESPONSE_BYTES);
+                    buffer.reserve_exact(target - buffer.len());
+                }
+                buffer.extend_from_slice(&data);
+            }
+            Err(frame) => {
+                if let Ok(map) = frame.into_trailers() {
+                    trailers = Some(map);
+                }
+            }
+        }
+    }
+    let body = Bytes::from(buffer);
 
     let status = trailers
         .as_ref()
