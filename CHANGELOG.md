@@ -25,6 +25,16 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
+- The hub queue counts the batch in flight against its entry, lane and byte
+  caps, as it already did for cost. Before, free transparent and unverified
+  entries that the nodes did not judge came back over the caps at each flush,
+  until the queue was full and refused proven entries too.
+- The hub keys each Sapling spend and output description on its own proof
+  inputs. Before, one key covered a whole Sapling bundle, so old descriptions
+  put in a new group or order made a new key, and the same proofs took a
+  proven slot again after a burn.
+- The hub refuses a proven candidate that repeats a proof key or a nullifier
+  within one transaction, before verifying signatures or proofs.
 - The hub refuses a proven-lane candidate at admission (before proof
   verification) when it fails the ZIP 317 mempool fee rules, and burns a proof
   that every node refuses under those rules (unpaid actions, or a fee below the

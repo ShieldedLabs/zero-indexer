@@ -104,6 +104,10 @@ pub const PROVEN_LANE_ENTRIES: usize = 896;
 /// Ironwood-funded TEX payments and ordinary transparent sends, which the shim
 /// diverts and which carry nothing to verify. Free to fill, so a flood here
 /// shuts this lane alone.
+///
+/// Accepted: one burst of entries that the nodes do not judge can hold a free
+/// lane for `MAX_REQUEUE_ATTEMPTS + 1` flushes, because the batch in flight
+/// counts against the cap. `OPERATORS.md` gives the time.
 pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
 
 /// The share for what the hub cannot price: unparseable bytes (REVIEW #5), a
@@ -304,8 +308,9 @@ pub struct Entry {
     pub received_height: u32,
     /// Which share of the entry cap this holds.
     pub lane: Lane,
-    /// One per verified bundle (see [`crate::admission`]). Indexed while the
-    /// entry is held, burned once the network has judged it.
+    /// One per verified proof: per Orchard or Ironwood bundle, and per Sapling
+    /// description (see [`crate::admission`]). Indexed while the entry is
+    /// held, burned once the network has judged it.
     pub bundle_keys: Vec<[u8; 32]>,
     /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
     /// actions included; empty for other entries. Indexed while the entry is
@@ -327,6 +332,7 @@ pub struct Entry {
 struct InFlight {
     cost: u32,
     lane: Lane,
+    bytes: usize,
     bundle_keys: Vec<[u8; 32]>,
     /// Cleared when a burn judges the entry, so the note is free again.
     nullifiers: Vec<[u8; 32]>,
@@ -600,6 +606,22 @@ impl Inner {
         resident.saturating_add(in_flight).saturating_add(new)
     }
 
+    /// Lane counts and bytes of the batch in flight, less the entries
+    /// resident again and `key`. Admission charges them, as
+    /// [`Self::group_cost`] charges their cost, so a requeue stays within
+    /// the caps.
+    fn flight_load(&self, key: &[u8; 32]) -> ([usize; 3], usize) {
+        let mut lanes = [0; 3];
+        let mut bytes = 0usize;
+        for (held, flight) in &self.in_flight {
+            if held != key && !self.entries.contains_key(held) {
+                lanes[lane_index(flight.lane)] += 1;
+                bytes = bytes.saturating_add(flight.bytes);
+            }
+        }
+        (lanes, bytes)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn screen(
         &self,
@@ -627,8 +649,8 @@ impl Inner {
             return Err(Admission::Refused(Refusal::Rejected));
         }
         // Another signing of proofs already held, including ones still in
-        // flight: only one of them can be mined, and the held one will be
-        // published, so its txid is the answer. The drain clears the resident
+        // flight, or a new grouping of held Sapling descriptions: the held
+        // entry will be published, so its txid is the answer. The drain clears the resident
         // index; the flight record keeps the keys until the guard drops.
         if let Some(txid) = inspected
             .bundle_keys
@@ -683,11 +705,14 @@ impl Inner {
 
         // Reserve the budget and insert BEFORE the caller acknowledges. An
         // acknowledgement is a promise; never emit one for an entry that is not
-        // resident. Full by bytes, by the lane's count, and by the total count
-        // (a requeue may overrun a lane); the same refusal for each, because the
-        // shim reacts to "this hub cannot take it" identically.
-        if self.bytes.saturating_add(len) > max_bytes
-            || self.lanes[lane_index(lane)] >= lane_cap(lane)
+        // resident. Full by bytes and by the lane's count, each with the batch
+        // in flight charged, because a requeue puts that batch back; and by the
+        // total count. The same refusal for each, because the shim reacts to
+        // "this hub cannot take it" identically.
+        let (flight_lanes, flight_bytes) = self.flight_load(key);
+        let i = lane_index(lane);
+        if self.bytes.saturating_add(flight_bytes).saturating_add(len) > max_bytes
+            || self.lanes[i] + flight_lanes[i] >= lane_cap(lane)
             || self.entries.len() >= MAX_QUEUE_ENTRIES
         {
             return Err(Admission::Refused(Refusal::Full));
@@ -1088,6 +1113,7 @@ impl Queue {
                     InFlight {
                         cost: entry.shielded_cost,
                         lane: entry.lane,
+                        bytes: entry.tx_bytes.len(),
                         bundle_keys: entry.bundle_keys.clone(),
                         nullifiers: entry.nullifiers.clone(),
                         txid: entry.txid.clone(),
@@ -1181,14 +1207,12 @@ impl Queue {
     /// Put back entries a flush drained but could not get a verdict on, so the
     /// next flush offers them again. Returns how many were reinserted.
     ///
-    /// The byte budget and the lane counts are charged again, and may be
-    /// overrun: the queue refilled while the batch was out, and these entries
-    /// were admitted (and their admission acknowledged) BEFORE anything now
-    /// resident. An admission is a promise and this honours the older one;
-    /// `admit` refuses `Full` until the next flush brings the counts back under
-    /// their caps. Resident memory is not made worse by this, because a drained
-    /// batch is already held alongside a refilling queue for the whole flush
-    /// window.
+    /// The byte budget and the lane counts are charged again. For a batch from
+    /// [`begin_flight`](Self::begin_flight) they stay within their caps:
+    /// admission during the flight charged that batch (see
+    /// `Inner::flight_load`), so the queue refilled only into the room the
+    /// batch left. A batch from [`drain_shuffled`](Self::drain_shuffled) is
+    /// not charged, and can overrun them.
     ///
     /// Same bytes or same proofs already resident (a shim resent during the
     /// window) win, and the returning copy is dropped, so no key is ever counted
@@ -1467,6 +1491,7 @@ mod tests {
     /// gives an entry with a genuine display-order txid, which is what
     /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
+    const V7_PROVEN_A: &[u8] = include_bytes!("../tests/fixtures/v7_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
     /// The same proofs signed over the wrong sighash.
@@ -1495,18 +1520,18 @@ mod tests {
         use zebra_chain::transparent::Script;
 
         let parent = Transaction::zcash_deserialize(parent).unwrap();
-        let transparent = Bundle {
-            vin: vec![TxIn::from_parts(
+        let transparent = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(
                 OutPoint::new(parent.hash().0, index),
                 Script::new(&[0x51]).into(),
                 u32::MAX,
             )],
-            vout: vec![TxOut::new(
+            vec![TxOut::new(
                 Zatoshis::from_u64(value).unwrap(),
                 Script::new(&[0x51]).into(),
             )],
-            authorization: Authorized,
-        };
+            Authorized,
+        );
         let mut bytes = Vec::new();
         TransactionData::from_parts(
             TxVersion::V5,
@@ -1518,6 +1543,59 @@ mod tests {
             None,
             None,
         )
+        .unwrap()
+        .freeze()
+        .unwrap()
+        .write(&mut bytes)
+        .unwrap();
+        bytes
+    }
+
+    /// A V7 transparent-only spend (ZIP 248) of `(txid(parent), index)` by a
+    /// post-quantum input (ZIP 273), stating a 10 000 zat fee. `value` tells
+    /// two such legs apart.
+    fn pq_second_leg_at(parent: &[u8], index: u32, value: u64) -> Vec<u8> {
+        use zcash_primitives::transaction::TransactionData;
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        use zcash_transparent::bundle::{pq, Authorized, Bundle, OutPoint, TxOut};
+        use zebra_chain::serialization::ZcashDeserialize;
+        use zebra_chain::transaction::Transaction;
+        use zebra_chain::transparent::Script;
+
+        const FEE: u64 = 10_000;
+        let parent = Transaction::zcash_deserialize(parent).unwrap();
+        let input = pq::Input::new(
+            OutPoint::new(parent.hash().0, index),
+            Script::new(&[0x51]).into(),
+            u32::MAX,
+        )
+        .unwrap();
+        let output = TxOut::new(
+            Zatoshis::from_u64(value).unwrap(),
+            Script::new(&[0x51]).into(),
+        );
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(0),
+            ZatBalance::from_u64(FEE).unwrap(),
+            |_| Zatoshis::from_u64(value + FEE).ok(),
+            Zatoshis::ZERO,
+            Zatoshis::from_u64(FEE).unwrap(),
+            Some(Bundle::from_parts(
+                vec![],
+                vec![output],
+                vec![input],
+                vec![],
+                Authorized,
+            )),
+            None,
+            None,
+            None,
+        )
+        .unwrap()
         .freeze()
         .unwrap()
         .write(&mut bytes)
@@ -1994,6 +2072,7 @@ mod tests {
             InFlight {
                 cost: 0,
                 lane: Lane::Proven,
+                bytes: 0,
                 bundle_keys: vec![[0xEE; 32]],
                 nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
                 txid: Some("held".into()),
@@ -2144,6 +2223,49 @@ mod tests {
             .map(|entry| entry.lane)
             .collect();
         assert_eq!(lanes, [Lane::Transparent; 2]);
+    }
+
+    #[test]
+    fn a_second_leg_of_a_pq_output_rides_on_its_held_parent() {
+        // V7_PROVEN_A has a legacy output and a PQ output. ZIP 248 numbers the
+        // PQ output after the legacy one, so a spend of it names index 1, and
+        // index 2 is no output at all. The child is V7 too, and its only input
+        // is a PQ input, the shape a wallet that spends PQ coins sends.
+        let legs = |q: &Queue| -> Vec<Lane> {
+            q.drain_shuffled()
+                .iter()
+                .filter(|entry| entry.bundle_keys.is_empty())
+                .map(|entry| entry.lane)
+                .collect()
+        };
+        assert_eq!(admission::inspect(V7_PROVEN_A).transparent_outputs, 2);
+        let child = pq_second_leg_at(V7_PROVEN_A, 1, 1000);
+        let inspected = admission::inspect(&child);
+        assert_eq!(inspected.lane, Lane::Transparent);
+        assert!(!inspected.underpaid);
+        assert_eq!(inspected.spends.len(), 1);
+        assert_eq!(inspected.spends[0].index, 1);
+        {
+            use zebra_chain::serialization::ZcashDeserialize;
+            let tx = zebra_chain::transaction::Transaction::zcash_deserialize(&child[..]).unwrap();
+            assert!(tx.inputs().is_empty(), "no legacy input");
+            assert_eq!(tx.pq_inputs().len(), 1);
+        }
+
+        let q = Queue::new();
+        assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
+        assert!(admitted(q.admit(&child, 100, N, MARGIN)));
+        assert_eq!(legs(&q), [Lane::Proven]);
+
+        let q = Queue::new();
+        assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
+        assert!(admitted(q.admit(
+            &pq_second_leg_at(V7_PROVEN_A, 2, 1000),
+            100,
+            N,
+            MARGIN
+        )));
+        assert_eq!(legs(&q), [Lane::Transparent]);
     }
 
     #[test]
@@ -2483,8 +2605,9 @@ mod tests {
     }
 
     #[test]
-    fn a_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
-        // The queue refilled while the batch was out. Both sets were admitted,
+    fn an_uncharged_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
+        // `drain_shuffled` charges no flight, so the queue refilled while the
+        // batch was out. Both sets were admitted,
         // both admissions were promises; the older one is honoured by holding
         // it, the door refuses until the next flush clears the overrun.
         let q = Queue::with_capacity(200);
@@ -3137,6 +3260,81 @@ mod tests {
             }
         );
         assert_eq!(q.len(), 1);
+    }
+
+    /// The batch in flight holds its bytes, so the queue refills only to the
+    /// byte budget and the requeue lands exactly on it.
+    #[test]
+    fn a_requeue_lands_within_the_byte_budget() {
+        let budget = 3 * junk(1).len();
+        let q = Queue::with_capacity(budget);
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert!(admitted(q.admit(&junk(2), 100, N, MARGIN)));
+        let (batch, flight) = q.begin_flight(100, None);
+        assert!(admitted(q.admit(&junk(3), 100, N, MARGIN)));
+        assert_eq!(
+            q.admit(&junk(4), 100, N, MARGIN),
+            Admission::Refused(Refusal::Full),
+            "the bytes in flight count against the budget"
+        );
+        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
+        drop(flight);
+        assert_eq!(q.lock().bytes, budget);
+    }
+
+    /// A resend of bytes in flight takes the place of its own copy, so a lane
+    /// full in flight still admits it, and then admits nothing else.
+    #[test]
+    fn a_resend_of_bytes_in_flight_is_not_charged_twice() {
+        let q = Queue::new();
+        for i in 0..UNVERIFIED_LANE_ENTRIES as u8 {
+            assert!(admitted(q.admit(&junk(i), 100, N, MARGIN)));
+        }
+        let (batch, flight) = q.begin_flight(100, None);
+        assert!(admitted(q.admit(&junk(0), 100, N, MARGIN)));
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert_eq!(
+            q.admit(&junk(0xfe), 100, N, MARGIN),
+            Admission::Refused(Refusal::Full)
+        );
+        q.requeue(batch, 100, N, MARGIN);
+        drop(flight);
+        assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
+    }
+
+    /// Free junk admitted while a batch is out, and the batch put back, stay
+    /// within every lane cap, so the proven lane keeps its room.
+    #[test]
+    fn requeued_junk_stays_within_the_lane_caps() {
+        let q = Queue::new();
+        let (mut leg, mut seed) = (1u64, 0u32);
+        for _ in 0..10 {
+            let (batch, flight) = q.begin_flight(100, None);
+            while admitted(q.admit(&second_leg(V6_ORCHARD_ONLY, leg), 100, N, MARGIN)) {
+                leg += 1;
+            }
+            leg += 1;
+            loop {
+                let mut junk = vec![0xffu8; 64];
+                junk[..4].copy_from_slice(&seed.to_le_bytes());
+                seed += 1;
+                if !admitted(q.admit(&junk, 100, N, MARGIN)) {
+                    break;
+                }
+            }
+            q.requeue(batch, 100, N, MARGIN);
+            drop(flight);
+            let lanes = q.lock().lanes;
+            assert!(
+                lanes[lane_index(Lane::Transparent)] <= TRANSPARENT_LANE_ENTRIES,
+                "{lanes:?}"
+            );
+            assert!(
+                lanes[lane_index(Lane::Unverified)] <= UNVERIFIED_LANE_ENTRIES,
+                "{lanes:?}"
+            );
+        }
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
     }
 }
 

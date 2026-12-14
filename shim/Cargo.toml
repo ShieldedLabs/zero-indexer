@@ -52,7 +52,7 @@ too_many_arguments = "allow"
 [dependencies]
 # The real Zcash parser, pinned to the exact crates.io release. The default
 # feature set is empty and V6/Ironwood support is unconditional in this release.
-zebra-chain = "=15.0.0"
+zebra-chain = "=19.0.0"
 
 # The lightwalletd wire types and the CompactTxStreamer stubs.
 zero-indexer-proto = { path = "../proto" }
@@ -144,11 +144,11 @@ tokio = { version = "1", features = ["test-util"] }
 # uses to build real V6 wire bytes. With resolver 2 (implied by edition 2021)
 # dev-dependency features do not leak into `cargo build`, so the shipped binary
 # does not link proptest.
-zebra-chain = { version = "=15.0.0", features = ["proptest-impl"] }
+zebra-chain = { version = "=19.0.0", features = ["proptest-impl"] }
 # The bundle and amount types those helpers take. Already in the tree through
 # zebra-chain.
-orchard = "0.16"
-zcash_protocol = "0.11"
+orchard = "=0.17.0-pre.0"
+zcash_protocol = "=0.12.0-pre.1"
 hex = "0.4"
 # Encodes and decodes grpc-web-text bodies in tests/grpc_web.rs. Already in the
 # tree through tonic-web.

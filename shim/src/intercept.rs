@@ -364,7 +364,7 @@ pub(crate) async fn send_transaction(
         if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
                 target: "zis::classify",
-                "UNRECOGNISED CONSENSUS BRANCH: a transaction names a consensus branch this build does not know. With a hub it is refused, without one it is forwarded. If a network upgrade is live, every V5 and V6 transaction on its branch is one of these: redeploy against a zebra that knows the branch. Reported once per process"
+                "UNRECOGNISED CONSENSUS BRANCH: a transaction names a consensus branch this build does not know. With a hub it is refused, without one it is forwarded. If a network upgrade is live, every V5, V6 and V7 transaction on its branch is one of these: redeploy against a zebra that knows the branch. Reported once per process"
             );
         }
     }
@@ -397,7 +397,7 @@ pub(crate) async fn send_transaction(
             }
             // A consensus branch this build does not know. If the bytes are
             // wrong, no node takes them. If a network upgrade is live and this
-            // build predates it, every V5 and V6 transaction on the new branch
+            // build predates it, every V5, V6 and V7 transaction on the new branch
             // looks like this one, ordinary payments included, and this shim
             // would divert them all (Hornby review, 2026-08-19). The ordinary
             // ones land in the hub's unverified lane, 16 entries a flush

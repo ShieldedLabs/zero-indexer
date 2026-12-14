@@ -70,12 +70,14 @@ is true:
 - It has Sapling data and fits its hub lane in one flush
   (`is_divertible_sapling`). The proven lane has 216 units of ZIP 218 cost, the
   unverified lane 64.
-- It spends a transparent output and has transparent parts only
-  (`is_transparent_only_spend`). This is the second leg of a ZIP 320 (TEX)
+- It spends a transparent output, legacy or post-quantum, has transparent
+  parts only, and fits the hub frame, `MAX_NYM_TX_BYTES`
+  (`is_divertible_transparent`). This is the second leg of a ZIP 320 (TEX)
   payment, whose prevout names the first leg.
 
 Ironwood-only, Sprout and coinbase transactions are not marked. A Sapling
-transaction too large for its lane is not marked. `README.md` gives the
+transaction too large for its lane is not marked, and neither is a
+transparent-only spend too large for the frame. `README.md` gives the
 rationale for each arm.
 
 | condition | with a hub | with no hub |

@@ -188,14 +188,24 @@ async fn every_transaction_in_the_latest_blocks_parses() {
 
     let mut read = 0;
     let mut failures = Vec::new();
+    // A compact block can be empty from NU8: a V7 coinbase (ZIP 248) that
+    // pays only post-quantum outputs (ZIP 273) has nothing in any pool a
+    // compact block carries, and testnet mines such blocks (4,742,473 and
+    // 4,742,497 among them). A strict majority of blocks must still carry
+    // their coinbase, so an indexer that returned empty blocks fails here
+    // with little parsed.
+    let empty: Vec<u64> = blocks
+        .iter()
+        .filter(|block| block.vtx.is_empty())
+        .map(|block| block.height)
+        .collect();
+    assert!(
+        empty.len() * 2 < blocks.len(),
+        "{} of {} blocks came back with no transactions: {empty:?}",
+        empty.len(),
+        blocks.len()
+    );
     for block in &blocks {
-        // The coinbase at least. Without this an indexer that returned empty
-        // blocks would pass with nothing parsed.
-        assert!(
-            !block.vtx.is_empty(),
-            "block {} came back with no transactions",
-            block.height
-        );
         for tx in &block.vtx {
             tokio::time::sleep(PACE).await;
             let reply = get_transaction(&mut sender, shim, &tx.txid).await;
@@ -223,9 +233,10 @@ async fn every_transaction_in_the_latest_blocks_parses() {
     }
 
     println!(
-        "blocks {}..={last}: {read} transactions, {} failed",
+        "blocks {}..={last}: {read} transactions, {} failed, {} empty blocks",
         last + 1 - BLOCKS,
-        failures.len()
+        failures.len(),
+        empty.len()
     );
     assert!(
         failures.is_empty(),
