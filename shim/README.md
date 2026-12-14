@@ -52,11 +52,14 @@ the raw transaction bytes: no I/O, no state, no config.
 is_orchard_touching(tx)       := tx has at least one Orchard action
 is_divertible_sapling(tx)     := tx has Sapling data and fits its hub lane
                                  in one flush
-is_transparent_only_spend(tx) := tx spends a transparent output and has
-                                 transparent parts only
+is_transparent_only_spend(tx) := tx spends a transparent output, legacy
+                                 or post-quantum, and has transparent
+                                 parts only
+is_divertible_transparent(tx) := is_transparent_only_spend(tx) and tx fits
+                                 the hub frame (MAX_NYM_TX_BYTES)
 divert(tx) := is_orchard_touching(tx)
            || is_divertible_sapling(tx)
-           || is_transparent_only_spend(tx)
+           || is_divertible_transparent(tx)
 ```
 
 There is no version guard, no destination check, no amount and no sign. The
@@ -115,8 +118,8 @@ publication, and in broadcast-only mode. The operator's node also rejects the
 second, because it has not seen the parent.
 
 The shim keeps no record of what it diverted, so the arm matches the shape. It
-diverts every transaction that spends a transparent output and has no Sprout,
-Sapling, Orchard or Ironwood data. The cost is latency: every transparent-only
+diverts every transaction that spends a transparent output, fits the hub frame
+and has no Sprout, Sapling, Orchard or Ironwood data. The cost is latency: every transparent-only
 send waits for a hub batch, a TEX payment funded from Ironwood included. A
 transparent spend that also carries a shielded bundle (for example,
 auto-shielding into Ironwood) still passes through. `ENDPOINTS.md` lists that
@@ -197,7 +200,7 @@ The diverted class is `Class::Migration`, and the routing helper is
 deshield is not a migration into Ironwood, and a transparent-only spend can
 have no Orchard history. Read "migration" in log lines and operator docs as the
 name of the diverted class. `is_orchard_touching`, `is_divertible_sapling` and
-`is_transparent_only_spend` are the accurate names for its predicates.
+`is_divertible_transparent` are the accurate names for its predicates.
 
 A false negative is a privacy leak. Thus the shim treats anything it cannot
 read cleanly as a migration: unparseable bytes, a compressed gRPC frame, a
