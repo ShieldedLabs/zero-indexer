@@ -1,19 +1,19 @@
 //! An indexer reply sent in small DATA frames costs the hub a bounded amount
 //! of memory, whatever the frame count.
 //!
-//! The mock answers `SendTransaction` with a 300 KB `SendResponse` in DATA
-//! frames of a set size (or a flood of empty DATA frames). It runs on its own
-//! single-threaded runtime with allocations excluded from the global counter,
-//! so the measured peak reflects only the hub's heap.
+//! The mock answers any call with a set body in DATA frames of a set size (or
+//! a flood of empty DATA frames). It runs on its own single-threaded runtime
+//! with allocations excluded from the global counter, so the measured peak
+//! reflects only the hub's heap.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -25,7 +25,9 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use tokio::net::TcpListener;
 use zero_indexer_hub::chain::{ChainClient, Publish};
-use zero_indexer_proto::service::SendResponse;
+use zero_indexer_hub::spent::SYNC_CHUNK_BLOCKS;
+use zero_indexer_proto::compact_formats::CompactBlock;
+use zero_indexer_proto::service::{PoolType, SendResponse};
 
 struct Counting;
 
@@ -104,10 +106,24 @@ impl Body for SmallFrames {
     }
 }
 
+/// One gRPC message: the 5-byte prefix, then the encoded message.
+fn framed(message: &impl Message) -> Vec<u8> {
+    let payload = message.encode_to_vec();
+    let mut framed = vec![0];
+    framed.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
+    framed.extend_from_slice(&payload);
+    framed
+}
+
 /// Spawn the mock on its own single-threaded runtime (excluded from the
-/// allocator counter), run one `broadcast`, shut the mock down, and return
-/// the outcome, elapsed time, and hub-only peak heap over the start.
-async fn broadcast_in_frames_of(chunk: usize) -> (Publish, Duration, usize) {
+/// allocator counter), run one `call` against it, shut the mock down, and
+/// return the outcome and the hub-only peak heap over the start.
+async fn peak_of<T>(
+    body: Vec<u8>,
+    chunk: usize,
+    call: impl AsyncFnOnce(&ChainClient, SocketAddr) -> T,
+) -> (T, usize) {
+    let framed = Bytes::from(body);
     let (addr_tx, addr_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
 
@@ -118,16 +134,6 @@ async fn broadcast_in_frames_of(chunk: usize) -> (Publish, Duration, usize) {
             .build()
             .unwrap();
         rt.block_on(async move {
-            let payload = SendResponse {
-                error_code: -26,
-                error_message: "x".repeat(MESSAGE_BYTES),
-            }
-            .encode_to_vec();
-            let mut framed = vec![0];
-            framed.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_be_bytes());
-            framed.extend_from_slice(&payload);
-            let framed = Bytes::from(framed);
-
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             addr_tx.send(addr).unwrap();
@@ -174,46 +180,86 @@ async fn broadcast_in_frames_of(chunk: usize) -> (Publish, Duration, usize) {
     let chain = ChainClient::new(vec![addr], None).unwrap();
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
-    let started = Instant::now();
-    let outcome = chain.broadcast(&[0; 64]).await;
+    let outcome = call(&chain, addr).await;
     let over = PEAK.load(Ordering::Relaxed).saturating_sub(base);
-    let took = started.elapsed();
 
     let _ = stop_tx.send(());
     mock_thread.join().unwrap();
-    (outcome, took, over)
+    (outcome, over)
 }
 
-/// Hub-only peak heap bound. With the mock excluded from the allocator
-/// counter, all three cases stay under 1 MiB.
-const PEAK_BOUND: usize = 4 << 20;
+/// One `broadcast` answered by a 300 KB `SendResponse`.
+async fn broadcast_in_frames_of(chunk: usize) -> (String, usize) {
+    let reply = framed(&SendResponse {
+        error_code: -26,
+        error_message: "x".repeat(MESSAGE_BYTES),
+    });
+    let (outcome, over) = peak_of(reply, chunk, async |chain, _| {
+        chain.broadcast(&[0; 64]).await
+    })
+    .await;
+    match outcome {
+        Publish::Retryable { reason } => (reason, over),
+        other => panic!("{other:?}"),
+    }
+}
 
+/// The hub-only peak heap of a call with the default receive window. Measured:
+/// 276 KiB, 531 KiB and 938 KiB for the three cases below.
+const BROADCAST_PEAK: usize = 3 << 19;
+
+/// The same for `GetBlockRangeNullifiers`, which has a larger window. Measured:
+/// 2 to 6 MiB, the 2 MiB read buffer included.
+const NULLIFIERS_PEAK: usize = 8 << 20;
+
+/// One test, because the allocation counter is shared by the whole process.
 #[tokio::test]
 async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
-    // 0-byte frames: h2 0.4.21 rejects an empty-DATA-frame flood rather than
-    // letting uncharged frames accumulate.
-    let (outcome, took, over) = broadcast_in_frames_of(0).await;
-    assert!(
-        matches!(outcome, Publish::Retryable { .. }) && took < Duration::from_secs(5),
-        "{outcome:?} after {took:?}"
-    );
-    assert!(over < PEAK_BOUND, "0-byte frames: {} KiB", over >> 10);
-
-    // 1-byte frames: h2 ends the connection once too many small frames wait
-    // unread, well inside the call budget.
-    let (outcome, took, over) = broadcast_in_frames_of(1).await;
-    assert!(
-        matches!(outcome, Publish::Retryable { .. }) && took < Duration::from_secs(5),
-        "{outcome:?} after {took:?}"
-    );
-    assert!(over < PEAK_BOUND, "1-byte frames: {} KiB", over >> 10);
+    // Empty frames, then 1-byte frames: h2 ends the connection once too many
+    // wait unread, so this is no timeout.
+    for chunk in [0, 1] {
+        let (reason, over) = broadcast_in_frames_of(chunk).await;
+        assert!(!reason.contains("call budget"), "{chunk}: {reason}");
+        assert_ne!(reason, "unrecognised node response", "{chunk}");
+        assert!(over < BROADCAST_PEAK, "{chunk}: {} KiB", over >> 10);
+    }
 
     // 256-byte frames, at h2's small-frame threshold: the whole reply is read
-    // and classified, so this is no timeout and no cut.
-    let (outcome, took, over) = broadcast_in_frames_of(256).await;
-    assert!(
-        matches!(outcome, Publish::Retryable { ref reason } if reason == "unrecognised node response"),
-        "{outcome:?} after {took:?}"
-    );
-    assert!(over < PEAK_BOUND, "256-byte frames: {} KiB", over >> 10);
+    // and classified.
+    let (reason, over) = broadcast_in_frames_of(256).await;
+    assert_eq!(reason, "unrecognised node response");
+    assert!(over < BROADCAST_PEAK, "256: {} KiB", over >> 10);
+
+    // A healthy indexer's reply: a full chunk of blocks with no shielded spend,
+    // one small frame per block, sent faster than the hub reads it.
+    const START: u32 = 3_500_000;
+    let end = START + SYNC_CHUNK_BLOCKS - 1;
+    let blocks: Vec<Vec<u8>> = (START..=end)
+        .map(|height| {
+            framed(&CompactBlock {
+                height: u64::from(height),
+                hash: vec![1; 32],
+                prev_hash: vec![2; 32],
+                time: 1_800_000_000,
+                ..Default::default()
+            })
+        })
+        .collect();
+    let nullifiers_in_frames_of = |chunk| {
+        peak_of(blocks.concat(), chunk, async |chain, addr| {
+            chain
+                .nullifiers(addr, START, end, &[PoolType::Orchard])
+                .await
+        })
+    };
+    let (read, over) = nullifiers_in_frames_of(blocks[0].len()).await;
+    assert_eq!(read.unwrap().len(), blocks.len());
+    assert!(over < NULLIFIERS_PEAK, "blocks: {} KiB", over >> 10);
+
+    for chunk in [0, 1] {
+        let (read, over) = nullifiers_in_frames_of(chunk).await;
+        let reason = read.unwrap_err().to_string();
+        assert!(!reason.contains("call budget"), "{chunk}: {reason}");
+        assert!(over < NULLIFIERS_PEAK, "{chunk}: {} KiB", over >> 10);
+    }
 }

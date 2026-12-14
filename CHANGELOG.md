@@ -25,9 +25,13 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
-- The hub's indexer client uses 256 KiB HTTP/2 receive windows and copies each
-  DATA frame into one buffer as it arrives. Before, an indexer that answered
-  in 1-byte frames made one call hold about 400 MiB.
+- The hub's indexer client limits its HTTP/2 receive windows (2 MiB for
+  `GetBlockRangeNullifiers`, 256 KiB for other calls) and copies each DATA
+  frame into one buffer as it arrives. Before, an indexer that answered in
+  1-byte frames made one call hold about 400 MiB.
+- The hub uses h2 0.4.21, which ends a connection that sends too many empty or
+  small DATA frames (`ENHANCE_YOUR_CALM`). An operator sees this as a failed
+  call to that indexer.
 - The hub keys each Sapling spend and output description on its own proof
   inputs. Before, one key covered a whole Sapling bundle, so old descriptions
   put in a new group or order made a new key, and the same proofs took a

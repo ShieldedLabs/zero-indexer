@@ -106,12 +106,22 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The HTTP/2 receive window of an indexer call, per stream and per
-/// connection: what an indexer can send ahead of what the hub has read.
-/// Matches the shim's upstream window: 256 KiB bounds unread DATA frames
-/// queued in h2 to under 1 MiB of hub heap even under 1-byte frames, while
-/// keeping a 3.1 MB `GetBlockRangeNullifiers` reply well inside `RPC_TIMEOUT`
-/// on high-RTT links.
+/// connection: what an indexer can send ahead of what the hub has read. It
+/// bounds the unread DATA frames queued in h2, which cost far more heap than
+/// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
 const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
+
+/// The same window for `GetBlockRangeNullifiers`, one call at a time per
+/// indexer.
+///
+/// An indexer sends one DATA frame per block, about 84 bytes for a block with
+/// no shielded spend. h2 charges each unread frame under 256 bytes
+/// `256 - len` against half this window, and ends the connection when that
+/// is spent. 2 MiB holds a whole chunk of `SYNC_CHUNK_BLOCKS` such frames
+/// unread (860 000 of 1 048 576). It also carries a reply of
+/// [`MAX_INDEXER_RESPONSE_BYTES`] in two windows, so a high round-trip time
+/// stays inside [`RPC_TIMEOUT`].
+const NULLIFIER_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer
 /// answered, and this txid is not one it knows", distinct from the indexer being
@@ -527,6 +537,12 @@ impl ChainClient {
             None => addr.to_string(),
         };
 
+        let window = if path == GET_BLOCK_RANGE_NULLIFIERS {
+            NULLIFIER_RECEIVE_WINDOW
+        } else {
+            INDEXER_RECEIVE_WINDOW
+        };
+
         let request = hyper::Request::builder()
             .method("POST")
             .uri(format!("http://{authority}{path}"))
@@ -537,9 +553,9 @@ impl ChainClient {
         match &self.tls {
             Some(tls) => {
                 let stream = tls.connect(addr, stream).await?;
-                round_trip(stream, request).await
+                round_trip(stream, request, window).await
             }
-            None => round_trip(stream, request).await,
+            None => round_trip(stream, request, window).await,
         }
     }
 }
@@ -548,13 +564,17 @@ impl ChainClient {
 ///
 /// Returns the response body only after checking `grpc-status`, so a call that
 /// failed at the gRPC layer is an `Err` here rather than an empty success.
-async fn round_trip<IO>(stream: IO, request: hyper::Request<Full<Bytes>>) -> Result<Bytes, BoxError>
+async fn round_trip<IO>(
+    stream: IO,
+    request: hyper::Request<Full<Bytes>>,
+    window: u32,
+) -> Result<Bytes, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
-        .initial_stream_window_size(INDEXER_RECEIVE_WINDOW)
-        .initial_connection_window_size(INDEXER_RECEIVE_WINDOW)
+        .initial_stream_window_size(window)
+        .initial_connection_window_size(window)
         .handshake(TokioIo::new(stream))
         .await?;
     tokio::spawn(async move {
@@ -582,7 +602,7 @@ where
     // whole buffer alive: an indexer that sends 1-byte frames would make each
     // byte of the body cost a read buffer of hub memory.
     let mut incoming = response.into_body();
-    let mut buffer = BytesMut::new();
+    let mut buffer = BytesMut::with_capacity(window as usize);
     let mut trailers = None;
     while let Some(frame) = incoming.frame().await {
         match frame?.into_data() {
