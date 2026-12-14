@@ -958,10 +958,13 @@ impl Queue {
 
         // A copy of a mined transaction: its proofs verify, and it can never be
         // mined again. Checked before the queue's lock, and before any proof,
-        // for Orchard and Sapling nullifiers alike.
+        // for Orchard, Ironwood, and Sapling nullifiers alike.
         if self
             .revealed
             .any_revealed(&inspected.orchard_nullifiers, tip)
+            || self
+                .revealed
+                .any_ironwood_revealed(&inspected.ironwood_nullifiers, tip)
             || self
                 .revealed
                 .any_sapling_revealed(&inspected.sapling_nullifiers, tip)
@@ -1396,6 +1399,7 @@ pub fn survives_flush_at(expiry: Option<u32>, at: u32, mining_margin: u32) -> bo
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::chain::HeightNullifiers;
 
     const N: u32 = 20;
     const MARGIN: u32 = 4;
@@ -1830,17 +1834,45 @@ mod tests {
 
         // One indexer alone decides nothing: it sees every published migration,
         // and could otherwise block any wallet's resend.
-        revealed.record(0, 1, 100, vec![(1, mined.clone())]);
+        revealed.record(
+            0,
+            1,
+            100,
+            vec![(1, HeightNullifiers::shielded(mined.clone()))],
+        );
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
         let _ = q.drain_shuffled();
 
-        revealed.record(1, 1, 100, vec![(1, mined)]);
+        revealed.record(1, 1, 100, vec![(1, HeightNullifiers::shielded(mined))]);
         for copy in [V6_ORCHARD_ONLY, PROVEN_A_RESIGNED] {
             assert_eq!(
                 q.admit(copy, 100, N, MARGIN),
                 Admission::Refused(Refusal::Rejected)
             );
         }
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+    }
+
+    #[test]
+    fn a_copy_of_a_mined_ironwood_transaction_is_refused_once_every_indexer_has_it() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let mined = admission::inspect(IRONWOOD_TO_SAPLING).ironwood_nullifiers;
+        let q = Queue::watching(revealed.clone());
+
+        revealed.record(
+            0,
+            1,
+            100,
+            vec![(1, HeightNullifiers::ironwood(mined.clone()))],
+        );
+        assert!(admitted(q.admit(IRONWOOD_TO_SAPLING, 100, N, MARGIN)));
+        let _ = q.drain_shuffled();
+
+        revealed.record(1, 1, 100, vec![(1, HeightNullifiers::ironwood(mined))]);
+        assert_eq!(
+            q.admit(IRONWOOD_TO_SAPLING, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
     }
 
@@ -1854,7 +1886,12 @@ mod tests {
     fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
         let revealed = Arc::new(ChainNullifiers::new(endpoints));
         for endpoint in 0..endpoints {
-            revealed.record(endpoint, 1, 100, vec![(1, mined.to_vec())]);
+            revealed.record(
+                endpoint,
+                1,
+                100,
+                vec![(1, HeightNullifiers::shielded(mined.to_vec()))],
+            );
         }
         revealed
     }
@@ -1909,14 +1946,19 @@ mod tests {
         let mined = admission::inspect(SAPLING_TO_SAPLING).sapling_nullifiers;
         let revealed = live_views(2, &[]);
         let q = Queue::watching(revealed.clone());
-        revealed.record(0, 1, 100, vec![(1, mined.clone())]);
+        revealed.record(
+            0,
+            1,
+            100,
+            vec![(1, HeightNullifiers::shielded(mined.clone()))],
+        );
         assert!(
             admitted(q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN)),
             "one indexer alone decides nothing"
         );
         let _ = q.drain_shuffled();
 
-        revealed.record(1, 1, 100, vec![(1, mined)]);
+        revealed.record(1, 1, 100, vec![(1, HeightNullifiers::shielded(mined))]);
         assert_eq!(
             q.admit(SAPLING_TO_SAPLING, 100, N, MARGIN),
             Admission::Refused(Refusal::Rejected)

@@ -3,7 +3,7 @@
 //! `GetLightdInfo` gives the height that drives flush scheduling and expiry
 //! admission, `SendTransaction` publishes each member of a flushed batch,
 //! `GetTransaction` answers a lookup that missed the queue, and
-//! `GetBlockRangeNullifiers` feeds the set of Orchard and Sapling nullifiers the chain has
+//! `GetBlockRangeNullifiers` feeds the sets of Orchard, Ironwood, and Sapling nullifiers the chain has
 //! revealed ([`crate::spent`]). The hub deliberately does NOT run a validator
 //! in-enclave: mainnet state is hundreds of gigabytes and an enclave is
 //! diskless, so it speaks to infrastructure that already exists.
@@ -313,17 +313,21 @@ impl ChainClient {
     /// The nullifiers of `pools` in blocks `start..=end` as one endpoint
     /// reports them, one entry per block it returned, in height order.
     ///
-    /// `pools` holds `Sapling`, `Orchard` or both: the pools whose nullifiers
-    /// say whether the chain already has a proven-lane transaction. The request
-    /// filters to them; a server that ignores the filter still returns them,
-    /// and the rest is skipped. Ironwood nullifiers are never read.
+    /// `pools` holds `Sapling`, `Orchard`, `Ironwood`, or a combination: the
+    /// pools whose nullifiers say whether the chain already has a proven-lane
+    /// transaction. The request filters to them. Sapling spends and Orchard
+    /// actions come back in [`HeightNullifiers::shielded`], in that order, and
+    /// only when `pools` names that pool. Ironwood actions come back in
+    /// [`HeightNullifiers::ironwood`], and only when `pools` names Ironwood.
+    /// A server that ignores the filter still has the unrequested pools
+    /// skipped here.
     pub async fn nullifiers(
         &self,
         addr: SocketAddr,
         start: u32,
         end: u32,
         pools: &[PoolType],
-    ) -> Result<Vec<(u32, Vec<[u8; 32]>)>, BoxError> {
+    ) -> Result<Vec<(u32, HeightNullifiers)>, BoxError> {
         let range = BlockRange {
             start: Some(BlockId {
                 height: u64::from(start),
@@ -709,8 +713,40 @@ fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError
     Ok(messages)
 }
 
+/// Nullifiers of one height, split so Ironwood never joins the Orchard set.
+///
+/// [`Self::shielded`] is Sapling spends, then Orchard actions. [`Self::ironwood`]
+/// is Ironwood actions. A pool that was not requested contributes an empty vec.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeightNullifiers {
+    /// Sapling spend nullifiers, then Orchard action nullifiers.
+    pub shielded: Vec<[u8; 32]>,
+    /// Ironwood action nullifiers.
+    pub ironwood: Vec<[u8; 32]>,
+}
+
+impl HeightNullifiers {
+    /// Sapling and Orchard nullifiers. The Ironwood list is empty.
+    pub fn shielded(shielded: Vec<[u8; 32]>) -> Self {
+        Self {
+            shielded,
+            ironwood: Vec::new(),
+        }
+    }
+
+    /// Ironwood nullifiers. The shielded list is empty.
+    pub fn ironwood(ironwood: Vec<[u8; 32]>) -> Self {
+        Self {
+            shielded: Vec::new(),
+            ironwood,
+        }
+    }
+}
+
 /// The nullifiers of `pools` in `blocks`, checked against the range they
-/// answer: Sapling spend nullifiers first, then Orchard action nullifiers.
+/// answer. Sapling spend nullifiers, then Orchard action nullifiers, are the
+/// shielded list, and only when `pools` names that pool. Ironwood action
+/// nullifiers are the ironwood list, and only when `pools` names Ironwood.
 ///
 /// Refused whole unless it holds exactly one block per height of `start..=end`,
 /// in order, each with 32-byte nullifiers and at most the spends and actions a
@@ -722,10 +758,11 @@ fn nullifiers_of(
     start: u32,
     end: u32,
     pools: &[PoolType],
-) -> Result<Vec<(u32, Vec<[u8; 32]>)>, BoxError> {
+) -> Result<Vec<(u32, HeightNullifiers)>, BoxError> {
     let sapling = pools.contains(&PoolType::Sapling);
     let orchard = pools.contains(&PoolType::Orchard);
-    let mut out: Vec<(u32, Vec<[u8; 32]>)> = Vec::with_capacity(blocks.len());
+    let ironwood = pools.contains(&PoolType::Ironwood);
+    let mut out: Vec<(u32, HeightNullifiers)> = Vec::with_capacity(blocks.len());
     for block in blocks {
         let height = u32::try_from(block.height)
             .ok()
@@ -757,7 +794,15 @@ fn nullifiers_of(
         if actions.clone().count() > MAX_ORCHARD_ACTIONS_PER_BLOCK {
             return Err(format!("indexer returned too many Orchard actions at {height}").into());
         }
-        let nullifiers = spends
+        let ironwood_actions = block
+            .vtx
+            .iter()
+            .flat_map(|tx| &tx.ironwood_actions)
+            .filter(|_| ironwood);
+        if ironwood_actions.clone().count() > MAX_ORCHARD_ACTIONS_PER_BLOCK {
+            return Err(format!("indexer returned too many Ironwood actions at {height}").into());
+        }
+        let shielded = spends
             .map(|spend| {
                 <[u8; 32]>::try_from(spend.nf.as_slice())
                     .map_err(|_| -> BoxError { "a Sapling nullifier is not 32 bytes".into() })
@@ -767,7 +812,19 @@ fn nullifiers_of(
                     .map_err(|_| -> BoxError { "an Orchard nullifier is not 32 bytes".into() })
             }))
             .collect::<Result<Vec<_>, _>>()?;
-        out.push((height, nullifiers));
+        let ironwood_nullifiers = ironwood_actions
+            .map(|action| {
+                <[u8; 32]>::try_from(action.nullifier.as_slice())
+                    .map_err(|_| -> BoxError { "an Ironwood nullifier is not 32 bytes".into() })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        out.push((
+            height,
+            HeightNullifiers {
+                shielded,
+                ironwood: ironwood_nullifiers,
+            },
+        ));
     }
     if out.last().map(|(last, _)| *last) != Some(end) {
         return Err(format!("indexer reply stopped short of {end}").into());
@@ -1746,18 +1803,72 @@ mod tests {
             block(10, &[[4; 32]], &[[1; 32]], &[[2; 32]]),
             block(11, &[], &[], &[[3; 32]]),
         ];
+        let split = |shielded: Vec<[u8; 32]>, ironwood: Vec<[u8; 32]>| HeightNullifiers {
+            shielded,
+            ironwood,
+        };
+        // A Sapling+Orchard request drops `ironwood_actions`.
         assert_eq!(
             nullifiers_of(&blocks, 10, 11, &[PoolType::Sapling, PoolType::Orchard]).unwrap(),
-            vec![(10, vec![[4; 32], [1; 32]]), (11, vec![])]
+            vec![
+                (10, split(vec![[4; 32], [1; 32]], vec![])),
+                (11, split(vec![], vec![]))
+            ]
         );
         assert_eq!(
             nullifiers_of(&blocks, 10, 11, &[PoolType::Sapling]).unwrap(),
-            vec![(10, vec![[4; 32]]), (11, vec![])]
+            vec![
+                (10, split(vec![[4; 32]], vec![])),
+                (11, split(vec![], vec![]))
+            ]
         );
         assert_eq!(
             nullifiers_of(&blocks, 10, 11, &[PoolType::Orchard]).unwrap(),
-            vec![(10, vec![[1; 32]]), (11, vec![])]
+            vec![
+                (10, split(vec![[1; 32]], vec![])),
+                (11, split(vec![], vec![]))
+            ]
         );
+        assert_eq!(
+            nullifiers_of(&blocks, 10, 11, &[PoolType::Ironwood]).unwrap(),
+            vec![
+                (10, split(vec![], vec![[2; 32]])),
+                (11, split(vec![], vec![[3; 32]]))
+            ]
+        );
+        assert_eq!(
+            nullifiers_of(
+                &blocks,
+                10,
+                11,
+                &[PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood]
+            )
+            .unwrap(),
+            vec![
+                (10, split(vec![[4; 32], [1; 32]], vec![[2; 32]])),
+                (11, split(vec![], vec![[3; 32]]))
+            ]
+        );
+    }
+
+    #[test]
+    fn a_view_reads_ironwood_nullifiers_from_a_compact_block() {
+        let orchard = [1; 32];
+        let ironwood = [2; 32];
+        let blocks = [block(10, &[], &[orchard], &[ironwood])];
+        let read = nullifiers_of(
+            &blocks,
+            10,
+            10,
+            &[PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood],
+        )
+        .unwrap();
+        let set = crate::spent::ChainNullifiers::new(1);
+        set.record(0, 10, 10, read);
+        assert!(set.any_ironwood_revealed(&[ironwood], 10));
+        assert!(!set.any_revealed(&[ironwood], 10));
+        assert!(set.any_revealed(&[orchard], 10));
+        assert!(!set.any_ironwood_revealed(&[orchard], 10));
     }
 
     #[test]
@@ -1783,6 +1894,16 @@ mod tests {
         assert!(
             nullifiers_of(&[block(10, &[], &flood, &[])], 10, 10, &[PoolType::Orchard]).is_err()
         );
+        let mut short_ironwood = block(10, &[], &[], &[[1; 32]]);
+        short_ironwood.vtx[0].ironwood_actions[0].nullifier.pop();
+        assert!(nullifiers_of(&[short_ironwood], 10, 10, &[PoolType::Ironwood]).is_err());
+        assert!(nullifiers_of(
+            &[block(10, &[], &[], &flood)],
+            10,
+            10,
+            &[PoolType::Ironwood]
+        )
+        .is_err());
     }
 
     #[test]

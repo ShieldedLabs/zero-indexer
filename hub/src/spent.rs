@@ -1,4 +1,4 @@
-//! The Orchard and Sapling nullifiers the chain has already revealed, so a copy
+//! The Orchard, Ironwood, and Sapling nullifiers the chain has already revealed, so a copy
 //! of a mined transaction buys no place in the queue.
 //!
 //! A proof check prices forged junk, and leaves one free source of valid
@@ -8,15 +8,17 @@
 //! admissible at the tip. Each could fill a proven-lane slot for free. The burn
 //! set catches a copy after this hub publishes it once, and a restart empties
 //! the burn set. This module refuses the copy before it is ever admitted: a
-//! transaction whose Orchard nullifier the chain already holds can never be
-//! mined again.
+//! transaction whose Orchard, Ironwood, or Sapling nullifier the chain already
+//! holds can never be mined again.
 //!
-//! The set is read on the hub's own clock, never per submission, so it tells an
+//! The sets are read on the hub's own clock, never per submission, so it tells an
 //! indexer nothing about what arrives (the same rule REVIEW.md sets against
 //! `testmempoolaccept`). Each indexer is read on its own, through
-//! `GetBlockRangeNullifiers` filtered to Sapling and Orchard, from NU6.3 activation (no
-//! older Orchard proof verifies under the hub's key) to that indexer's tip, about 15 s
-//! of reads on mainnet, inside the 5-minute tip warm-up. Then every
+//! `GetBlockRangeNullifiers` filtered to Sapling, Orchard, and Ironwood, from
+//! NU6.3 activation (no older Orchard proof verifies under the hub's key) to
+//! that indexer's tip, about 15 s of reads on mainnet, inside the 5-minute tip
+//! warm-up. Orchard and Sapling share one set. Ironwood has its own, from the
+//! same [`sync_from`]. Then every
 //! [`SYNC_INTERVAL`] it re-reads from [`RESYNC_DEPTH`] blocks back, so a reorg
 //! inside the tip tracker's allowance replaces what it saw. Each indexer runs
 //! on its own task, and reads no higher than the tracked tip plus
@@ -56,7 +58,7 @@ use futures_util::future::join_all;
 use zebra_chain::parameters::constants::activation_heights;
 
 use crate::batcher::TipTracker;
-use crate::chain::ChainClient;
+use crate::chain::{ChainClient, HeightNullifiers};
 use crate::config::Network;
 use zero_indexer_proto::service::PoolType;
 
@@ -93,10 +95,11 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// Nullifiers one indexer's view may hold. Mainnet had revealed 251,421
 /// Orchard nullifiers since NU6.3 on 2026-10-29 (about 2.35 a block, so about
 /// 2,700 a day), read in 67 s from a public lightwalletd. The cap leaves about
-/// four years at that Orchard rate. With Sapling the headroom is smaller and
-/// is not measured. The cap bounds a hostile indexer to about 150 MB held.
+/// four years at that Orchard rate. That figure is Orchard only; Ironwood
+/// nullifiers count toward the same cap. With Sapling the headroom is smaller
+/// and is not measured. The cap bounds a hostile indexer to about 150 MB held.
 ///
-/// The live Sapling and Orchard nullifiers count toward it. A view that reaches
+/// The live Sapling, Orchard, and Ironwood nullifiers count toward it. A view that reaches
 /// it stops recording and abstains. The check refuses only while at least
 /// `min(2, configured endpoints)` views are not full and current. The hub logs
 /// a full view at error, once. A full view clears when a reorg retreats it.
@@ -183,8 +186,12 @@ pub fn sync_from(network: Network) -> u32 {
 
 /// One upward read of an indexer's nullifiers: what it holds, how far it
 /// reached, the size of its next read, and whether it reached the cap.
+///
+/// Orchard and Sapling share `nullifiers`. Ironwood is `ironwood`. A hit in
+/// one set is not a hit in the other. Both count toward the one cap.
 struct Scan {
     nullifiers: HashSet<Held>,
+    ironwood: HashSet<Held>,
     /// The highest height read so far. `None` before the first read.
     to: Option<u32>,
     /// Blocks in the next read. See [`SYNC_CHUNK_BLOCKS`].
@@ -197,6 +204,7 @@ impl Default for Scan {
     fn default() -> Self {
         Self {
             nullifiers: HashSet::new(),
+            ironwood: HashSet::new(),
             to: None,
             chunk: SYNC_CHUNK_BLOCKS,
             full: false,
@@ -216,20 +224,34 @@ impl Scan {
     }
 }
 
-/// One indexer's account of the chain's Orchard and Sapling nullifiers: the
-/// live range from [`sync_from`].
+/// Both lists of one height, as prefixes, so a reorg removes each from its
+/// own set.
+struct Stored {
+    shielded: Vec<Held>,
+    ironwood: Vec<Held>,
+}
+
+/// One indexer's account of the chain's Orchard, Ironwood, and Sapling
+/// nullifiers: the live range from [`sync_from`].
 #[derive(Default)]
 struct View {
-    /// The Sapling and Orchard nullifiers from [`sync_from`].
+    /// The Sapling and Orchard nullifiers from [`sync_from`], and the Ironwood
+    /// nullifiers beside them.
     live: Scan,
     /// The live blocks a later read can replace: those inside
-    /// [`RESYNC_DEPTH`] of `live.to`. Older blocks live in `live.nullifiers`
-    /// alone.
-    by_height: BTreeMap<u32, Vec<Held>>,
+    /// [`RESYNC_DEPTH`] of `live.to`. Older blocks live in the sets alone.
+    by_height: BTreeMap<u32, Stored>,
     /// Whether this indexer's last live read succeeded. A view whose indexer
     /// failed, or fell back, holds what it saw before and may hold a block a
     /// reorg has since taken back.
     fresh: bool,
+    /// Set when an Ironwood read failed and the Sapling+Orchard retry of that
+    /// range succeeded. The view still votes for Orchard and Sapling. It
+    /// abstains for Ironwood until a round that starts at [`sync_from`] reads
+    /// every chunk with Ironwood included. A 200 with empty `ironwood_actions`
+    /// does not set this: that vote says those prefixes are absent.
+    /// [`Default`] leaves this false.
+    ironwood_blind: bool,
 }
 
 impl View {
@@ -249,42 +271,64 @@ impl View {
                 .is_some_and(|synced| synced >= tip.saturating_sub(RESYNC_DEPTH))
     }
 
-    /// Whether the view holds `nullifier` in the live range.
+    /// Whether the view holds `nullifier` in the Orchard and Sapling set.
     fn holds(&self, nullifier: &Held) -> bool {
         self.live.nullifiers.contains(nullifier)
     }
 
-    /// Whether `more` nullifiers would take the view past the cap.
+    /// Whether the view holds `nullifier` in the Ironwood set.
+    fn holds_ironwood(&self, nullifier: &Held) -> bool {
+        self.live.ironwood.contains(nullifier)
+    }
+
+    /// Whether `more` nullifiers would take the view past the cap. Both sets
+    /// count.
     fn over_cap(&self, more: usize) -> bool {
-        self.live.nullifiers.len().saturating_add(more) > MAX_NULLIFIERS_PER_INDEXER
+        self.live
+            .nullifiers
+            .len()
+            .saturating_add(self.live.ironwood.len())
+            .saturating_add(more)
+            > MAX_NULLIFIERS_PER_INDEXER
     }
 
     /// Replace everything held from `start` up with `blocks`, read for
     /// `start..=end`. Reads run upward, so anything above `end` is a block a
     /// reorg took back, or one the next read in this round brings back.
     ///
-    /// Returns whether this read made the view full.
-    fn replace(&mut self, start: u32, end: u32, blocks: Vec<(u32, Vec<[u8; 32]>)>) -> bool {
+    /// A height is stored when either list is non-empty. Removing a height
+    /// takes each prefix out of its own set: an Ironwood prefix never leaves
+    /// the Orchard set, and the reverse.
+    ///
+    /// A height that would pass the cap is skipped whole, and the view is
+    /// marked full. Returns whether this read made the view full.
+    fn replace(&mut self, start: u32, end: u32, blocks: Vec<(u32, HeightNullifiers)>) -> bool {
         let was_full = self.full();
         let stale: Vec<u32> = self.by_height.range(start..).map(|(h, _)| *h).collect();
         for height in stale {
             if let Some(old) = self.by_height.remove(&height) {
-                for nullifier in old {
+                for nullifier in old.shielded {
                     self.live.nullifiers.remove(&nullifier);
+                }
+                for nullifier in old.ironwood {
+                    self.live.ironwood.remove(&nullifier);
                 }
             }
         }
-        for (height, nullifiers) in blocks {
-            if nullifiers.is_empty() {
+        for (height, block) in blocks {
+            if block.shielded.is_empty() && block.ironwood.is_empty() {
                 continue;
             }
-            if self.full() || self.over_cap(nullifiers.len()) {
+            let more = block.shielded.len().saturating_add(block.ironwood.len());
+            if self.full() || self.over_cap(more) {
                 self.live.full = true;
                 continue;
             }
-            let nullifiers: Vec<Held> = nullifiers.iter().map(held).collect();
-            self.live.nullifiers.extend(nullifiers.iter().copied());
-            self.by_height.insert(height, nullifiers);
+            let shielded: Vec<Held> = block.shielded.iter().map(held).collect();
+            let ironwood: Vec<Held> = block.ironwood.iter().map(held).collect();
+            self.live.nullifiers.extend(shielded.iter().copied());
+            self.live.ironwood.extend(ironwood.iter().copied());
+            self.by_height.insert(height, Stored { shielded, ironwood });
         }
         self.live.to = Some(end);
         self.fresh = true;
@@ -313,7 +357,7 @@ impl NullifierCheck {
     }
 }
 
-/// The Orchard and Sapling nullifiers every indexer has seen revealed.
+/// The Orchard, Ironwood, and Sapling nullifiers every indexer has seen revealed.
 pub struct ChainNullifiers {
     /// One per endpoint, in [`ChainClient::endpoints`] order.
     views: Vec<Mutex<View>>,
@@ -362,8 +406,28 @@ impl ChainNullifiers {
     /// A view that is not current at `tip` abstains, and so does a full view.
     /// At least `min(2, configured endpoints)` views must be voting, and every
     /// voting view must contain the candidate. Fewer voting views, or no views,
-    /// returns false.
+    /// returns false. [`View::ironwood_blind`] does not abstain here: this
+    /// reads the Orchard and Sapling set.
     pub fn any_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
+        self.revealed_by_quorum(nullifiers, tip, false)
+    }
+
+    /// Whether enough current views report one of `nullifiers` as a mined
+    /// Ironwood nullifier.
+    ///
+    /// Same quorum as [`Self::any_revealed`]: one prefix that every voting view
+    /// holds. A view with [`View::ironwood_blind`] abstains the way a view that
+    /// is not current does: it is not counted, and the candidate is not
+    /// required to be in it. This reads only the Ironwood set. It does not
+    /// consult the pinned Sapling file.
+    pub fn any_ironwood_revealed(&self, nullifiers: &[[u8; 32]], tip: u32) -> bool {
+        self.revealed_by_quorum(nullifiers, tip, true)
+    }
+
+    /// One candidate prefix that every voting view holds, then
+    /// `voting >= voters_required`. `ironwood` selects the set and makes a
+    /// blind view abstain.
+    fn revealed_by_quorum(&self, nullifiers: &[[u8; 32]], tip: u32, ironwood: bool) -> bool {
         if self.views.is_empty() {
             return false;
         }
@@ -371,11 +435,17 @@ impl ChainNullifiers {
         let mut candidates: Vec<Held> = nullifiers.iter().map(held).collect();
         let mut voting = 0usize;
         for view in &views {
-            if !view.is_current(tip) {
+            if !view.is_current(tip) || (ironwood && view.ironwood_blind) {
                 continue;
             }
             voting += 1;
-            candidates.retain(|nullifier| view.holds(nullifier));
+            candidates.retain(|nullifier| {
+                if ironwood {
+                    view.holds_ironwood(nullifier)
+                } else {
+                    view.holds(nullifier)
+                }
+            });
             if candidates.is_empty() {
                 return false;
             }
@@ -421,10 +491,42 @@ impl ChainNullifiers {
         endpoint: usize,
         start: u32,
         end: u32,
-        blocks: Vec<(u32, Vec<[u8; 32]>)>,
+        blocks: Vec<(u32, HeightNullifiers)>,
     ) -> bool {
         self.view(endpoint)
             .is_some_and(|mut view| view.replace(start, end, blocks))
+    }
+
+    /// Record a Sapling+Orchard retry and mark the view blind to Ironwood,
+    /// under the one view lock. Returns whether this read made the view full.
+    fn record_blind(
+        &self,
+        endpoint: usize,
+        start: u32,
+        end: u32,
+        blocks: Vec<(u32, HeightNullifiers)>,
+    ) -> bool {
+        self.view(endpoint).is_some_and(|mut view| {
+            let became_full = view.replace(start, end, blocks);
+            view.ironwood_blind = true;
+            became_full
+        })
+    }
+
+    /// A round that re-read from `sync_from` with Ironwood in every chunk.
+    fn clear_ironwood_blind(&self, endpoint: usize) {
+        if let Some(mut view) = self.view(endpoint) {
+            view.ironwood_blind = false;
+        }
+    }
+
+    /// Blind one view to Ironwood. Tests use this; a live view is blinded only
+    /// by [`Self::record_blind`].
+    #[cfg(test)]
+    fn set_ironwood_blind(&self, endpoint: usize) {
+        if let Some(mut view) = self.view(endpoint) {
+            view.ironwood_blind = true;
+        }
     }
 
     /// Whether `endpoint`'s tip fell more than [`RESYNC_DEPTH`] below what its
@@ -472,8 +574,12 @@ impl ChainNullifiers {
     pub fn held(&self) -> Vec<usize> {
         (0..self.views.len())
             .map(|endpoint| {
-                self.view(endpoint)
-                    .map_or(0, |view| view.live.nullifiers.len())
+                self.view(endpoint).map_or(0, |view| {
+                    view.live
+                        .nullifiers
+                        .len()
+                        .saturating_add(view.live.ironwood.len())
+                })
             })
             .collect()
     }
@@ -545,6 +651,10 @@ async fn sync_endpoint(
         return false;
     }
     let mut start = spent.resume_from(endpoint, from);
+    // A window-only reread does not clear `ironwood_blind`: nullifiers below
+    // the window stay in the set, and a hole there lasts until `retreated`.
+    let started_at_from = start == from;
+    let mut every_chunk_combined = true;
     while start <= tip {
         let end = start
             .saturating_add(spent.chunk(endpoint).saturating_sub(1))
@@ -562,27 +672,59 @@ async fn sync_endpoint(
                 spent.adapt_chunk(endpoint, true);
             }
             Err(err) => {
-                // Retried from the same start next round, with half the blocks.
-                spent.mark_stale(endpoint);
-                spent.adapt_chunk(endpoint, false);
+                every_chunk_combined = false;
                 tracing::warn!(
                     %addr,
                     start,
                     end,
-                    next_chunk = spent.chunk(endpoint),
                     reason = %err,
-                    "nullifier sync: read failed"
+                    "nullifier sync: Ironwood read failed; retrying Sapling and Orchard"
                 );
-                return false;
+                match chain.nullifiers(addr, start, end, SHIELDED_POOLS).await {
+                    Ok(blocks) => {
+                        if spent.record_blind(endpoint, start, end, blocks) {
+                            tracing::error!(
+                                %addr,
+                                cap = MAX_NULLIFIERS_PER_INDEXER,
+                                height = end,
+                                "nullifier set full for this indexer; this view abstains"
+                            );
+                        }
+                        // The combined body did not fit. Halve the next chunk.
+                        // The view stays current for Orchard and Sapling.
+                        spent.adapt_chunk(endpoint, false);
+                    }
+                    Err(err) => {
+                        // Retried from the same start next round, with half the blocks.
+                        spent.mark_stale(endpoint);
+                        spent.adapt_chunk(endpoint, false);
+                        tracing::warn!(
+                            %addr,
+                            start,
+                            end,
+                            next_chunk = spent.chunk(endpoint),
+                            reason = %err,
+                            "nullifier sync: read failed"
+                        );
+                        return false;
+                    }
+                }
             }
         }
         start = end.saturating_add(1);
     }
+    if started_at_from && every_chunk_combined {
+        spent.clear_ironwood_blind(endpoint);
+    }
     true
 }
 
-/// The pools the live range reads.
-const LIVE_POOLS: &[PoolType] = &[PoolType::Sapling, PoolType::Orchard];
+/// The pools the live range reads: Sapling, Orchard, and Ironwood, in one call.
+const LIVE_POOLS: &[PoolType] = &[PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood];
+
+/// The retry when that call fails: today's Sapling and Orchard read, with no
+/// Ironwood. The view then abstains for Ironwood only.
+const SHIELDED_POOLS: &[PoolType] = &[PoolType::Sapling, PoolType::Orchard];
 
 /// Keep the set current for the life of the process: one task per indexer,
 /// and this one logging whether the check is on, at each change.
@@ -618,7 +760,7 @@ pub async fn run(
                         synced_to = ?spent.synced_to(),
                         held = ?spent.held(),
                         elapsed_s = started.elapsed().as_secs(),
-                        "nullifier set synced; copies of mined Orchard and Sapling transactions are refused"
+                        "nullifier set synced; copies of mined Orchard, Ironwood, and Sapling transactions are refused"
                     );
                 } else if let Some(reason) = now.reason() {
                     tracing::warn!(
@@ -628,7 +770,7 @@ pub async fn run(
                         reason,
                         synced_to = ?spent.synced_to(),
                         held = ?spent.held(),
-                        "nullifier check is off; copies of mined Orchard and Sapling transactions pass"
+                        "nullifier check is off; copies of mined Orchard, Ironwood, and Sapling transactions pass"
                     );
                 }
             }
@@ -671,13 +813,23 @@ mod tests {
     #[test]
     fn a_nullifier_counts_only_when_every_indexer_reports_it() {
         let set = ChainNullifiers::new(2);
-        set.record(0, 100, 101, vec![(100, vec![nf(1), nf(2)])]);
+        set.record(
+            0,
+            100,
+            101,
+            vec![(100, HeightNullifiers::shielded(vec![nf(1), nf(2)]))],
+        );
         assert!(
             !set.any_revealed(&[nf(1)], 101),
             "one indexer alone decides nothing"
         );
 
-        set.record(1, 100, 101, vec![(101, vec![nf(1)])]);
+        set.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         assert!(
             set.any_revealed(&[nf(9), nf(1)], 101),
             "any revealed nullifier is enough"
@@ -686,6 +838,94 @@ mod tests {
             !set.any_revealed(&[nf(2)], 101),
             "the second indexer never reported it"
         );
+    }
+
+    #[test]
+    fn a_split_ironwood_report_refuses_nothing() {
+        let set = ChainNullifiers::new(2);
+        set.record(
+            0,
+            100,
+            101,
+            vec![(100, HeightNullifiers::ironwood(vec![nf(1)]))],
+        );
+        set.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::ironwood(vec![nf(2)]))],
+        );
+        assert!(!set.any_ironwood_revealed(&[nf(1), nf(2)], 101));
+        assert!(!set.any_revealed(&[nf(1), nf(2)], 101));
+    }
+
+    #[test]
+    fn ironwood_and_shielded_do_not_answer_for_each_other() {
+        let set = ChainNullifiers::new(1);
+        set.record(
+            0,
+            100,
+            101,
+            vec![(
+                100,
+                HeightNullifiers {
+                    shielded: vec![nf(2)],
+                    ironwood: vec![nf(1)],
+                },
+            )],
+        );
+        assert!(set.any_ironwood_revealed(&[nf(1)], 101));
+        assert!(!set.any_revealed(&[nf(1)], 101));
+        assert!(set.any_revealed(&[nf(2)], 101));
+        assert!(!set.any_ironwood_revealed(&[nf(2)], 101));
+    }
+
+    #[test]
+    fn an_ironwood_blind_view_abstains_and_is_not_a_vote_against() {
+        let one = ChainNullifiers::new(1);
+        one.record(
+            0,
+            100,
+            101,
+            vec![(
+                101,
+                HeightNullifiers {
+                    shielded: vec![nf(2)],
+                    ironwood: vec![nf(1)],
+                },
+            )],
+        );
+        one.set_ironwood_blind(0);
+        assert!(!one.any_ironwood_revealed(&[nf(1)], 101));
+        assert!(one.any_revealed(&[nf(2)], 101));
+
+        // The blind view does not hold the Ironwood prefix. Retaining against
+        // it would empty the candidate. It abstains, so the other two votes
+        // are enough.
+        let set = ChainNullifiers::new(3);
+        set.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(2)]))],
+        );
+        for endpoint in 1..3 {
+            set.record(
+                endpoint,
+                100,
+                101,
+                vec![(
+                    101,
+                    HeightNullifiers {
+                        shielded: vec![nf(2)],
+                        ironwood: vec![nf(1)],
+                    },
+                )],
+            );
+        }
+        set.set_ironwood_blind(0);
+        assert!(set.any_ironwood_revealed(&[nf(1)], 101));
+        assert!(set.any_revealed(&[nf(2)], 101));
     }
 
     #[test]
@@ -709,17 +949,34 @@ mod tests {
     #[test]
     fn no_indexers_reveal_nothing() {
         assert!(!ChainNullifiers::new(0).any_revealed(&[nf(1)], 100));
+        assert!(!ChainNullifiers::new(0).any_ironwood_revealed(&[nf(1)], 100));
     }
 
     #[test]
     fn a_re_read_replaces_what_a_reorg_took_back() {
         let set = ChainNullifiers::new(1);
-        set.record(0, 100, 110, vec![(105, vec![nf(1)]), (110, vec![nf(2)])]);
+        set.record(
+            0,
+            100,
+            110,
+            vec![
+                (105, HeightNullifiers::shielded(vec![nf(1)])),
+                (110, HeightNullifiers::shielded(vec![nf(2)])),
+            ],
+        );
         assert!(set.any_revealed(&[nf(2)], 110));
 
         // Blocks 101.. re-read after a reorg: 110 now holds a different
         // transaction, and 105 stays as it was.
-        set.record(0, 101, 111, vec![(105, vec![nf(1)]), (111, vec![nf(3)])]);
+        set.record(
+            0,
+            101,
+            111,
+            vec![
+                (105, HeightNullifiers::shielded(vec![nf(1)])),
+                (111, HeightNullifiers::shielded(vec![nf(3)])),
+            ],
+        );
         assert!(set.any_revealed(&[nf(1)], 111));
         assert!(
             !set.any_revealed(&[nf(2)], 111),
@@ -730,10 +987,90 @@ mod tests {
     }
 
     #[test]
+    fn a_re_read_drops_an_ironwood_nullifier_a_reorg_took_back() {
+        let set = ChainNullifiers::new(1);
+        set.record(
+            0,
+            100,
+            110,
+            vec![
+                (105, HeightNullifiers::ironwood(vec![nf(1)])),
+                (110, HeightNullifiers::ironwood(vec![nf(2)])),
+            ],
+        );
+        assert!(set.any_ironwood_revealed(&[nf(2)], 110));
+        assert!(!set.any_revealed(&[nf(2)], 110));
+
+        set.record(
+            0,
+            101,
+            111,
+            vec![
+                (105, HeightNullifiers::ironwood(vec![nf(1)])),
+                (111, HeightNullifiers::ironwood(vec![nf(3)])),
+            ],
+        );
+        assert!(set.any_ironwood_revealed(&[nf(1)], 111));
+        assert!(!set.any_ironwood_revealed(&[nf(2)], 111));
+        assert!(set.any_ironwood_revealed(&[nf(3)], 111));
+        assert!(!set.any_revealed(&[nf(1)], 111));
+    }
+
+    #[test]
+    fn a_reorg_removes_a_prefix_only_from_its_own_set() {
+        let set = ChainNullifiers::new(1);
+        // Height 100 ages out of `by_height`. Height 105 stays in the window
+        // and holds the same prefix in the other set.
+        set.record(
+            0,
+            90,
+            110,
+            vec![
+                (100, HeightNullifiers::shielded(vec![nf(1)])),
+                (105, HeightNullifiers::ironwood(vec![nf(1)])),
+            ],
+        );
+        assert!(set.any_revealed(&[nf(1)], 110));
+        assert!(set.any_ironwood_revealed(&[nf(1)], 110));
+        set.record(
+            0,
+            101,
+            111,
+            vec![(111, HeightNullifiers::shielded(vec![nf(3)]))],
+        );
+        assert!(set.any_revealed(&[nf(1)], 111));
+        assert!(!set.any_ironwood_revealed(&[nf(1)], 111));
+
+        let set = ChainNullifiers::new(1);
+        set.record(
+            0,
+            90,
+            110,
+            vec![
+                (100, HeightNullifiers::ironwood(vec![nf(2)])),
+                (105, HeightNullifiers::shielded(vec![nf(2)])),
+            ],
+        );
+        set.record(0, 101, 111, vec![]);
+        assert!(set.any_ironwood_revealed(&[nf(2)], 111));
+        assert!(!set.any_revealed(&[nf(2)], 111));
+    }
+
+    #[test]
     fn a_view_that_is_not_current_refuses_nothing() {
         let set = ChainNullifiers::new(2);
-        set.record(0, 100, 110, vec![(105, vec![nf(1)])]);
-        set.record(1, 100, 110, vec![(105, vec![nf(1)])]);
+        set.record(
+            0,
+            100,
+            110,
+            vec![(105, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        set.record(
+            1,
+            100,
+            110,
+            vec![(105, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         assert!(set.any_revealed(&[nf(1)], 110));
 
         // Behind the hub's tip by more than the reorg window.
@@ -742,14 +1079,24 @@ mod tests {
         // Its last read failed: it may hold a block a reorg took back.
         set.mark_stale(1);
         assert!(!set.any_revealed(&[nf(1)], 110));
-        set.record(1, 101, 110, vec![(105, vec![nf(1)])]);
+        set.record(
+            1,
+            101,
+            110,
+            vec![(105, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         assert!(set.any_revealed(&[nf(1)], 110));
     }
 
     #[test]
     fn a_tip_that_falls_past_the_reorg_window_makes_the_view_stale() {
         let set = ChainNullifiers::new(1);
-        set.record(0, 900, 1000, vec![(950, vec![nf(1)])]);
+        set.record(
+            0,
+            900,
+            1000,
+            vec![(950, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         assert!(set.any_revealed(&[nf(1)], 1000));
 
         // Inside the window a read replaces the blocks the indexer lost.
@@ -787,9 +1134,12 @@ mod tests {
                 nullifier
             })
             .collect();
-        assert!(set.record(0, 1, 1, vec![(1, flood)]), "reported once");
         assert!(
-            !set.record(0, 2, 2, vec![(2, vec![nf(1)])]),
+            set.record(0, 1, 1, vec![(1, HeightNullifiers::shielded(flood))]),
+            "reported once"
+        );
+        assert!(
+            !set.record(0, 2, 2, vec![(2, HeightNullifiers::shielded(vec![nf(1)]))]),
             "and only once"
         );
         let view = set.view(0).unwrap();
@@ -798,12 +1148,43 @@ mod tests {
             view.live.nullifiers.is_empty(),
             "the oversized block is refused whole"
         );
+        drop(view);
+
+        let set = ChainNullifiers::new(1);
+        let flood: Vec<[u8; 32]> = (0..=MAX_NULLIFIERS_PER_INDEXER as u32)
+            .map(|i| {
+                let mut nullifier = [0; 32];
+                nullifier[..4].copy_from_slice(&i.to_le_bytes());
+                nullifier
+            })
+            .collect();
+        assert!(
+            set.record(0, 1, 1, vec![(1, HeightNullifiers::ironwood(flood))]),
+            "reported once"
+        );
+        let view = set.view(0).unwrap();
+        assert!(view.live.full);
+        assert!(
+            view.live.ironwood.is_empty(),
+            "the ironwood flood is refused whole"
+        );
+        assert!(view.live.nullifiers.is_empty());
+        drop(view);
+        assert!(!set.any_ironwood_revealed(&[nf(1)], 1));
     }
 
     #[test]
     fn only_the_reorg_window_is_kept_by_height() {
         let set = ChainNullifiers::new(1);
-        set.record(0, 1, 1000, vec![(500, vec![nf(1)]), (995, vec![nf(2)])]);
+        set.record(
+            0,
+            1,
+            1000,
+            vec![
+                (500, HeightNullifiers::shielded(vec![nf(1)])),
+                (995, HeightNullifiers::shielded(vec![nf(2)])),
+            ],
+        );
         let view = set.view(0).unwrap();
         assert_eq!(
             view.by_height.keys().copied().collect::<Vec<_>>(),
@@ -844,9 +1225,24 @@ mod tests {
     #[test]
     fn a_full_view_abstains() {
         let set = ChainNullifiers::new(3);
-        set.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        set.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        set.record(2, 100, 101, vec![(101, vec![nf(1)])]);
+        set.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        set.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        set.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         set.view(0).unwrap().live.full = true;
         assert!(
             set.any_revealed(&[nf(1)], 101),
@@ -854,30 +1250,85 @@ mod tests {
         );
 
         let one_voter = ChainNullifiers::new(2);
-        one_voter.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        one_voter.record(1, 100, 101, vec![(101, vec![nf(1)])]);
+        one_voter.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        one_voter.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         one_voter.view(0).unwrap().live.full = true;
         assert!(!one_voter.any_revealed(&[nf(1)], 101));
 
         let missing = ChainNullifiers::new(3);
-        missing.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        missing.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        missing.record(2, 100, 101, vec![(101, vec![nf(2)])]);
+        missing.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        missing.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        missing.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(2)]))],
+        );
         missing.view(0).unwrap().live.full = true;
         assert!(!missing.any_revealed(&[nf(1)], 101));
 
         let stale = ChainNullifiers::new(3);
-        stale.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        stale.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        stale.record(2, 100, 101, vec![(101, vec![nf(1)])]);
+        stale.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        stale.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        stale.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         stale.view(0).unwrap().live.full = true;
         stale.mark_stale(1);
         assert!(!stale.any_revealed(&[nf(1)], 101));
 
         let one_stale = ChainNullifiers::new(3);
-        one_stale.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        one_stale.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        one_stale.record(2, 100, 101, vec![(101, vec![nf(1)])]);
+        one_stale.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        one_stale.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        one_stale.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         one_stale.mark_stale(0);
         assert!(
             one_stale.any_revealed(&[nf(1)], 101),
@@ -886,25 +1337,65 @@ mod tests {
         assert_eq!(one_stale.nullifier_check(101), NullifierCheck::On);
 
         let stale_and_missing = ChainNullifiers::new(3);
-        stale_and_missing.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        stale_and_missing.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        stale_and_missing.record(2, 100, 101, vec![(101, vec![nf(2)])]);
+        stale_and_missing.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        stale_and_missing.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        stale_and_missing.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(2)]))],
+        );
         stale_and_missing.mark_stale(0);
         assert!(!stale_and_missing.any_revealed(&[nf(1)], 101));
 
         let lone = ChainNullifiers::new(1);
-        lone.record(0, 100, 101, vec![(101, vec![nf(1)])]);
+        lone.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         lone.view(0).unwrap().live.full = true;
         assert!(!lone.any_revealed(&[nf(1)], 101));
 
         let only = ChainNullifiers::new(1);
-        only.record(0, 100, 101, vec![(101, vec![nf(1)])]);
+        only.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         assert!(only.any_revealed(&[nf(1)], 101));
 
         let two_full = ChainNullifiers::new(3);
-        two_full.record(0, 100, 101, vec![(101, vec![nf(1)])]);
-        two_full.record(1, 100, 101, vec![(101, vec![nf(1)])]);
-        two_full.record(2, 100, 101, vec![(101, vec![nf(1)])]);
+        two_full.record(
+            0,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        two_full.record(
+            1,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
+        two_full.record(
+            2,
+            100,
+            101,
+            vec![(101, HeightNullifiers::shielded(vec![nf(1)]))],
+        );
         two_full.view(0).unwrap().live.full = true;
         two_full.view(1).unwrap().live.full = true;
         assert!(!two_full.any_revealed(&[nf(1)], 101));

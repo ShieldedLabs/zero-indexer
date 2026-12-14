@@ -40,13 +40,19 @@ is a single-hub procedure, and failover is the wrong design.
   candidate that spends a note that a verified entry holds. The first entry
   holds the note until it leaves the queue and its flight ends, or until a
   burn releases it. The hub checks only a candidate whose proofs it verifies.
-- **Reads the Orchard and Sapling nullifiers** that each indexer reports mined
+- **Reads the Orchard, Ironwood, and Sapling nullifiers** that each indexer reports mined
   (`GetBlockRangeNullifiers`), from NU6.3 activation to the tip, then every
   30 seconds. On mainnet the first read takes about 15 s for Orchard alone.
-  Admission does not wait for it. The check is on when two or more views are
-  current and not full. With one indexer, its single view is sufficient. The
-  log shows `nullifier set synced`, or `nullifier check is off` with
-  `reason=quorum`.
+  The request now includes Ironwood, so a chunk can be larger. A body over the
+  4 MiB cap fails that call. The hub retries the same range without Ironwood.
+  If that retry also fails, the chunk halves, as it does today. Admission does
+  not wait for it. The check is on when two or more views are current and not
+  full. With one indexer, its single view is sufficient. The log shows
+  `nullifier set synced`, or `nullifier check is off` with `reason=quorum`.
+  Every configured indexer must honor `PoolType::Ironwood`. A 200 whose
+  `ironwood_actions` are empty disables the Ironwood refusal until that
+  indexer is upgraded. An RPC error on the Ironwood pool does not. It retries
+  Sapling and Orchard, and that view abstains for Ironwood only.
 - **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
   still verifies, so the hub needs the Sapling history. The binary carries the
   mainnet and testnet Sapling nullifiers from Sapling activation up to NU6.3.
@@ -75,7 +81,7 @@ Orchard must carry Halo2 proofs that verify, and one that touches Sapling must
 carry Groth16 proofs that verify. Both must carry signatures that verify when
 they have no transparent inputs. Thus each junk entry costs its sender a proof:
 about 2.6 core-seconds for the smallest Halo2 bundle. While its check is on, the
-hub refuses a copy of a mined Orchard or Sapling transaction. The
+hub refuses a copy of a mined Orchard, Ironwood, or Sapling transaction. The
 pinned set refuses a copy of a Sapling transaction mined before NU6.3 at all
 times. The hub also refuses a proof that it already published to a verdict.
 Anchors, fees and mempool double spends need chain state that the enclave does
@@ -92,7 +98,7 @@ that it cannot parse, in their own small lane.
 | `queue_full` | A lane, the byte budget, the entry cap or the lane's flush budget is full, or no proof-verification or HTTP admission slot is free. |
 | `tip_stale` | The hub does not trust its chain tip (see "Tip guard"). |
 | `draining` | The hub is shutting down. |
-| `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, every current view reports one of the transaction's Orchard or Sapling nullifiers mined, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
+| `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, every current view reports one of the transaction's Orchard, Ironwood, or Sapling nullifiers mined, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
 
 Over Nym, `draining` and `rejected` go on the wire as `queue_full`
 (`hub/src/wire.rs`). A Nym shim does not wait for the answer, so no refusal

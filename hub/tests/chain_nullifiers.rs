@@ -25,7 +25,7 @@ use zero_indexer_hub::spent::{encode_pinned, sync_from, sync_once, ChainNullifie
 use zero_indexer_proto::compact_formats::{
     CompactBlock, CompactOrchardAction, CompactSaplingSpend, CompactTx,
 };
-use zero_indexer_proto::service::{BlockRange, LightdInfo};
+use zero_indexer_proto::service::{BlockRange, LightdInfo, PoolType};
 
 const PROVEN_A: &[u8] = include_bytes!("fixtures/v6_proven_a.bin");
 const PROVEN_B: &[u8] = include_bytes!("fixtures/v6_proven_b.bin");
@@ -42,6 +42,8 @@ struct MockIndexer {
     addr: SocketAddr,
     /// Every `start..=end` it was asked for, in order.
     ranges: Arc<Mutex<Vec<(u64, u64)>>>,
+    /// Whether each entry of `ranges` asked for `PoolType::Ironwood`.
+    asked_ironwood: Arc<Mutex<Vec<bool>>>,
 }
 
 /// Nullifiers by height.
@@ -50,32 +52,43 @@ type Mined = BTreeMap<u64, Vec<[u8; 32]>>;
 /// An indexer at `TIP` whose chain carries `orchard` nullifiers at the given
 /// heights, and nothing else.
 async fn spawn_indexer(orchard: Mined) -> MockIndexer {
-    spawn_limited_indexer(orchard, Mined::new(), u64::MAX).await
+    spawn_limited_indexer(orchard, Mined::new(), u64::MAX, false).await
 }
 
 /// An indexer at `TIP` whose chain carries `sapling` spend nullifiers at the
 /// given heights, and nothing else.
 async fn spawn_sapling_indexer(sapling: Mined) -> MockIndexer {
-    spawn_limited_indexer(Mined::new(), sapling, u64::MAX).await
+    spawn_limited_indexer(Mined::new(), sapling, u64::MAX, false).await
 }
 
 /// As [`spawn_indexer`], with Sapling spends too, but a range wider than
 /// `max_blocks` fails, as a dense chunk past the body limit or the call budget
 /// does.
-async fn spawn_limited_indexer(orchard: Mined, sapling: Mined, max_blocks: u64) -> MockIndexer {
+async fn spawn_limited_indexer(
+    orchard: Mined,
+    sapling: Mined,
+    max_blocks: u64,
+    reject_ironwood: bool,
+) -> MockIndexer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let ranges = Arc::new(Mutex::new(Vec::new()));
-    let (orchard, seen) = (Arc::new((orchard, sapling)), ranges.clone());
+    let asked_ironwood = Arc::new(Mutex::new(Vec::new()));
+    let (orchard, seen, asked) = (
+        Arc::new((orchard, sapling)),
+        ranges.clone(),
+        asked_ironwood.clone(),
+    );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (orchard, seen) = (orchard.clone(), seen.clone());
+            let (orchard, seen, asked) = (orchard.clone(), seen.clone(), asked.clone());
             tokio::spawn(async move {
                 let _ = http2::Builder::new(TokioExecutor::new())
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |req: Request<Incoming>| {
-                            let (orchard, seen) = (orchard.clone(), seen.clone());
+                            let (orchard, seen, asked) =
+                                (orchard.clone(), seen.clone(), asked.clone());
                             async move {
                                 let path = req.uri().path().to_owned();
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -84,7 +97,13 @@ async fn spawn_limited_indexer(orchard: Mined, sapling: Mined, max_blocks: u64) 
                                     let range = BlockRange::decode(message).unwrap();
                                     let (start, end) =
                                         (range.start.unwrap().height, range.end.unwrap().height);
+                                    let wants_ironwood =
+                                        range.pool_types.contains(&(PoolType::Ironwood as i32));
                                     seen.lock().unwrap().push((start, end));
+                                    asked.lock().unwrap().push(wants_ironwood);
+                                    if reject_ironwood && wants_ironwood {
+                                        return Ok(grpc_status("12"));
+                                    }
                                     if end - start + 1 > max_blocks {
                                         return Ok(grpc_status("8"));
                                     }
@@ -106,7 +125,11 @@ async fn spawn_limited_indexer(orchard: Mined, sapling: Mined, max_blocks: u64) 
             });
         }
     });
-    MockIndexer { addr, ranges }
+    MockIndexer {
+        addr,
+        ranges,
+        asked_ironwood,
+    }
 }
 
 fn compact_block(height: u64, orchard: &Mined, sapling: &Mined) -> Vec<u8> {
@@ -206,6 +229,32 @@ async fn a_copy_of_a_transaction_every_indexer_reports_mined_is_refused() {
 }
 
 #[tokio::test]
+async fn an_indexer_that_rejects_the_ironwood_pool_still_refuses_a_mined_orchard_copy() {
+    let a = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), u64::MAX, true).await;
+    let b = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), u64::MAX, true).await;
+    let chain = ChainClient::new(vec![a.addr, b.addr], None).unwrap();
+    let revealed = Arc::new(ChainNullifiers::new(2));
+    let queue = Queue::watching(revealed.clone());
+
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 2);
+    assert_eq!(
+        admit(&queue, PROVEN_A),
+        Admission::Refused(Refusal::Rejected)
+    );
+    for indexer in [&a, &b] {
+        let ranges = indexer.ranges.lock().unwrap().clone();
+        let asked = indexer.asked_ironwood.lock().unwrap().clone();
+        assert!(
+            ranges
+                .windows(2)
+                .enumerate()
+                .any(|(i, pair)| { pair[0] == pair[1] && asked[i] && !asked[i + 1] }),
+            "a shielded-only retry of the same range"
+        );
+    }
+}
+
+#[tokio::test]
 async fn one_indexer_alone_blocks_nothing() {
     // It sees every migration the hub publishes, so one that lies could invent
     // a published migration's nullifier and block the wallet's resend.
@@ -254,7 +303,7 @@ fn mainnet_starts_where_the_proofs_do() {
 async fn a_chunk_too_dense_to_read_shrinks_until_it_passes() {
     // Every range over 1,500 blocks fails. The sync shrinks its chunk until its
     // reads pass, and reaches the tip.
-    let indexer = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), 1500).await;
+    let indexer = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), 1500, false).await;
     let chain = ChainClient::new(vec![indexer.addr], None).unwrap();
     let revealed = ChainNullifiers::new(1);
 
