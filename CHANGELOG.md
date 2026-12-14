@@ -27,11 +27,16 @@ changelog under `zero-indexer`.
 
 - The hub's indexer client limits its HTTP/2 receive windows (2 MiB for
   `GetBlockRangeNullifiers` and `GetTransaction`, 256 KiB for other calls) and
-  copies each DATA frame into one buffer as it arrives. Before, an indexer that answered in
-  1-byte frames made one call hold about 400 MiB.
+  copies each DATA frame into one buffer as it arrives. Before, an indexer that
+  answered in 1-byte frames made one call hold about 400 MiB.
 - The hub uses h2 0.4.21, which ends a connection that sends too many empty or
   small DATA frames (`ENHANCE_YOUR_CALM`). An operator sees this as a failed
   call to that indexer.
+- The shim's mixnet driver takes no new frame while the Nym SDK holds 48 or
+  more unsent packets on the lane that carries the shim's frames. Before, the
+  SDK's send buffer had no cap, and it grew while wallets sent faster than the
+  mixnet rate, until the enclave ran out of memory. This limits the shim's own
+  send buffer; a hostile hub can still delay frames through SDK lane priority.
 - The hub queue counts the batch in flight against its entry, lane and byte
   caps, as it already did for cost. Before, free transparent and unverified
   entries that the nodes did not judge came back over the caps at each flush,
