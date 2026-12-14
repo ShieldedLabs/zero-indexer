@@ -35,12 +35,14 @@ on:
       - "shim/**"
       - "vendor/**"
       - "proto/**"
+      - "wire/**"
   pull_request:
     paths:
       - ".github/workflows/zero-indexer-shim-reproduce.yml"
       - "shim/**"
       - "vendor/**"
       - "proto/**"
+      - "wire/**"
 
 concurrency:
   group: zero-indexer-shim-reproduce-${{ github.ref }}

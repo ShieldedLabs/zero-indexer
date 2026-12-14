@@ -127,7 +127,7 @@ jobs:
           TLC_TIMEOUT: '900'
 
   # Formatting drift, on the cheap runner and without waiting for a compile.
-  # `hub` and `shim` are separate workspaces, so each gets its own step.
+  # `hub`, `shim` and `wire` are separate workspaces, so each gets its own step.
   fmt:
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -144,6 +144,10 @@ jobs:
 
       - name: shim fmt
         working-directory: shim
+        run: cargo fmt --check
+
+      - name: wire fmt
+        working-directory: wire
         run: cargo fmt --check
 
   # Every dependency in both lockfiles has an audit or a recorded exemption in
@@ -207,6 +211,7 @@ jobs:
           workspaces: |
             hub
             shim
+            wire
 
       - name: hub clippy
         working-directory: hub
@@ -219,6 +224,11 @@ jobs:
         run: |
           cargo clippy --all-targets --locked -- -D warnings
           cargo clippy --all-targets --locked --all-features -- -D warnings
+
+      # The wire crate has no features, so one run covers it.
+      - name: wire clippy
+        working-directory: wire
+        run: cargo clippy --all-targets --locked -- -D warnings
 
   # The committed gRPC code in `proto/src` is what the generator
   # produces from `proto/proto`. The hub and shim compile the committed
@@ -264,14 +274,15 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      # `hub` and `shim` each declare their own `[workspace]`, so they are two
-      # separate build graphs with two separate target directories. Naming both
-      # is what makes the cache cover the second one.
+      # `hub`, `shim` and `wire` each have their own lockfile and target
+      # directory, so they are three separate build graphs. Naming all three is
+      # what makes the cache cover each one.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
             hub
             shim
+            wire
 
       - name: hub tests
         working-directory: hub
@@ -279,6 +290,10 @@ jobs:
 
       - name: shim tests
         working-directory: shim
+        run: cargo test --all-targets
+
+      - name: wire tests
+        working-directory: wire
         run: cargo test --all-targets
 
   # The mixnet driver is behind a feature, and a plain `cargo test` therefore
@@ -324,20 +339,21 @@ jobs:
         working-directory: shim
         run: cargo test --all-targets --features mixnet-driver
 
-  # Kani proof harnesses in the hub and the shim (`kani_proofs` modules). The
-  # shim's: decode_ack and decode_lookup_reply never panic, the ack
-  # round-trips, and the turnstile's cost check agrees with u128 sums. The
-  # hub's: the AckV1 and LookupV1 decoders and both nonce peeks never panic on
-  # any input up to 72 bytes, decode_submit never panics on any frame, and
-  # both small frames round-trip for every input; BatchParams::validate is Ok
-  # exactly when every check it documents holds; the tip_guard bounds never
+  # Kani proof harnesses in the wire crate, the hub and the shim
+  # (`kani_proofs` modules). The wire crate's: the AckV1 and LookupV1 decoders
+  # and both nonce peeks never panic on any input up to 72 bytes,
+  # decode_submit and decode_lookup_reply never panic on any frame, every
+  # refusal code and both small frames round-trip for every input. The
+  # shim's: the turnstile's cost check agrees with u128 sums. The hub's: a
+  # dispatched lookup that fails to decode still has a nonce;
+  # BatchParams::validate is Ok exactly when every check it documents holds; the tip_guard bounds never
   # panic or overflow for any clock value. The saturation sweep: flush_at,
   # survives_flush_at and the hold check agree with u64 sums except at the one
   # u32::MAX input each harness states, and the nullifier views' chunk and
   # currency checks agree with wide arithmetic. Harnesses that build a HashMap
   # stub RandomState::new, which needs `-Z stubbing`. About nine minutes of
-  # proving, most of it the shim's decode_lookup_reply and the hub's
-  # decode_submit; the rest is installing Kani and compiling the hub. It runs
+  # proving, most of it decode_lookup_reply and decode_submit in the wire
+  # crate; the rest is installing Kani and compiling the hub. It runs
   # code fetched at run time (cargo install), so it gets a read-only token and
   # a pinned checkout. Kani is pinned to the version the harnesses were
   # written against.
@@ -392,4 +408,9 @@ jobs:
       # The shim needs no LFS objects and no stubs.
       - name: Kani proofs (shim)
         working-directory: shim
+        run: cargo kani --lib
+
+      # The wire crate needs no LFS objects and no stubs.
+      - name: Kani proofs (wire)
+        working-directory: wire
         run: cargo kani --lib
