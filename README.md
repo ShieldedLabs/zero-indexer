@@ -151,10 +151,10 @@ In the diagram at the top, the green boxes are attested enclaves. Before the hub
 The shim, `zero-indexer-shim`, decides where a `SendTransaction` goes by the pools it touches. It ignores amounts and destinations:
 
 ```text
-divert(tx) := is_orchard_touching(tx) || is_sapling_touching(tx) || is_transparent_only_spend(tx)
+divert(tx) := is_orchard_touching(tx) || is_divertible_sapling(tx) || is_divertible_transparent(tx)
 ```
 
-A Sapling transaction too large for its hub lane in one flush passes through (`is_divertible_sapling` in `shim/src/classify.rs`). Such a transaction is distinct on chain, so a batch hides little of it. From NU8 a post-quantum input (ZIP 273) counts as a transparent input, and a transparent-only spend too large for the hub frame passes through too (`is_divertible_transparent`), because the hub client could never send it.
+`is_divertible_sapling` is Sapling data that fits its hub lane in one flush, and `is_divertible_transparent` is a spend with transparent parts only that fits the hub frame (both in `shim/src/classify.rs`). A Sapling transaction too large for its lane passes through. Such a transaction is distinct on chain, so a batch hides little of it. From NU8 a post-quantum input (ZIP 273) counts as a transparent input, and a transparent-only spend too large for the hub frame passes through too (`is_divertible_transparent`), because the hub client could never send it.
 
 Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
 
