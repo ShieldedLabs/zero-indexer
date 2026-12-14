@@ -115,16 +115,21 @@ const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 /// `GetBlockRangeNullifiers`, and `GetTransaction` for a mined transaction of
 /// up to 2 MB.
 ///
-/// An indexer sends one DATA frame per block, about 84 bytes for a block with
-/// no shielded spend. h2 charges each unread frame under 256 bytes
-/// `256 - len` against half this window, and ends the connection when that
-/// is spent. 2 MiB holds a whole chunk of `SYNC_CHUNK_BLOCKS` such frames
+/// For `GetBlockRangeNullifiers`, an indexer sends one DATA frame per block,
+/// about 84 bytes for a block with no shielded spend. h2 charges each unread
+/// frame under 256 bytes `256 - len` against half this window, and ends the
+/// connection when that is spent. 2 MiB holds a whole chunk of `SYNC_CHUNK_BLOCKS` such frames
 /// unread (860 000 of 1 048 576).
 ///
 /// It also carries a reply of [`MAX_INDEXER_RESPONSE_BYTES`] in two windows, so
 /// TCP slow start sets the round trips of a large read, and the window adds
 /// few. A 2 MB read still needs about 10 of them with the handshakes, so a
 /// round-trip time near 1 s reaches [`RPC_TIMEOUT`] at any window.
+///
+/// Lookups run many at a time, and this window lets a hostile indexer hold
+/// about 3 MiB per call in 1-byte frames. A full reply of
+/// [`MAX_INDEXER_RESPONSE_BYTES`] costs about 8 MiB (the body and its copy) at
+/// any window, so the window does not set the worst case.
 const LARGE_REPLY_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
 
 /// gRPC NOT_FOUND. The one status a transaction lookup treats as "the indexer
@@ -605,13 +610,19 @@ where
     // whole buffer alive: an indexer that sends 1-byte frames would make each
     // byte of the body cost a read buffer of hub memory.
     let mut incoming = response.into_body();
-    let mut buffer = BytesMut::new();
+    let mut buffer: Vec<u8> = Vec::new();
     let mut trailers = None;
     while let Some(frame) = incoming.frame().await {
         match frame?.into_data() {
             Ok(data) => {
-                if buffer.len().saturating_add(data.len()) > MAX_INDEXER_RESPONSE_BYTES {
+                let needed = buffer.len().saturating_add(data.len());
+                if needed > MAX_INDEXER_RESPONSE_BYTES {
                     return Err("indexer response exceeded the size limit".into());
+                }
+                // Double the buffer, but never past the limit.
+                if needed > buffer.capacity() {
+                    let target = (2 * buffer.capacity()).clamp(needed, MAX_INDEXER_RESPONSE_BYTES);
+                    buffer.reserve_exact(target - buffer.len());
                 }
                 buffer.extend_from_slice(&data);
             }
@@ -622,7 +633,7 @@ where
             }
         }
     }
-    let body = buffer.freeze();
+    let body = Bytes::from(buffer);
 
     let status = trailers
         .as_ref()

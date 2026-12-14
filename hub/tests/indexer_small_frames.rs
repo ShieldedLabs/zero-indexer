@@ -215,8 +215,12 @@ const BROADCAST_PEAK: usize = 3 << 19;
 const LARGE_REPLY_PEAK: usize = 8 << 20;
 
 /// The same for a 100-byte reply on the larger window: the window itself is
-/// not reserved.
+/// not reserved. Measured: 57 KiB.
 const SMALL_REPLY_PEAK: usize = 256 << 10;
+
+/// The same for a reply of the 4 MiB limit, which the lookup copies once.
+/// Measured: 8.1 MiB, or 12.1 MiB if the buffer may grow past the limit.
+const FULL_REPLY_PEAK: usize = 10 << 20;
 
 /// One test, because the allocation counter is shared by the whole process.
 #[tokio::test]
@@ -279,6 +283,20 @@ async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
         assert!(!reason.contains("call budget"), "{chunk}: {reason}");
         assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
     }
+
+    // A reply of exactly the limit. Doubling from 16,383 bytes lands just below
+    // it, so the last frame makes the buffer grow once more.
+    let full = framed(&RawTransaction {
+        data: vec![7; (4 << 20) - 10].into(),
+        height: 0,
+    });
+    assert_eq!(full.len(), 4 << 20);
+    let (found, over) = peak_of(full, 16_383, async |chain, _| {
+        chain.get_transaction(&[0; 32]).await
+    })
+    .await;
+    assert!(matches!(found, Ok(TxLookup::Found { .. })));
+    assert!(over < FULL_REPLY_PEAK, "full: {} KiB", over >> 10);
 
     // A mined transaction of the largest size, then the same hostile frames.
     let transaction = framed(&RawTransaction {
