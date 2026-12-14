@@ -89,7 +89,7 @@ struct Params {
 fn transparent(
     input: bool,
     outputs: &[u64],
-) -> Option<zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized>> {
+) -> Option<zcash_transparent::bundle::Bundle<zcash_transparent::bundle::Authorized, Zatoshis>> {
     use zcash_transparent::bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut};
     let mut p2pkh = vec![0x76, 0xa9, 0x14];
     p2pkh.extend_from_slice(&[9; 20]);
@@ -112,11 +112,7 @@ fn transparent(
             )
         })
         .collect::<Vec<_>>();
-    (!vin.is_empty() || !vout.is_empty()).then_some(Bundle {
-        vin,
-        vout,
-        authorization: Authorized,
-    })
+    (!vin.is_empty() || !vout.is_empty()).then(|| Bundle::from_legacy_parts(vin, vout, Authorized))
 }
 
 /// The bytes of one transaction. `v5` selects the V5 format, which has no
@@ -141,6 +137,7 @@ fn tx_bytes(
             sapling,
             None,
         )
+        .expect("a V5 transaction balances")
     } else {
         TransactionData::<Authorized>::from_parts_v6(
             BranchId::Nu6_3,
@@ -166,9 +163,15 @@ fn sighash(bytes: &[u8]) -> [u8; 32] {
     let nu = tx
         .network_upgrade()
         .expect("V5 and V6 carry their branch id");
-    tx.sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
-        .expect("no transparent inputs, so no prevouts are needed")
-        .0
+    tx.sighash(
+        nu,
+        HashType::ALL,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        None,
+    )
+    .expect("no transparent inputs, so no prevouts are needed")
+    .0
 }
 
 /// A Sapling key and its default address.

@@ -136,7 +136,7 @@ The shim has no network or height setting, so the rule applies on every chain.
 On a regtest chain before NU7, a shim with a hub refuses a V4 spend that the
 chain can still mine.
 
-**Unknown consensus branch.** A V5 or V6 transaction on a consensus branch that
+**Unknown consensus branch.** A V5, V6 or V7 transaction on a consensus branch that
 this build does not know does not parse. With a hub, the shim refuses it with a
 `SendResponse` error, and neither the hub nor the operator gets it. To a shim
 built before a network upgrade, every transaction on the new branch looks like
@@ -397,7 +397,7 @@ The fixtures in `tests/fixtures/`:
 
 ## Notes for whoever picks this up
 
-- `zebra-chain` is an exact-version crates.io pin (`=15.0.0`), fixed by the
+- `zebra-chain` is an exact-version crates.io pin (`=19.0.0`), fixed by the
   `Cargo.lock` checksums.
 - The gRPC types come from `../proto` (`zero-indexer-proto`), a path crate with
   committed generated code and no build script. See `../proto/README.md`.

@@ -20,13 +20,16 @@
 //! * [`Lane::Transparent`]: a transparent-only spend, the shape of a TEX
 //!   payment's second leg, which the shim diverts and which carries no proof.
 //!   The queue promotes one into the proven lane when its parent is held there.
+//!   A post-quantum (PQ) input (ZIP 273) is a transparent input, and the hub
+//!   verifies no signature in this lane, Bonsai or ECDSA: a Bonsai signature
+//!   commits to the spent coin, which only the chain knows. A V7 transaction
+//!   states its fee (ZIP 248), so this lane gets the ZIP 317 fee check for V7.
 //! * [`Lane::Unverified`]: everything the hub cannot price. Bytes that do not
 //!   parse (REVIEW #5 still queues them), a transaction from a circuit era this
 //!   build has no key for, Sapling outputs with no spend and no Halo2 bundle,
-//!   an Orchard or Sapling transaction with transparent inputs
-//!   (ZIP 244 commits its shielded sighash to every prevout's amount and
-//!   script, which only the chain knows), and a class an honest shim never
-//!   sends.
+//!   an Orchard or Sapling transaction with transparent inputs, legacy or PQ
+//!   (ZIP 244 and ZIP 248 commit its shielded sighash to every spent coin,
+//!   which only the chain knows), and a class an honest shim never sends.
 //!
 //! The anchor is the one public input left unchecked: whether the tree root the
 //! proof names is a root the chain ever had. That needs chain state and stays the
@@ -62,15 +65,16 @@ use sapling_crypto::circuit::{
     OutputParameters, OutputVerifyingKey, SpendParameters, SpendVerifyingKey,
 };
 use sha2::{Digest, Sha256};
-use zcash_protocol::value::ZatBalance;
+use zcash_protocol::value::{BalanceError, ZatBalance};
+use zebra_chain::amount::{Amount, NonNegative};
 use zebra_chain::parameters::NetworkUpgrade;
 use zebra_chain::serialization::ZcashDeserialize;
-use zebra_chain::transaction::{zip317, HashType, Transaction, UnminedTx};
-use zebra_chain::transparent::OutPoint;
+use zebra_chain::transaction::{zip317, HashType, SigHash, SigHasher, Transaction, UnminedTx};
+use zebra_chain::transparent::{OutPoint, Utxo};
 
 /// The verifying key for the NU6.3 Action circuit, which every Orchard and
 /// Ironwood bundle from NU6.3 onward commits to (`zebra-consensus`'s
-/// `orchard_v6_verifier`).
+/// `orchard_v6_verifier`). NU8 keeps it, for V5, V6 and V7 bundles alike.
 ///
 /// About 0.8 s to build on four cores and deterministic, so it has no bearing on
 /// attestation. `main` forces it before the listeners open, so no submission
@@ -107,12 +111,21 @@ pub enum Lane {
 type OrchardBundle = orchard::bundle::Bundle<orchard::bundle::Authorized, ZatBalance>;
 type SaplingBundle = sapling_crypto::Bundle<sapling_crypto::bundle::Authorized, ZatBalance>;
 
-/// The bundles of a [`Lane::Proven`] candidate, held until [`Inspected::verify`].
+/// The signature messages of one bundle: one per Orchard or Ironwood action,
+/// or per Sapling spend, in order, and one for the binding signature. Before
+/// V7 every one is the transaction's shared sighash; a V7 transaction
+/// (ZIP 248) gives each its own.
+struct Messages {
+    each: Vec<[u8; 32]>,
+    binding: [u8; 32],
+}
+
+/// The bundles of a [`Lane::Proven`] candidate, with their signature
+/// messages, held until [`Inspected::verify`].
 struct Pending {
-    orchard: Option<OrchardBundle>,
-    ironwood: Option<OrchardBundle>,
-    sapling: Option<SaplingBundle>,
-    sighash: [u8; 32],
+    orchard: Option<(OrchardBundle, Messages)>,
+    ironwood: Option<(OrchardBundle, Messages)>,
+    sapling: Option<(SaplingBundle, Messages)>,
 }
 
 /// One submission, read.
@@ -137,16 +150,20 @@ pub struct Inspected {
     /// The Sapling bundle's spend nullifiers, for a [`Lane::Proven`] candidate
     /// only. Empty when the transaction has no Sapling spend.
     pub sapling_nullifiers: Vec<[u8; 32]>,
-    /// The outpoints a [`Lane::Transparent`] spend consumes.
+    /// The outpoints a [`Lane::Transparent`] spend consumes, legacy inputs
+    /// first, then PQ inputs.
     pub spends: Vec<OutPoint>,
-    /// How many transparent outputs the transaction has: how many second legs
-    /// it could fund.
+    /// How many transparent outputs the transaction has, legacy and PQ: how
+    /// many second legs it could fund. ZIP 248 numbers PQ output `j` as
+    /// `tx_out_count + j`, so every index below this is an output.
     pub transparent_outputs: usize,
     /// The ZIP 218 shielded cost: Sapling spends and outputs, Orchard and
     /// Ironwood actions, and two per JoinSplit. 0 when the bytes do not parse.
     pub shielded_cost: u32,
-    /// `true` when a [`Lane::Proven`] candidate fails `zebra-chain`'s ZIP 317
-    /// mempool fee checks. Checked before proof verification.
+    /// `true` when a [`Lane::Proven`] candidate, or a V7 [`Lane::Transparent`]
+    /// spend, fails `zebra-chain`'s ZIP 317 mempool fee checks. Checked before
+    /// proof verification. A transparent spend before V7 is never underpaid
+    /// here: its fee needs the prevouts.
     pub underpaid: bool,
     pending: Option<Pending>,
 }
@@ -178,15 +195,18 @@ impl Inspected {
         // signature costs 0.4 ms, and both bundles share the proof batch's
         // final multi-exponentiation. An empty batch is valid.
         let mut batch = BatchValidator::new(&VERIFYING_KEY);
-        for bundle in pending.orchard.iter().chain(&pending.ironwood) {
-            if batch.add_bundle(bundle, pending.sighash).is_err() {
+        for (bundle, messages) in pending.orchard.iter().chain(&pending.ironwood) {
+            if batch
+                .add_bundle_with_sighashes(bundle, &messages.each, messages.binding)
+                .is_err()
+            {
                 return false;
             }
         }
         if !batch.validate(rand010::rng()) {
             return false;
         }
-        let Some(sapling) = &pending.sapling else {
+        let Some((sapling, messages)) = &pending.sapling else {
             return true;
         };
         // A key that failed to load verifies nothing.
@@ -196,7 +216,7 @@ impl Inspected {
         // A present bundle has one or more descriptions, so this always queues
         // its binding signature and the Groth16 batch has work.
         let mut batch = sapling_crypto::BatchValidator::new();
-        batch.check_bundle(sapling.clone(), pending.sighash)
+        batch.check_bundle_with_sighashes(sapling.clone(), &messages.each, messages.binding)
             && batch.validate(spend_vk, output_vk, rand010::rng())
     }
 }
@@ -238,7 +258,8 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         .expiry_height()
         .map(|height| height.0)
         .filter(|height| *height != 0);
-    inspected.transparent_outputs = tx.outputs().len();
+    // `outputs()` counts legacy outputs only.
+    inspected.transparent_outputs = tx.outputs().len().saturating_add(tx.pq_output_count());
     inspected.shielded_cost = shielded_cost(&tx);
 
     if tx.has_orchard_shielded_data() || tx.has_sapling_shielded_data() {
@@ -247,25 +268,30 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
                 .orchard
                 .iter()
                 .chain(&pending.ironwood)
-                .map(bundle_key)
-                .chain(pending.sapling.iter().flat_map(sapling_description_keys))
+                .map(|(bundle, _)| bundle_key(bundle))
+                .chain(
+                    pending
+                        .sapling
+                        .iter()
+                        .flat_map(|(bundle, _)| sapling_description_keys(bundle)),
+                )
                 .collect();
             inspected.orchard_nullifiers = pending
                 .orchard
                 .iter()
-                .flat_map(|bundle| bundle.actions().iter())
+                .flat_map(|(bundle, _)| bundle.actions().iter())
                 .map(|action| action.nullifier().to_bytes())
                 .collect();
             inspected.ironwood_nullifiers = pending
                 .ironwood
                 .iter()
-                .flat_map(|bundle| bundle.actions().iter())
+                .flat_map(|(bundle, _)| bundle.actions().iter())
                 .map(|action| action.nullifier().to_bytes())
                 .collect();
             inspected.sapling_nullifiers = pending
                 .sapling
                 .iter()
-                .flat_map(|bundle| bundle.shielded_spends())
+                .flat_map(|(bundle, _)| bundle.shielded_spends())
                 .map(|spend| spend.nullifier().0)
                 .collect();
             inspected.lane = Lane::Proven;
@@ -275,6 +301,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     } else if is_transparent_only_spend(&tx) {
         inspected.lane = Lane::Transparent;
         inspected.spends = tx.spent_outpoints().collect();
+        inspected.underpaid = transparent_underpaid(tx, tx_bytes);
     }
     inspected
 }
@@ -298,24 +325,27 @@ fn prove_candidate(tx: &Transaction) -> Option<Pending> {
         // Before NU6.3: other circuits, which this build has no key for.
         Genesis | BeforeOverwinter | Overwinter | Sapling | Blossom | Heartwood | Canopy | Nu5
         | Nu6 | Nu6_1 | Nu6_2 => return None,
-        // The NU6.3 circuit, which `VERIFYING_KEY` is built for.
-        Nu6_3 | Nu7 => {}
+        // The NU6.3 circuit, which `VERIFYING_KEY` is built for. NU8 keeps it
+        // (`zebra-consensus` 23 binds `Nu6_3 | Nu7 | Nu8` to one verifier).
+        Nu6_3 | Nu7 | Nu8 => {}
         #[cfg(zcash_unstable = "zfuture")]
         ZFuture => {}
     }
-    // A transparent input commits the shielded sighash to its prevout, which
-    // only the chain knows. Without the sighash nothing binds the proofs to
+    // A transparent input commits the shielded sighash to the coin it spends,
+    // which only the chain knows: a legacy prevout under ZIP 244, and a PQ coin
+    // under ZIP 248 (S.4b). Without the sighash nothing binds the proofs to
     // this transaction, so such a transaction gets no proven slot.
-    if !tx.inputs().is_empty() {
+    // `has_transparent_inputs` counts PQ inputs; `inputs()` does not.
+    if tx.has_transparent_inputs() {
         return None;
     }
-    let sighasher = tx.sighasher(nu, Arc::new(Vec::new())).ok()?;
-    let sighash = sighasher.sighash(HashType::ALL, None).0;
-    let pending = Pending {
-        orchard: sighasher.orchard_bundle(),
-        ironwood: sighasher.ironwood_bundle(),
-        sapling: sighasher.sapling_bundle(),
-        sighash,
+    let sighasher = tx
+        .sighasher(nu, Arc::new(Vec::new()), Arc::new(Vec::new()))
+        .ok()?;
+    let pending = if tx.version() >= 7 {
+        v7_pending(&sighasher)?
+    } else {
+        shared_pending(&sighasher)
     };
     // An output-only Sapling proof needs no note, so it is the cheapest proof
     // to make: it buys a proven slot only next to a Halo2 bundle.
@@ -323,22 +353,117 @@ fn prove_candidate(tx: &Transaction) -> Option<Pending> {
     let sapling_spends = pending
         .sapling
         .as_ref()
-        .is_some_and(|bundle| !bundle.shielded_spends().is_empty());
+        .is_some_and(|(bundle, _)| !bundle.shielded_spends().is_empty());
     (halo2 || sapling_spends).then_some(pending)
 }
 
-/// Whether a [`Lane::Proven`] candidate (which has no transparent inputs)
-/// passes `zebra-chain`'s ZIP 317 mempool fee checks.
+/// The bundles of a V5 or V6 transaction, whose signatures all sign the one
+/// shared sighash.
+fn shared_pending(sighasher: &SigHasher) -> Pending {
+    let sighash = sighasher.sighash(HashType::ALL, None).0;
+    let messages = |n: usize| Messages {
+        each: vec![sighash; n],
+        binding: sighash,
+    };
+    Pending {
+        orchard: sighasher.orchard_bundle().map(|bundle| {
+            let n = bundle.actions().len();
+            (bundle, messages(n))
+        }),
+        ironwood: sighasher.ironwood_bundle().map(|bundle| {
+            let n = bundle.actions().len();
+            (bundle, messages(n))
+        }),
+        sapling: sighasher.sapling_bundle().map(|bundle| {
+            let n = bundle.shielded_spends().len();
+            (bundle, messages(n))
+        }),
+    }
+}
+
+/// The bundles of a V7 transaction (ZIP 248), each signature with its own
+/// sighash. A V7 transaction has no shared sighash, and `zebra-chain` panics
+/// when asked for one, so this never asks. `None` when a bundle comes without
+/// its sighashes, which `zebra-chain` 19 never does for V7: the transaction
+/// then gets no proven slot rather than a bundle with unchecked signatures.
+fn v7_pending(sighasher: &SigHasher) -> Option<Pending> {
+    fn pair<B>(
+        bundle: Option<B>,
+        sighashes: Option<(Vec<SigHash>, SigHash)>,
+    ) -> Option<Option<(B, Messages)>> {
+        match (bundle, sighashes) {
+            (None, _) => Some(None),
+            (Some(_), None) => None,
+            (Some(bundle), Some((each, binding))) => Some(Some((
+                bundle,
+                Messages {
+                    each: each.into_iter().map(|sighash| sighash.0).collect(),
+                    binding: binding.0,
+                },
+            ))),
+        }
+    }
+    Some(Pending {
+        orchard: pair(sighasher.orchard_bundle(), sighasher.v7_orchard_sighashes())?,
+        ironwood: pair(
+            sighasher.ironwood_bundle(),
+            sighasher.v7_ironwood_sighashes(),
+        )?,
+        sapling: pair(sighasher.sapling_bundle(), sighasher.v7_sapling_sighashes())?,
+    })
+}
+
+/// Whether a [`Lane::Proven`] candidate (which has no transparent inputs,
+/// legacy or PQ) passes `zebra-chain`'s ZIP 317 mempool fee checks. From NU8
+/// these are Revision 3.
 fn passes_zip317(tx: Transaction, tx_bytes_len: usize) -> bool {
-    let Ok(vb) = tx.value_balance(&HashMap::new()) else {
+    // `value_balance` panics on an input whose coin the map lacks; the caller
+    // has checked that there is none.
+    let Ok(vb) = tx.value_balance(&HashMap::<OutPoint, Utxo>::new()) else {
         return false;
     };
     let Ok(miner_fee) = vb.remaining_transaction_value() else {
         return false;
     };
+    fee_passes_zip317(tx, miner_fee, tx_bytes_len)
+}
+
+/// `zebra-chain`'s ZIP 317 mempool checks for `tx` paying `miner_fee`.
+fn fee_passes_zip317(tx: Transaction, miner_fee: Amount<NonNegative>, tx_bytes_len: usize) -> bool {
     let unmined = UnminedTx::from(Arc::new(tx));
     let unpaid = zip317::unpaid_actions(&unmined, miner_fee);
     zip317::mempool_checks(unpaid, miner_fee, tx_bytes_len).is_ok()
+}
+
+/// Whether a [`Lane::Transparent`] spend fails ZIP 317 on the fee it states.
+///
+/// Only a V7 transaction states its fee (ZIP 248's fee bundle); an earlier
+/// one's fee needs its prevouts, so it is never underpaid here. The stated fee
+/// is unchecked until the transaction is mined, so this refuses an honest
+/// underpayment, which the node would refuse anyway, and an attacker can still
+/// state any fee. A Bonsai input costs 50 logical actions under Revision 3.
+fn transparent_underpaid(tx: Transaction, tx_bytes: &[u8]) -> bool {
+    use zcash_primitives::transaction::Transaction as RawTx;
+    use zcash_protocol::consensus::BranchId;
+
+    if tx.version() < 7 {
+        return false;
+    }
+    // The branch id argument only matters for V4 and older; a V7 header names
+    // its own. This parse already succeeded once, through `zebra-chain`.
+    let Ok(raw) = RawTx::read(tx_bytes, BranchId::Nu8) else {
+        return true;
+    };
+    let fee = match raw.fee_paid(|_| Ok::<_, BalanceError>(None)) {
+        Ok(Some(fee)) => fee,
+        // A V7 coinbase states no fee, and is not a spend; a positive fee
+        // delta is invalid.
+        Ok(None) | Err(_) => return true,
+    };
+    let Ok(miner_fee) = Amount::<NonNegative>::try_from(u64::from(fee)) else {
+        return true;
+    };
+    !fee_passes_zip317(tx, miner_fee, tx_bytes.len())
 }
 
 /// The hash of one bundle's proof inputs. Equal keys mean the same proof; a
@@ -403,8 +528,10 @@ fn shielded_cost(tx: &Transaction) -> u32 {
         .saturating_add(count(tx.joinsplit_count()).saturating_mul(2))
 }
 
-/// The shim's second arm, verbatim: the transaction spends a transparent output
-/// and has transparent parts only.
+/// The shape of the shim's second arm: the transaction spends a transparent
+/// output, legacy or PQ (`spent_outpoints` reads both), and has transparent
+/// parts only. The shim also lets one that does not fit its hub frame pass
+/// through; the queue refuses such bytes as too large.
 fn is_transparent_only_spend(tx: &Transaction) -> bool {
     tx.spent_outpoints().next().is_some()
         && tx.joinsplit_count() == 0
@@ -422,6 +549,11 @@ pub(crate) mod tests {
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
     const PROVEN_A_BAD_SIG: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_bad_sig.bin");
     const PROVEN_B: &[u8] = include_bytes!("../tests/fixtures/v6_proven_b.bin");
+    // A V7 migration (ZIP 248) with a P2PKH and a PQ output, and the same
+    // bundles signed over one shared sighash.
+    const V7_PROVEN_A: &[u8] = include_bytes!("../tests/fixtures/v7_proven_a.bin");
+    const V7_PROVEN_A_SHARED_SIG: &[u8] =
+        include_bytes!("../tests/fixtures/v7_proven_a_shared_sig.bin");
     // The shim's fixtures parse, and their proofs are zero-filled.
     const ZERO_PROOF: &[u8] = include_bytes!("../../shim/tests/fixtures/v6_migration.bin");
     const IRONWOOD_ONLY: &[u8] = include_bytes!("../../shim/tests/fixtures/v6_ironwood_only.bin");
@@ -700,6 +832,203 @@ pub(crate) mod tests {
         assert!(!transparent.needs_proof() && transparent.verify());
     }
 
+    #[test]
+    fn a_v7_migration_verifies_with_a_sighash_per_signature() {
+        let inspected = inspect(V7_PROVEN_A);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(inspected.bundle_keys.len(), 2);
+        assert_eq!(inspected.orchard_nullifiers.len(), 2);
+        assert!(!inspected.underpaid, "it states a 10 000 zat fee");
+        assert!(inspected.verify());
+    }
+
+    #[test]
+    fn pq_outputs_count_as_transparent_outputs() {
+        // `outputs()` counts the legacy output only. PQ outputs alone keep a
+        // shielded transaction in the proven lane: they spend nothing.
+        let tx = Transaction::zcash_deserialize(V7_PROVEN_A).unwrap();
+        assert_eq!((tx.outputs().len(), tx.pq_output_count()), (1, 1));
+        assert_eq!(inspect(V7_PROVEN_A).transparent_outputs, 2);
+    }
+
+    #[test]
+    fn a_v7_bundle_signed_over_one_shared_sighash_fails() {
+        // The V5 and V6 convention: every signature over one digest. V7 gives
+        // each action its own, and the binding signature its own.
+        let inspected = inspect(V7_PROVEN_A_SHARED_SIG);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert_eq!(inspected.bundle_keys, inspect(V7_PROVEN_A).bundle_keys);
+        assert!(!inspected.verify());
+    }
+
+    /// The PQ input script of a single-key Bonsai spend is about this long
+    /// (ZIP 273's worked example is 7 903 bytes for the whole input).
+    const BONSAI_SCRIPT_BYTES: usize = 7_800;
+
+    /// `tx` as a V7 transaction on the NU8 branch with one more PQ input
+    /// (ZIP 273) of 1 000 zat, its other parts untouched. The fee is what the
+    /// balances leave. `tx` must have no legacy transparent inputs.
+    fn with_pq_input(tx: &[u8]) -> Vec<u8> {
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{pq, Authorized, Bundle, OutPoint};
+
+        let tx = RawTx::read(tx, BranchId::Nu8)
+            .expect("a fixture parses")
+            .into_data();
+        let (vin, vout, mut pq_vin, pq_vout) = tx
+            .transparent_bundle()
+            .map(|bundle| {
+                (
+                    bundle.vin().to_vec(),
+                    bundle.vout().to_vec(),
+                    bundle.pq_inputs().to_vec(),
+                    bundle.pq_outputs().to_vec(),
+                )
+            })
+            .unwrap_or_default();
+        assert!(vin.is_empty(), "no legacy inputs, whose values are unknown");
+        pq_vin.push(
+            pq::Input::new(
+                OutPoint::new([1; 32], 0),
+                zebra_chain::transparent::Script::new(&[0x51; BONSAI_SCRIPT_BYTES]).into(),
+                u32::MAX,
+            )
+            .expect("not the null outpoint"),
+        );
+        let out: i64 = vout
+            .iter()
+            .map(|o| i64::try_from(u64::from(o.value())).unwrap())
+            .chain(
+                pq_vout
+                    .iter()
+                    .map(|o| i64::try_from(u64::from(o.value())).unwrap()),
+            )
+            .sum();
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v7_balanced(
+            BranchId::Nu8,
+            0,
+            tx.expiry_height(),
+            ZatBalance::from_i64(1_000 - out).unwrap(),
+            |_| Some(Zatoshis::const_from_u64(1_000)),
+            Zatoshis::ZERO,
+            Some(Bundle::from_parts(vin, vout, pq_vin, pq_vout, Authorized)),
+            tx.sapling_bundle().cloned(),
+            tx.orchard_bundle().cloned(),
+            tx.ironwood_bundle().cloned(),
+        )
+        .expect("the V7 transaction balances")
+        .freeze()
+        .expect("a V7 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn a_pq_input_keeps_a_shielded_transaction_out_of_the_proven_lane() {
+        // ZIP 248 commits every V7 sighash to the spent PQ coins, which only
+        // the chain knows. `inputs()` is empty here: only PQ inputs.
+        for bytes in [V7_PROVEN_A, V5_SAPLING_TO_SAPLING, SAPLING_TO_IRONWOOD] {
+            let bytes = with_pq_input(bytes);
+            let tx = Transaction::zcash_deserialize(&bytes[..]).unwrap();
+            assert!(tx.inputs().is_empty() && tx.has_transparent_inputs());
+            let inspected = inspect(&bytes);
+            assert_eq!(inspected.lane, Lane::Unverified);
+            assert!(inspected.bundle_keys.is_empty());
+            assert!(!inspected.needs_proof());
+        }
+    }
+
+    /// A transparent-only V7 spend of one PQ coin of 1 000 000 zat, to one
+    /// P2PKH output, stating `fee`.
+    fn v7_pq_spend(fee: u64) -> Vec<u8> {
+        use zcash_primitives::transaction::TransactionData;
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{pq, Authorized, Bundle, OutPoint, TxOut};
+
+        let input = pq::Input::new(
+            OutPoint::new([2; 32], 3),
+            zebra_chain::transparent::Script::new(&[0x51; BONSAI_SCRIPT_BYTES]).into(),
+            u32::MAX,
+        )
+        .expect("not the null outpoint");
+        let output = TxOut::new(
+            Zatoshis::from_u64(1_000_000 - fee).unwrap(),
+            zebra_chain::transparent::Script::new(&[0x51]).into(),
+        );
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            0,
+            BlockHeight::from_u32(0),
+            ZatBalance::from_i64(i64::try_from(fee).unwrap()).unwrap(),
+            |_| Some(Zatoshis::const_from_u64(1_000_000)),
+            Zatoshis::ZERO,
+            Zatoshis::from_u64(fee).unwrap(),
+            Some(Bundle::from_parts(
+                vec![],
+                vec![output],
+                vec![input],
+                vec![],
+                Authorized,
+            )),
+            None,
+            None,
+            None,
+        )
+        .expect("the V7 transaction balances")
+        .freeze()
+        .expect("a V7 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn a_pq_spend_is_a_transparent_spend() {
+        let inspected = inspect(&v7_pq_spend(100_000));
+        assert_eq!(inspected.lane, Lane::Transparent);
+        assert_eq!(inspected.spends.len(), 1);
+        assert_eq!(inspected.spends[0].index, 3);
+        assert_eq!(inspected.shielded_cost, 0);
+        // No Bonsai signature is checked, here or anywhere in the hub.
+        assert!(!inspected.needs_proof() && inspected.verify());
+    }
+
+    #[test]
+    fn a_v7_transparent_spend_pays_zip_317_on_its_stated_fee() {
+        // Revision 3 prices a single-key Bonsai input at about 50 logical
+        // actions, 20 000 zat at 400 zat each.
+        let tx = Transaction::zcash_deserialize(&v7_pq_spend(0)[..]).unwrap();
+        let conventional = u64::from(zip317::conventional_fee(&tx));
+        assert!((19_000..=21_000).contains(&conventional), "{conventional}");
+
+        assert!(inspect(&v7_pq_spend(0)).underpaid);
+        assert!(inspect(&v7_pq_spend(conventional - 400)).underpaid);
+        let paid = inspect(&v7_pq_spend(conventional));
+        assert_eq!(paid.lane, Lane::Transparent);
+        assert!(!paid.underpaid);
+
+        // The queue refuses the underpaid one, as for the proven lane.
+        let queue = crate::queue::Queue::new();
+        assert!(matches!(
+            queue.admit(&v7_pq_spend(0), 1_000, 10, 10),
+            crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
+        ));
+    }
+
+    #[test]
+    fn a_transparent_spend_before_v7_is_never_underpaid() {
+        // Its fee needs the prevouts, which only the chain has.
+        let inspected = inspect(TRANSPARENT_ONLY);
+        assert_eq!(inspected.lane, Lane::Transparent);
+        assert!(!inspected.underpaid);
+    }
+
     /// `tx` with one transparent input added, its shielded data untouched. A V5
     /// transaction stays V5.
     pub(crate) fn with_transparent_input(tx: &[u8]) -> Vec<u8> {
@@ -711,16 +1040,16 @@ pub(crate) mod tests {
         let tx = RawTx::read(tx, BranchId::Nu6_3)
             .expect("a fixture parses")
             .into_data();
-        let mut transparent = tx.transparent_bundle().cloned().unwrap_or(Bundle {
-            vin: vec![],
-            vout: vec![],
-            authorization: Authorized,
-        });
-        transparent.vin.push(TxIn::from_parts(
+        let (mut vin, vout) = tx
+            .transparent_bundle()
+            .map(|bundle| (bundle.vin().to_vec(), bundle.vout().to_vec()))
+            .unwrap_or_default();
+        vin.push(TxIn::from_parts(
             OutPoint::new([1; 32], 0),
             zebra_chain::transparent::Script::new(&[]).into(),
             u32::MAX,
         ));
+        let transparent = Bundle::from_legacy_parts(vin, vout, Authorized);
         let mut bytes = Vec::new();
         let data = if tx.version() == TxVersion::V5 {
             TransactionData::from_parts(
@@ -733,6 +1062,7 @@ pub(crate) mod tests {
                 tx.sapling_bundle().cloned(),
                 tx.orchard_bundle().cloned(),
             )
+            .expect("a V5 transaction balances")
         } else {
             TransactionData::from_parts_v6(
                 tx.consensus_branch_id(),
@@ -771,7 +1101,7 @@ pub(crate) mod tests {
 
         let parsed = Transaction::zcash_deserialize(tx_bytes).expect("fixture parses");
         let fee: i64 = parsed
-            .value_balance(&HashMap::new())
+            .value_balance(&HashMap::<OutPoint, Utxo>::new())
             .expect("no transparent inputs")
             .remaining_transaction_value()
             .expect("non-negative fee")
@@ -781,15 +1111,15 @@ pub(crate) mod tests {
         let tx = RawTx::read(tx_bytes, BranchId::Nu6_3)
             .expect("fixture parses")
             .into_data();
-        let mut transparent = tx.transparent_bundle().cloned().unwrap_or(Bundle {
-            vin: vec![],
-            vout: vec![],
-            authorization: Authorized,
-        });
-        transparent.vout.push(TxOut::new(
+        let (vin, mut vout) = tx
+            .transparent_bundle()
+            .map(|bundle| (bundle.vin().to_vec(), bundle.vout().to_vec()))
+            .unwrap_or_default();
+        vout.push(TxOut::new(
             Zatoshis::from_u64(u64::try_from(fee).expect("positive")).expect("valid zatoshis"),
             zebra_chain::transparent::Script::new(&[]).into(),
         ));
+        let transparent = Bundle::from_legacy_parts(vin, vout, Authorized);
         let mut bytes = Vec::new();
         TransactionData::from_parts_v6(
             tx.consensus_branch_id(),

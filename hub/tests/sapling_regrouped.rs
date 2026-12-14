@@ -57,9 +57,15 @@ fn tx_bytes(sapling: Sapling) -> Vec<u8> {
 fn sighash(bytes: &[u8]) -> [u8; 32] {
     let tx = Transaction::zcash_deserialize(&mut Cursor::new(bytes)).unwrap();
     let nu = tx.network_upgrade().unwrap();
-    tx.sighash(nu, HashType::ALL, Arc::new(Vec::new()), None)
-        .unwrap()
-        .0
+    tx.sighash(
+        nu,
+        HashType::ALL,
+        Arc::new(Vec::new()),
+        Arc::new(Vec::new()),
+        None,
+    )
+    .unwrap()
+    .0
 }
 
 /// Two spends of fake notes at positions 0 and 1 of a two-leaf tree, proven

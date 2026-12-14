@@ -27,7 +27,7 @@ use tokio::sync::mpsc;
 use zero_indexer_proto::service::TxFilter;
 use zeroize::Zeroizing;
 
-use zero_indexer_shim::classify::{classify, Class};
+use zero_indexer_shim::classify::{classify, classify_with_evidence, Class};
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::nym::{run_transport, NymHandle};
 use zero_indexer_shim::wire::{self, AckKind, AckRefusal, LookupReply, MAX_NYM_TX_BYTES};
@@ -358,6 +358,51 @@ fn v5_transparent_spend(script_len: usize) -> Vec<u8> {
     raw
 }
 
+/// `V6_MIGRATION`, an Orchard migration with no transparent inputs, with one
+/// transparent input whose script is `script_len` bytes. A V6 transaction has
+/// no ZIP 233 field, so `tx_in_count` is byte 20, after the 4-byte header,
+/// version group, branch id, lock time and expiry height.
+fn orchard_with_transparent_input(script_len: usize) -> Vec<u8> {
+    let spend = v5_transparent_spend(script_len);
+    // The V5 spend's input, from its count to its sequence: the same layout.
+    let input_end = spend.len() - (1 + 8 + 1 + 1 + 3);
+    assert_eq!(V6_MIGRATION[20], 0, "precondition: no transparent inputs");
+    let mut raw = V6_MIGRATION[..20].to_vec();
+    raw.extend_from_slice(&spend[20..input_end]);
+    raw.extend_from_slice(&V6_MIGRATION[21..]);
+    raw
+}
+
+#[tokio::test]
+async fn a_transparent_only_spend_past_the_frame_passes_through() {
+    // Decision 1b-i (2026-12-13): the hub client would refuse it before any
+    // dial, so diverting it would leave the wallet no way to send it. It is
+    // forwarded to the operator's indexer instead.
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+
+    let oversized = v5_transparent_spend(MAX_NYM_TX_BYTES);
+    assert!(oversized.len() > MAX_NYM_TX_BYTES);
+    assert_eq!(classify(&oversized), Class::PassThrough);
+    // A spend that fits the frame is still diverted.
+    let fits = v5_transparent_spend(MAX_NYM_TX_BYTES - 100);
+    assert!(fits.len() <= MAX_NYM_TX_BYTES);
+    assert_eq!(classify(&fits), Class::Migration);
+
+    let mut sender = connect_h2(shim).await;
+    let _ = send_tx_reply(&mut sender, shim, &oversized).await;
+    assert!(
+        seen.submits.lock().unwrap().is_empty(),
+        "it never enters the mixnet"
+    );
+    assert_eq!(
+        backend_conns.load(Ordering::SeqCst),
+        1,
+        "it is forwarded to the operator's indexer"
+    );
+}
+
 #[tokio::test]
 async fn an_over_cap_transaction_is_resource_exhausted_not_a_retry_forever() {
     // UNAVAILABLE is the status that tells a wallet to retry, and a
@@ -369,10 +414,14 @@ async fn an_over_cap_transaction_is_resource_exhausted_not_a_retry_forever() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
 
-    // A migration that parses and is past the frame budget.
-    let oversized = v5_transparent_spend(MAX_NYM_TX_BYTES);
+    // A migration that parses and is past the frame budget. It touches
+    // Orchard: a transparent-only spend that large passes through instead
+    // (`a_transparent_only_spend_past_the_frame_passes_through`).
+    let oversized = orchard_with_transparent_input(MAX_NYM_TX_BYTES);
     assert!(oversized.len() > MAX_NYM_TX_BYTES);
-    assert_eq!(classify(&oversized), Class::Migration);
+    let evidence = classify_with_evidence(&oversized);
+    assert_eq!(evidence.class, Class::Migration);
+    assert!(evidence.orchard_actions > 0 && !evidence.transparent_only);
 
     let mut sender = connect_h2(shim).await;
     let reply = send_tx_reply(&mut sender, shim, &oversized).await;

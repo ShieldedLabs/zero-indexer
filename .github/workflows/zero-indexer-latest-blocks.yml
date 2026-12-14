@@ -124,8 +124,8 @@ jobs:
       #
       # shortcut: `cargo test` builds zebra-chain with the shim's dev-only
       # `proptest-impl` feature, which the shipped shim does not have. In
-      # 15.0.0 that feature changes no consensus branch id. Look again when
-      # the pin moves.
+      # 19.0.0 that feature adds Arbitrary impls and test builders only, and
+      # changes no consensus branch id. Look again when the pin moves.
       - name: Parse the latest blocks
         working-directory: shim
         env:

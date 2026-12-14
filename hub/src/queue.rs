@@ -1468,6 +1468,7 @@ mod tests {
     /// gives an entry with a genuine display-order txid, which is what
     /// `contains_txid` keys on.
     const V6_ORCHARD_ONLY: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a.bin");
+    const V7_PROVEN_A: &[u8] = include_bytes!("../tests/fixtures/v7_proven_a.bin");
     /// The same proofs as [`V6_ORCHARD_ONLY`] under fresh signatures.
     const PROVEN_A_RESIGNED: &[u8] = include_bytes!("../tests/fixtures/v6_proven_a_resigned.bin");
     /// The same proofs signed over the wrong sighash.
@@ -1496,18 +1497,18 @@ mod tests {
         use zebra_chain::transparent::Script;
 
         let parent = Transaction::zcash_deserialize(parent).unwrap();
-        let transparent = Bundle {
-            vin: vec![TxIn::from_parts(
+        let transparent = Bundle::from_legacy_parts(
+            vec![TxIn::from_parts(
                 OutPoint::new(parent.hash().0, index),
                 Script::new(&[0x51]).into(),
                 u32::MAX,
             )],
-            vout: vec![TxOut::new(
+            vec![TxOut::new(
                 Zatoshis::from_u64(value).unwrap(),
                 Script::new(&[0x51]).into(),
             )],
-            authorization: Authorized,
-        };
+            Authorized,
+        );
         let mut bytes = Vec::new();
         TransactionData::from_parts(
             TxVersion::V5,
@@ -1519,6 +1520,7 @@ mod tests {
             None,
             None,
         )
+        .unwrap()
         .freeze()
         .unwrap()
         .write(&mut bytes)
@@ -2145,6 +2147,41 @@ mod tests {
             .map(|entry| entry.lane)
             .collect();
         assert_eq!(lanes, [Lane::Transparent; 2]);
+    }
+
+    #[test]
+    fn a_second_leg_of_a_pq_output_rides_on_its_held_parent() {
+        // V7_PROVEN_A has a legacy output and a PQ output. ZIP 248 numbers the
+        // PQ output after the legacy one, so a spend of it names index 1, and
+        // index 2 is no output at all.
+        let legs = |q: &Queue| -> Vec<Lane> {
+            q.drain_shuffled()
+                .iter()
+                .filter(|entry| entry.bundle_keys.is_empty())
+                .map(|entry| entry.lane)
+                .collect()
+        };
+        assert_eq!(admission::inspect(V7_PROVEN_A).transparent_outputs, 2);
+
+        let q = Queue::new();
+        assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
+        assert!(admitted(q.admit(
+            &second_leg_at(V7_PROVEN_A, 1, 1000),
+            100,
+            N,
+            MARGIN
+        )));
+        assert_eq!(legs(&q), [Lane::Proven]);
+
+        let q = Queue::new();
+        assert!(admitted(q.admit(V7_PROVEN_A, 100, N, MARGIN)));
+        assert!(admitted(q.admit(
+            &second_leg_at(V7_PROVEN_A, 2, 1000),
+            100,
+            N,
+            MARGIN
+        )));
+        assert_eq!(legs(&q), [Lane::Transparent]);
     }
 
     #[test]

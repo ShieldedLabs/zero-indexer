@@ -54,26 +54,26 @@ type_complexity = "allow"
 # The real Zcash parser, at the shim's exact pin. The hub re-parses every
 # migration it receives rather than trusting the shim, so it needs exactly the
 # parser the shim used.
-zebra-chain = "=15.0.0"
+zebra-chain = "=19.0.0"
 
 # The Halo2 verifier behind admission (src/admission.rs): a submission that
 # touches Orchard must carry proofs that verify, so junk costs its sender one
 # proof per entry. Already in the graph through zebra-chain, with the same
 # `circuit` feature, so this adds no crate to the lockfile. `rand010` is the rand
 # that orchard's batch validator takes; the queue's shuffle keeps using `rand`.
-orchard = "0.16"
+orchard = "=0.17.0-pre.0"
 rand010 = { package = "rand", version = "0.10" }
-zcash_protocol = "0.11"
+zcash_protocol = "=0.12.0-pre.1"
 
 # The Groth16 verifier for Sapling bundles (src/admission.rs). Already in the
 # graph through zebra-chain, with the same `circuit` feature, so this adds no
 # crate to the lockfile.
-sapling-crypto = "0.9"
+sapling-crypto = "=0.10.0-pre.0"
 
 # The wallet expiry floor (`MIN_WALLET_EXPIRY`) is the crate's
 # `NU7_DEFAULT_TX_EXPIRY_DELTA`. Already in the graph through zebra-chain, so
 # this adds no crate to the lockfile.
-zcash_primitives = "0.31"
+zcash_primitives = "=0.32.0-pre.1"
 
 # CompactTxStreamer types for the indexer hop (SendTransaction, GetLightdInfo).
 zero-indexer-proto = { path = "../proto" }
@@ -169,7 +169,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "test-util"] }
 # Only for tests/proven_fixtures.rs, which builds the V6 transactions with real
 # proofs that the admission tests verify. All already in the lockfile. The
 # fixtures also use zcash_primitives from [dependencies].
-zcash_transparent = "0.11"
+zcash_transparent = "=0.13.0-pre.1"
 incrementalmerkletree = "0.9"
 
 # The TLS handshake tests in src/tls.rs: a self-signed certificate for a

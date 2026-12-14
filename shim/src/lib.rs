@@ -4,7 +4,7 @@
 //! An operator puts the shim in front of their existing lightwalletd or Zaino.
 //! Every CompactTxStreamer method, stream, and gRPC trailer is forwarded to the
 //! backing indexer unchanged, with two exceptions. `SendTransaction` is decoded
-//! and classified by [`classify`]: with a hub configured, a V5 or V6 transaction
+//! and classified by [`classify`]: with a hub configured, a V5, V6 or V7 transaction
 //! with Orchard actions, with Sapling data that fits its hub lane, or that only
 //! spends transparent outputs goes to the hub. A marked V1 to V4 transaction is refused; an unmarked one is forwarded. With no hub, parsed verdicts are forwarded. `GetTransaction` goes to the hub when one is configured. Ironwood-only transactions are ordinary commerce and pass through.
 //! configured. Ironwood-only transactions are ordinary commerce and pass through.
