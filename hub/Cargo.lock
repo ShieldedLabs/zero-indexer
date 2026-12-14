@@ -9684,6 +9684,7 @@ dependencies = [
  "zcash_transparent",
  "zebra-chain",
  "zero-indexer-proto",
+ "zero-indexer-wire",
  "zeroize",
 ]
 
@@ -9694,6 +9695,13 @@ dependencies = [
  "prost 0.14.4",
  "tonic",
  "tonic-prost",
+]
+
+[[package]]
+name = "zero-indexer-wire"
+version = "0.1.0"
+dependencies = [
+ "zeroize",
 ]
 
 [[package]]

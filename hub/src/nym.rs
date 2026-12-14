@@ -37,7 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::queue::VERIFY_SLOTS;
 use crate::server::{Hub, LookupOutcome};
-use crate::wire::{self, AckKind, AckRefusal, LookupReply};
+use zero_indexer_wire::{self as wire, AckKind, AckRefusal, LookupReply};
 
 /// How many lookups may be in flight at once: dialling the operator's indexer,
 /// framing the reply, or waiting to hand it to the driver.
@@ -505,6 +505,26 @@ async fn build_ack(hub: &Hub, frame: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
+/// Map an admission refusal onto its wire form. `bad_frame` has no
+/// `queue::Refusal` source because the wire decode produces it on a failure,
+/// before admission is ever reached.
+impl From<crate::queue::Refusal> for AckRefusal {
+    fn from(refusal: crate::queue::Refusal) -> Self {
+        match refusal {
+            crate::queue::Refusal::ExpiryTooTight => AckRefusal::ExpiryTooTight,
+            crate::queue::Refusal::TooLarge => AckRefusal::TooLarge,
+            crate::queue::Refusal::Full => AckRefusal::QueueFull,
+            crate::queue::Refusal::TipStale => AckRefusal::TipStale,
+            // Deliberately NOT a new wire code: see `Refusal::Draining`. A shim
+            // reacts to a draining hub exactly as it reacts to a full one.
+            crate::queue::Refusal::Draining => AckRefusal::QueueFull,
+            // Likewise. Over the mixnet the shim no longer awaits the ack, and
+            // over HTTP the reason string says `rejected`.
+            crate::queue::Refusal::Rejected => AckRefusal::QueueFull,
+        }
+    }
+}
+
 /// Kani proof harness for the lookup dispatch. Run with `cargo kani --lib`
 /// from `hub`.
 #[cfg(kani)]
@@ -543,6 +563,25 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::Refusal;
+
+    #[test]
+    fn every_queue_refusal_maps_to_a_wire_refusal_with_the_same_reason() {
+        // The listener builds a refused AckV1 straight from a `queue::Refusal`, so
+        // the two enums must agree on the reason string, or an operator reads one
+        // name on the hub and a different one at the shim.
+        for refusal in [
+            Refusal::ExpiryTooTight,
+            Refusal::TooLarge,
+            Refusal::Full,
+            Refusal::TipStale,
+        ] {
+            assert_eq!(AckRefusal::from(refusal).as_str(), refusal.as_str());
+        }
+        // A draining hub and a rejected candidate share the `queue_full` code.
+        assert_eq!(AckRefusal::from(Refusal::Draining), AckRefusal::QueueFull);
+        assert_eq!(AckRefusal::from(Refusal::Rejected), AckRefusal::QueueFull);
+    }
 
     fn submission(tag: u8, seed: u8) -> Received {
         Received {

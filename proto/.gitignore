@@ -1,0 +1,4 @@
+# Build artifacts for this standalone crate. The hub and the shim lockfiles
+# pin its dependencies, so a local lockfile here is a build artifact too.
+/target
+/Cargo.lock

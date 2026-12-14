@@ -54,7 +54,6 @@ pub mod server;
 pub mod spent;
 pub mod tip_guard;
 pub mod tls;
-pub mod wire;
 
 /// Stubs for the Kani proof harnesses in the `kani_proofs` modules. A harness
 /// that names one runs under `cargo kani --lib -Z stubbing`.

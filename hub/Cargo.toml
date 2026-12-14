@@ -77,6 +77,8 @@ zcash_primitives = "=0.32.0-pre.1"
 
 # CompactTxStreamer types for the indexer hop (SendTransaction, GetLightdInfo).
 zero-indexer-proto = { path = "../proto" }
+# The shim-to-hub wire frames and the lane rules that the shim shares.
+zero-indexer-wire = { path = "../wire" }
 prost = "0.14"
 
 clap = { version = "4", features = ["derive", "env"] }

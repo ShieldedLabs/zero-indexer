@@ -91,6 +91,10 @@ use zebra_chain::transparent::OutPoint;
 /// privately batched at all, which is the price of leaking zero bits of length.
 pub const MAX_TX_BYTES: usize = 64 * 1024;
 
+// The HTTP submit path reads up to `MAX_TX_BYTES` and then requires a frame of
+// exactly `FRAME_BYTES`, so the two sizes must be equal.
+const _: () = assert!(MAX_TX_BYTES == zero_indexer_wire::FRAME_BYTES);
+
 /// Total resident bytes the queue will hold. Bounds enclave memory against a
 /// submitter who simply keeps submitting.
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;

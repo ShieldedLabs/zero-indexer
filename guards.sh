@@ -205,8 +205,8 @@ m27_check() {
 		m27_bad="$m27_bad $m27_case(assembly failed: $(tail -n 1 "$m27_dir/$m27_case.err"))"
 	fi
 }
-if [ -n "$(git status --porcelain -- shim)" ]; then
-	printf '  SKIP  %s\n' "M27 shim/ has uncommitted changes, and the assembler needs committed source"
+if [ -n "$(git status --porcelain -- shim proto wire vendor)" ]; then
+	printf '  SKIP  %s\n' "M27 shim/, proto/, wire/ or vendor/ has uncommitted changes, and the assembler needs committed source"
 	skips=$((skips + 1))
 else
 	m27_dir=$(mktemp -d)

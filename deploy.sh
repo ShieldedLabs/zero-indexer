@@ -107,8 +107,8 @@ ASSEMBLE="$ROOT/$COMPONENT/deploy/caution/assemble-caution.sh"
 [ -f "$ASSEMBLE" ] || die "no assemble script for COMPONENT=$COMPONENT ($ASSEMBLE)"
 
 # Assemble builds from HEAD; a dirty component tree would silently NOT be deployed.
-if [ -n "$(git -C "$ROOT" status --porcelain -- "$COMPONENT")" ]; then
-  die "$COMPONENT has uncommitted changes; commit them first (assemble uses git archive HEAD)"
+if [ -n "$(git -C "$ROOT" status --porcelain -- "$COMPONENT" proto wire vendor)" ]; then
+  die "$COMPONENT, proto, wire or vendor has uncommitted changes; commit them first (assemble uses git archive HEAD)"
 fi
 
 # ---------- build the assemble argument list ----------
