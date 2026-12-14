@@ -30,6 +30,10 @@ changelog under `zero-indexer`.
   SDK's send buffer had no cap, and it grew while wallets sent faster than the
   mixnet rate, until the enclave ran out of memory. This limits the shim's own
   send buffer; a hostile hub can still delay frames through SDK lane priority.
+- The hub queue counts the batch in flight against its entry, lane and byte
+  caps, as it already did for cost. Before, free transparent and unverified
+  entries that the nodes did not judge came back over the caps at each flush,
+  until the queue was full and refused proven entries too.
 - The hub keys each Sapling spend and output description on its own proof
   inputs. Before, one key covered a whole Sapling bundle, so old descriptions
   put in a new group or order made a new key, and the same proofs took a

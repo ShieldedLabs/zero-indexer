@@ -52,11 +52,14 @@ the raw transaction bytes: no I/O, no state, no config.
 is_orchard_touching(tx)       := tx has at least one Orchard action
 is_divertible_sapling(tx)     := tx has Sapling data and fits its hub lane
                                  in one flush
-is_transparent_only_spend(tx) := tx spends a transparent output and has
-                                 transparent parts only
+is_transparent_only_spend(tx) := tx spends a transparent output, legacy
+                                 or post-quantum, and has transparent
+                                 parts only
+is_divertible_transparent(tx) := is_transparent_only_spend(tx) and tx fits
+                                 the hub frame (MAX_NYM_TX_BYTES)
 divert(tx) := is_orchard_touching(tx)
            || is_divertible_sapling(tx)
-           || is_transparent_only_spend(tx)
+           || is_divertible_transparent(tx)
 ```
 
 There is no version guard, no destination check, no amount and no sign. The
@@ -115,12 +118,17 @@ publication, and in broadcast-only mode. The operator's node also rejects the
 second, because it has not seen the parent.
 
 The shim keeps no record of what it diverted, so the arm matches the shape. It
-diverts every transaction that spends a transparent output and has no Sprout,
-Sapling, Orchard or Ironwood data. The cost is latency: every transparent-only
+diverts every transaction that spends a transparent output, fits the hub frame
+and has no Sprout, Sapling, Orchard or Ironwood data. The cost is latency: every transparent-only
 send waits for a hub batch, a TEX payment funded from Ironwood included. A
 transparent spend that also carries a shielded bundle (for example,
 auto-shielding into Ironwood) still passes through. `ENDPOINTS.md` lists that
-residual. All arms log the same `migration` label at INFO, so the log does not
+residual. From NU8 a post-quantum input (ZIP 273) counts as a transparent
+input. A transparent-only spend larger than the hub frame (`MAX_NYM_TX_BYTES`,
+about eight single-key Bonsai inputs) also passes through, because the hub
+client could never send it. Its residual is a large spend of an output of a
+transaction the hub still holds
+(`a_transparent_only_spend_past_the_frame_passes_through`). All arms log the same `migration` label at INFO, so the log does not
 show the parent host which arm applied
 (`the_second_leg_of_a_tex_payment_is_a_migration`,
 `a_transparent_spend_with_a_shielded_bundle_is_a_pass_through`).
@@ -136,7 +144,7 @@ The shim has no network or height setting, so the rule applies on every chain.
 On a regtest chain before NU7, a shim with a hub refuses a V4 spend that the
 chain can still mine.
 
-**Unknown consensus branch.** A V5 or V6 transaction on a consensus branch that
+**Unknown consensus branch.** A V5, V6 or V7 transaction on a consensus branch that
 this build does not know does not parse. With a hub, the shim refuses it with a
 `SendResponse` error, and neither the hub nor the operator gets it. To a shim
 built before a network upgrade, every transaction on the new branch looks like
@@ -192,7 +200,7 @@ The diverted class is `Class::Migration`, and the routing helper is
 deshield is not a migration into Ironwood, and a transparent-only spend can
 have no Orchard history. Read "migration" in log lines and operator docs as the
 name of the diverted class. `is_orchard_touching`, `is_divertible_sapling` and
-`is_transparent_only_spend` are the accurate names for its predicates.
+`is_divertible_transparent` are the accurate names for its predicates.
 
 A false negative is a privacy leak. Thus the shim treats anything it cannot
 read cleanly as a migration: unparseable bytes, a compressed gRPC frame, a
@@ -397,7 +405,7 @@ The fixtures in `tests/fixtures/`:
 
 ## Notes for whoever picks this up
 
-- `zebra-chain` is an exact-version crates.io pin (`=15.0.0`), fixed by the
+- `zebra-chain` is an exact-version crates.io pin (`=19.0.0`), fixed by the
   `Cargo.lock` checksums.
 - The gRPC types come from `../proto` (`zero-indexer-proto`), a path crate with
   committed generated code and no build script. See `../proto/README.md`.
