@@ -120,7 +120,12 @@ Sapling, Orchard or Ironwood data. The cost is latency: every transparent-only
 send waits for a hub batch, a TEX payment funded from Ironwood included. A
 transparent spend that also carries a shielded bundle (for example,
 auto-shielding into Ironwood) still passes through. `ENDPOINTS.md` lists that
-residual. All arms log the same `migration` label at INFO, so the log does not
+residual. From NU8 a post-quantum input (ZIP 273) counts as a transparent
+input. A transparent-only spend larger than the hub frame (`MAX_NYM_TX_BYTES`,
+about eight single-key Bonsai inputs) also passes through, because the hub
+client could never send it. Its residual is a large spend of an output of a
+transaction the hub still holds
+(`a_transparent_only_spend_past_the_frame_passes_through`). All arms log the same `migration` label at INFO, so the log does not
 show the parent host which arm applied
 (`the_second_leg_of_a_tex_payment_is_a_migration`,
 `a_transparent_spend_with_a_shielded_bundle_is_a_pass_through`).
