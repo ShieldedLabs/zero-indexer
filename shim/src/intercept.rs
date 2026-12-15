@@ -4,9 +4,10 @@
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
 //! A transaction the classifier marks is DIVERTED to the hub (never dialling the
 //! operator), and the wallet gets a synthesized `SendResponse` carrying the hub's
-//! txid, as a real indexer's reply does. A marked V1 to V4 transaction and
-//! unparseable bytes are REFUSED first and reach neither. A pass-through, or any
-//! verdict when no hub is configured, is replayed to the operator unchanged.
+//! txid, as a real indexer's reply does. A marked V1 to V4 transaction, a V1 to
+//! V4 transaction that carries Sapling data, and unparseable bytes are REFUSED
+//! first and reach neither. Any other pass-through, or any verdict when no hub
+//! is configured, is replayed to the operator unchanged.
 //!
 //! **`GetTransaction`**, when a hub is configured, is answered by the hub (from
 //! its queue, or its own indexer), never by the operator's. The shim keeps NO
@@ -369,32 +370,32 @@ pub(crate) async fn send_transaction(
         }
     }
 
+    // A format NU7 retired can never be mined. With a hub, refuse one the
+    // classifier would divert, and also one that carries Sapling data but
+    // missed its lane: that verdict is PassThrough, and forwarding it hands
+    // the operator the bytes. No node accepts either. Without a hub, both
+    // still forward. Reported once: a line per refusal would tell the parent
+    // host which connection sent one.
+    if diversion.is_some()
+        && inspection.is_retired_version()
+        && (inspection.treat_as_migration() || inspection.has_sapling_data())
+    {
+        static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(
+                target: "zis::classify",
+                "RETIRED FORMAT: refused a V1 to V4 transaction, since no node accepts one after NU7. This is one the classifier would divert, or one with Sapling data that missed its lane. Reported once per process"
+            );
+        }
+        return Ok(grpc_send_response(-1, RETIRED_VERSION));
+    }
+
     // A migration bound for the hub is diverted here, and ONLY here does the
     // operator's indexer stay undialled: this function holds the pool and dials
     // it (below) solely on a pass-through verdict, or on a migration when no hub
     // is configured. Moving the dial out of `handle` is what makes that true.
     if inspection.treat_as_migration() {
         if let Some(diversion) = diversion {
-            // A format NU7 retired can never be mined. The hub would hold it
-            // for a flush window and drop it, after this shim had told the
-            // wallet it was sent. Forwarding is no better: a transparent-only
-            // spend names the transaction it spends, which is why it is
-            // diverted at all. So the wallet gets the refusal a node would
-            // give, and neither the hub nor the operator sees the bytes.
-            //
-            // Reported once, like the unknown branch above: a line per refusal
-            // would tell the parent host which connection sent one.
-            if inspection.is_retired_version() {
-                static REPORTED: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    tracing::warn!(
-                        target: "zis::classify",
-                        "RETIRED FORMAT: a V1 to V4 transaction that would have been diverted was refused, since no node accepts one after NU7. Reported once per process"
-                    );
-                }
-                return Ok(grpc_send_response(-1, RETIRED_VERSION));
-            }
             // A consensus branch this build does not know. If the bytes are
             // wrong, no node takes them. If a network upgrade is live and this
             // build predates it, every V5, V6 and V7 transaction on the new branch
@@ -545,8 +546,9 @@ async fn divert(
     }
 }
 
-/// What a wallet is told when it sends a V1 to V4 transaction that would have
-/// been diverted. `error_code` -1, as for a hub refusal.
+/// What a wallet is told, when a hub is configured, for a V1 to V4 transaction
+/// the classifier would divert, or a V1 to V4 transaction with Sapling data.
+/// `error_code` -1, as for a hub refusal.
 const RETIRED_VERSION: &str =
     "zero-indexer-shim: transaction versions before 5 are not valid since NU7 (ZIP 2003)";
 
@@ -920,6 +922,17 @@ impl Inspection {
         match self {
             Inspection::Classified(evidence) => {
                 matches!(evidence.version.as_str(), "V1" | "V2" | "V3" | "V4")
+            }
+            Inspection::Failsafe { .. } => false,
+        }
+    }
+
+    /// Sapling shielded data. A bundle is non-empty, so spends or outputs
+    /// above zero is the presence check (`classify::is_sapling_touching`).
+    fn has_sapling_data(&self) -> bool {
+        match self {
+            Inspection::Classified(evidence) => {
+                evidence.sapling_spends > 0 || evidence.sapling_outputs > 0
             }
             Inspection::Failsafe { .. } => false,
         }

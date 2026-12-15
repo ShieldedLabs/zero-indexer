@@ -40,7 +40,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use crate::wire::{self, AckKind, LookupReply, Nonce, WireError};
+use zero_indexer_wire::{self as wire, AckKind, LookupReply, Nonce, WireError};
 
 /// Ceiling on one LOOKUP round trip. (Submits no longer wait for the hub at all;
 /// they are bounded by [`SUBMIT_DISPATCH_TIMEOUT`] instead.)

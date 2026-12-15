@@ -32,9 +32,10 @@ other. [`AUDITING.md`](../../AUDITING.md) has the procedure.
 - The default build sets `CARGO_FEATURES=mixnet-driver`, so the binary
   contains the Nym client. `--build-arg CARGO_FEATURES=` (empty) gives a
   clearnet-only hub.
-- The build context has `hub/`, `vendor/` and `proto/` at its root, as the
-  shim's does. The hub broadcasts through an indexer's `CompactTxStreamer`, so
-  it contains `zero-indexer-proto`.
+- The build context has `hub/`, `vendor/`, `proto/` and `wire/` at its root,
+  as the shim's does. The hub broadcasts through an indexer's
+  `CompactTxStreamer`, so it contains `zero-indexer-proto`. The hub reads the
+  shim's frames and lane rules from `zero-indexer-wire`.
 
 All other items are identical to the shim. Examples are `SOURCE_DATE_EPOCH=1`,
 `codegen-units=1`, `crt-static`, `--build-id=none`, no BuildKit cache mounts,
@@ -46,7 +47,7 @@ and rustls on `aws-lc-rs`. The hub has no rocksdb and no `libzcash_script`.
 2. The StageX base digests (`pallet-rust`, `core-busybox`).
 3. `RUSTFLAGS`, `SOURCE_DATE_EPOCH`, `CARGO_HOME`, `WORKDIR`.
 4. The committed `Cargo.lock` (it pins `zebra-chain` `=15.0.0` from crates.io
-   by checksum) and `proto/src/`. The archive also contains the vendored
+   by checksum), `proto/src/` and `wire/src/`. The archive also contains the vendored
    `nym-upgrade-mode-check` (the crypto-common `[patch]` target) and the two
    `webpki-roots` copies (the eMudhra-distrust `[patch.crates-io]` targets).
 5. **Network exception for the mixnet-driver build.** The compile `RUN` keeps

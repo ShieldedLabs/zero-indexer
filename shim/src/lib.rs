@@ -9,7 +9,8 @@
 //! or that only spends transparent outputs (legacy or post-quantum) and fits
 //! the hub frame (`MAX_NYM_TX_BYTES`) goes to the hub. A transparent-only spend
 //! too large for the frame passes through to the backing indexer. A marked V1
-//! to V4 transaction is refused; an unmarked one is forwarded. With no hub,
+//! to V4 transaction is refused, and so is an unmarked V1 to V4 that carries
+//! Sapling data. Any other unmarked one is forwarded. With no hub,
 //! parsed verdicts are forwarded. `GetTransaction` goes to the hub when one is
 //! configured. Ironwood-only transactions are ordinary commerce and pass
 //! through.
@@ -54,7 +55,6 @@ pub mod nym;
 pub mod nym_driver;
 pub mod proxy;
 pub mod tls;
-pub mod wire;
 
 /// Boxed error type shared by the proxy paths.
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;

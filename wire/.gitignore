@@ -1,0 +1,4 @@
+# Build artifacts for this standalone crate. Cargo.lock IS committed on
+# purpose: it pins the zeroize that the hub and the shim lockfiles pin, so
+# the crate tests run against the same code that both binaries ship.
+/target

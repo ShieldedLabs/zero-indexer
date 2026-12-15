@@ -860,8 +860,8 @@ async fn submit(req: Request<Incoming>, hub: Hub) -> Result<Response<Full<Bytes>
     // Both shapes are accepted so the shim and hub can be deployed in either
     // order; the shim always sends the frame.
     let raw = collected.to_bytes();
-    let tx_bytes = if crate::wire::is_submit_frame(&raw) {
-        match crate::wire::decode_submit(&raw) {
+    let tx_bytes = if zero_indexer_wire::is_submit_frame(&raw) {
+        match zero_indexer_wire::decode_submit(&raw) {
             Ok((_nonce, tx)) => tx,
             // Shaped like a frame but not a valid one. Never fall back to
             // treating it as a raw transaction: that would hand the queue the

@@ -112,6 +112,22 @@ for comp in hub shim; do
 	fi
 done
 
+# ---------------------------------------------------------------- WIRE / v1 vector pin
+# The golden vectors pin the v1 bytes that the hub and the shim exchange.
+# `regenerate_wire_vectors` rewrites the file from the encoder, so a changed
+# encoder can carry a changed file through the encoder test. This literal is
+# the pin that a reviewer reads: a diff to it is a diff to the v1 wire bytes.
+wire_vectors=wire/tests/fixtures/wire_v1_vectors.bin
+wire_pin=ec6bc802e958a51187b7188022dba123ddd7d8ad017a3a6f27ef8a1e4b639f85
+wire_got=$(sha256sum < "$wire_vectors" 2>/dev/null || shasum -a 256 < "$wire_vectors")
+wire_got=$(echo "$wire_got" | cut -d' ' -f1)
+if [ "$wire_got" = "$wire_pin" ]; then
+	pass "WIRE the v1 golden vectors match the pinned SHA-256"
+else
+	fail "WIRE the v1 golden vectors changed: $wire_got" \
+		"The v1 bytes changed under the same magic. Bump the magic version, or restore the file."
+fi
+
 # ---------------------------------------------------------------- M4
 # The auditor recipe must name the checks that exist and require all three PCRs.
 recipe_ok=1
@@ -205,8 +221,8 @@ m27_check() {
 		m27_bad="$m27_bad $m27_case(assembly failed: $(tail -n 1 "$m27_dir/$m27_case.err"))"
 	fi
 }
-if [ -n "$(git status --porcelain -- shim)" ]; then
-	printf '  SKIP  %s\n' "M27 shim/ has uncommitted changes, and the assembler needs committed source"
+if [ -n "$(git status --porcelain -- shim proto wire vendor)" ]; then
+	printf '  SKIP  %s\n' "M27 shim/, proto/, wire/ or vendor/ has uncommitted changes, and the assembler needs committed source"
 	skips=$((skips + 1))
 else
 	m27_dir=$(mktemp -d)

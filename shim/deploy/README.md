@@ -22,7 +22,7 @@ An attestation contains PCR measurements of the loaded image. It does not contai
 | `EXPECTED_SHA256` | The published binary hash of the source in this repository. `reproduce.sh` and CI read it. |
 | `caution/` | The attested Nitro-enclave deploy. See [caution/README.md](caution/README.md). |
 
-`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
+`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/`, `wire/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
 
 Run the three scripts from a directory in a checkout. Each script finds the repository root with `git rev-parse --show-toplevel`.
 
@@ -75,9 +75,10 @@ shim/                                  the crate, including deploy/
 vendor/nym-upgrade-mode-check/         the crypto-common [patch] target
 vendor/webpki-roots-0.2{4.0,5.4}/      the eMudhra-distrust [patch] targets
 proto/                                 zero-indexer-proto: Cargo.toml and src/
+wire/                                  zero-indexer-wire: Cargo.toml and src/
 ```
 
-`shim/`, `vendor/` and `proto/` are siblings, as in the repository. Thus the `../vendor/*` and `../proto` paths in the shim's manifest resolve with no change. **No manifest is edited.** `zebra-chain` (`=15.0.0`) comes from crates.io during `cargo fetch --locked`, pinned by the checksum in `Cargo.lock`.
+`shim/`, `vendor/`, `proto/` and `wire/` are siblings, as in the repository. Thus the `../vendor/*`, `../proto` and `../wire` paths in the shim's manifest resolve with no change. **No manifest is edited.** `zebra-chain` (`=15.0.0`) comes from crates.io during `cargo fetch --locked`, pinned by the checksum in `Cargo.lock`.
 
 The gRPC code in `proto/src/` is committed generated code. `zero-indexer-proto` has no build script, and the image has no protoc. `proto/gen` makes the code again on a developer machine. The `proto` job in `zero-indexer-guards.yml` makes sure that the committed files agree with the generator.
 
@@ -102,7 +103,7 @@ Set `OUT` and `CTX` to change the artifact and context directories. `reproduce.s
 
 ### Re-baseline the hash
 
-A change to `shim/src/`, `shim/Cargo.toml`, `shim/Cargo.lock`, `proto/src/`, `vendor/` or a determinism ingredient moves the binary hash. Because `assemble.sh` archives `HEAD`, measure the hash from committed source only.
+A change to `shim/src/`, `shim/Cargo.toml`, `shim/Cargo.lock`, `proto/src/`, `wire/src/`, `vendor/` or a determinism ingredient moves the binary hash. Because `assemble.sh` archives `HEAD`, measure the hash from committed source only.
 
 1. Commit the source change.
 2. From that commit, run `EXPECTED= sh shim/deploy/reproduce.sh`. Both builds must agree.
@@ -121,7 +122,9 @@ Older rows contain paths, workflow names (`zeronym-shim-reproduce`) and run numb
 
 | | binary sha256 | what it was built from |
 |---|---|---|
-| **current**, the divert decision as a pure function, on main after #84 | `1833fecfd8ce96a0686e517ac54e5523b41b58b6e0630d8db2489d3511082d2f` | the merge `9242fde` on `claude/kani-t1-shim-wire`: `classify.rs` moves the divert decision into `DivertFacts::divert`, a pure function over the booleans and counts it reads, with the same verdict for every transaction. No recipe change and no dependency change. Measured by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push and pull_request) on x86_64 at `9242fde`, all agreeing. |
+| **current**, a retired Sapling transaction that missed its lane is refused | `d116ced4a6e6ee15078d3ba508eeb75c976d92a7167338df4d370132ba68a085` | one commit, `3e3da05` on `refactor/wire-crate`: with a hub, `intercept.rs` refuses a V1 to V4 transaction that carries Sapling data whether or not it fits its lane. The shared ZIP 218 cost is unchanged. No recipe change. Measured by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push run 49575337838 and pull_request run 49575354255) on x86_64 at `3e3da05`, all agreeing. |
+| superseded, the wire frames and lane rules from zero-indexer-wire | `2a19afc24c5cc3ff1b7a23ca84658201d610458057fd15c6576e8c0f0b213594` | three commits, `e6a8b25`, `6d716af` and `3824f08` on `refactor/wire-crate`: the shim takes the v1 wire frames and the lane rules from the path crate `zero-indexer-wire` (`wire/`), and the build context carries `wire/`. The Sapling lane cost now counts 2 for each JoinSplit, as ZIP 218 and the hub do, so a V4 transaction with Sapling data and JoinSplits near its lane cap now passes through, where before it was refused. No recipe change. Adds the path dependency `zero-indexer-wire`; no third-party crate change. Measured by two local cold builds at `01a341d` on arm64 under Rosetta, agreeing; confirmed by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push run 49363072977 and pull_request run 49363146274) on x86_64 at `de137a4`, all agreeing. |
+| superseded, the divert decision as a pure function, on main after #84 | `1833fecfd8ce96a0686e517ac54e5523b41b58b6e0630d8db2489d3511082d2f` | the merge `9242fde` on `claude/kani-t1-shim-wire`: `classify.rs` moves the divert decision into `DivertFacts::divert`, a pure function over the booleans and counts it reads, with the same verdict for every transaction. No recipe change and no dependency change. Measured by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push and pull_request) on x86_64 at `9242fde`, all agreeing. |
 | superseded, the mixnet driver waits on the Nym SDK's send backlog | `5d0e8204147b7d3d28d2c78998fcc70b25618fa720184e6762888ca0c0bf072f` | four commits, `83fd739`, `0b60c60`, `00af8a1` and `fae75b7` on `shim/nym-send-backlog`, merged with main at `5b01e0d`: `nym_driver.rs` takes no new frame while the Nym SDK holds 48 or more unsent packets on its general lane, makes the inbound liveness check progress-aware (deferring at most twice per silence while the backlog shrinks), and includes `sdk_queued_packets` in `report_abandoned!`. Shim code only, `mixnet-driver` feature. No recipe change and no dependency change. Measured by `zero-indexer-shim-reproduce` across four cold builds, two runs of two (push and pull_request), all agreeing. |
 | superseded, zebra-chain 19 and the NU8 turnstile policy | `02e3f95b8262cdde0abc02a6d31ce050bbf311639bfe83de1f1f23bfeef59fa0` | one commit, `9fc6c53` on `claude/sleepy-kirch-e881a3`: `zebra-chain` moves from 15.0.0 to 19.0.0, which parses V7 transactions (ZIP 248), and `classify.rs` counts post-quantum inputs (ZIP 273) for the transparent-only arm and passes through a transparent-only spend too large for the hub frame. No recipe change. Measured by the shim reproduce workflow on the push (run 49184024541), two cold builds on x86_64 agreeing. |
 | superseded, unparseable bytes are refused | `e22dd010002393bdf90c999f4f5e0912dfa92bce3adacd10ad3dca3e57fe2d21` | two commits, `af51974` and `e26498d` on `shim/refuse-unparseable`: `intercept.rs` refuses a `SendTransaction` whose bytes do not parse as one transaction that occupies every byte, with a `SendResponse` error in place of diverting it. No recipe change. Measured by `EXPECTED= sh shim/deploy/reproduce.sh` on arm64 under emulation at `e26498d`, two cold builds agreeing; the shim reproduce workflow on the pull request confirms it on x86_64. |
@@ -183,7 +186,7 @@ Not measured: OCI image digest agreement across machines. Only the binary hash w
 
 The enclave half of the chain is a different claim. [caution/README.md](caution/README.md) records the attested deploy, and [AUDITING.md](../../AUDITING.md) gives the verification procedure.
 
-`EXPECTED_SHA256` is the hash of `HEAD`, and never of your working tree. If you have an uncommitted change to compiled source, `reproduce.sh` can pass for the old tree. `git status --porcelain shim proto vendor` shows such a change. A failed `reproduce.sh` after a commit that changes compiled source is the expected result until you re-baseline.
+`EXPECTED_SHA256` is the hash of `HEAD`, and never of your working tree. If you have an uncommitted change to compiled source, `reproduce.sh` can pass for the old tree. `git status --porcelain shim proto wire vendor` shows such a change. A failed `reproduce.sh` after a commit that changes compiled source is the expected result until you re-baseline.
 
 ## Reproducing this yourself
 
@@ -226,9 +229,9 @@ If your hash is different, do these checks in this sequence:
 1. **In-image paths.** `WORKDIR /usr/src/app/shim` and `CARGO_HOME=/usr/local/cargo` are pinned, and rustc embeds them. A change to either path changes the hash.
 2. **Cache mounts.** If a `--mount=type=cache` is in the Containerfile, `--no-cache` does not clear it, and the build is not cold.
 3. **A `rust-toolchain.toml`.** If one exists and its channel is different from `pallet-rust:1.96.0`, rustup gets a different compiler.
-4. **An edit under `proto/src/` or `vendor/`.** These files are compiled into the binary.
+4. **An edit under `proto/src/`, `wire/src/` or `vendor/`.** These files are compiled into the binary.
 5. **The frontend pin.** Line 1 of the Containerfile is `# syntax=docker/dockerfile:1.26.0@sha256:ecfaec9e…`. A different frontend can make different LLB.
 6. **The commit.** `git archive HEAD` builds the source at `HEAD`. Run `git rev-parse HEAD` to confirm it. If `assemble.sh` prints `shim/deploy/ is NOT COMMITTED`, stop: the context is not pinned to a commit, and its hash cannot be compared with a published hash.
-7. **Uncommitted source.** `assemble.sh` gives no warning for this case. An uncommitted edit under `src/` is not in the build, and the scripts confirm the hash of the committed code. Run `git status --porcelain shim proto vendor` before you trust a result. `assemble.sh` warns about a changed `Containerfile` only.
+7. **Uncommitted source.** `assemble.sh` gives no warning for this case. An uncommitted edit under `src/` is not in the build, and the scripts confirm the hash of the committed code. Run `git status --porcelain shim proto wire vendor` before you trust a result. `assemble.sh` warns about a changed `Containerfile` only.
 
 If the **binary** hash agrees and the **OCI tar** hash does not, the difference is in the packaging layer (the Docker or BuildKit version). The build is deterministic. The binary hash is the claim of this check.

@@ -497,8 +497,8 @@ SHORT=$(git -C "$ZERO_ROOT" rev-parse --short HEAD)
 # looking at. Everything about this deploy is an argument that a specific commit
 # is running inside the enclave, so silently deploying a different one is the
 # one failure that would matter most.
-if [ -n "$(git -C "$ZERO_ROOT" status --porcelain -- shim)" ]; then
-	echo "error: shim has uncommitted changes." >&2
+if [ -n "$(git -C "$ZERO_ROOT" status --porcelain -- shim proto wire vendor)" ]; then
+	echo "error: shim, proto, wire or vendor has uncommitted changes." >&2
 	echo "       This assembles from git archive HEAD, so those changes would" >&2
 	echo "       NOT be deployed. Commit them first." >&2
 	exit 1

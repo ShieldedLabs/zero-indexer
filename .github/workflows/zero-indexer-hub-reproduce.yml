@@ -29,12 +29,14 @@ on:
       - "hub/**"
       - "vendor/**"
       - "proto/**"
+      - "wire/**"
   pull_request:
     paths:
       - ".github/workflows/zero-indexer-hub-reproduce.yml"
       - "hub/**"
       - "vendor/**"
       - "proto/**"
+      - "wire/**"
 
 concurrency:
   group: zero-indexer-hub-reproduce-${{ github.ref }}

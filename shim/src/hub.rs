@@ -36,8 +36,8 @@ use tokio::net::TcpStream;
 
 use crate::nym::{NymError, NymHandle};
 use crate::tls::BackendTls;
-use crate::wire::{LookupReply, WireError};
 use crate::BoxError;
+use zero_indexer_wire::{LookupReply, WireError};
 
 /// The hub's lookup path.
 const TRANSACTION_PATH: &str = "/transaction";
@@ -150,17 +150,17 @@ impl HubClient {
         // but the frame is one format across both transports, and a constant
         // here would be the one field in an otherwise fixed body that is
         // identical on every submission.
-        let mut nonce: crate::wire::Nonce = [0u8; crate::wire::NONCE_BYTES];
+        let mut nonce: zero_indexer_wire::Nonce = [0u8; zero_indexer_wire::NONCE_BYTES];
         rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut nonce);
 
         // Refused HERE rather than by the hub's 413, so an oversized migration
         // costs no dial at all. The budget is the frame's, not the raw body's:
         // the header takes its bite before the transaction does.
-        let frame = match crate::wire::encode_submit(&nonce, tx_bytes) {
+        let frame = match zero_indexer_wire::encode_submit(&nonce, tx_bytes) {
             Ok(frame) => frame,
             Err(_) => {
                 return Ok(Submit::TooLarge {
-                    limit: crate::wire::MAX_NYM_TX_BYTES,
+                    limit: zero_indexer_wire::MAX_NYM_TX_BYTES,
                 })
             }
         };
@@ -201,7 +201,7 @@ impl HubClient {
         // the hub's frame, which is nine bytes wider than the mixnet tx budget.
         if parts.status == StatusCode::PAYLOAD_TOO_LARGE {
             return Ok(Submit::TooLarge {
-                limit: crate::wire::FRAME_BYTES,
+                limit: zero_indexer_wire::FRAME_BYTES,
             });
         }
 

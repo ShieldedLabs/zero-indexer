@@ -19,9 +19,7 @@ use zero_indexer_hub::chain::ChainClient;
 use zero_indexer_hub::nym::{run_listener, Received, SenderTag};
 use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::Hub;
-use zero_indexer_hub::wire::{
-    encode_lookup, encode_submit, MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES,
-};
+use zero_indexer_wire::{encode_lookup, encode_submit, MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES};
 
 /// A `tracing` writer that keeps everything in memory.
 #[derive(Clone, Default)]

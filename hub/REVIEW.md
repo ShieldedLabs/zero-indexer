@@ -38,7 +38,7 @@ compute both from the bytes. An Ack that echoes a computed txid breaks the
 shim's correlation when the two txids disagree. A request nonce cannot
 disagree.
 
-**Status.** Implemented as `SubmitV1` and `AckV1` in `src/wire.rs`. The Ack
+**Status.** Implemented as `SubmitV1` and `AckV1` in `wire/src/lib.rs`. The Ack
 echoes the 16-byte nonce. The Nym mixnet encrypts the frame, and the code has
 no separate sealing layer. Over HTTP, the hub returns the txid that it
 computes from the bytes.

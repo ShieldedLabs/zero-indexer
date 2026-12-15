@@ -1,7 +1,8 @@
 #!/bin/sh
 # Assemble the zero-indexer-hub build context: a partial mirror of the zero repo
 # containing the hub plus the vendor/ crates its [patch] sections name.
-# It also carries zero-indexer-proto, the path crate both binaries share.
+# It also carries zero-indexer-proto and zero-indexer-wire, the path crates both
+# binaries share.
 # zebra-chain comes from crates.io, pinned by the committed Cargo.lock. Sibling of shim/deploy/assemble.sh, with the same shape.
 #
 # Everything comes out of `git archive HEAD`, never the working tree. Three
@@ -76,6 +77,14 @@ git -C "$ZERO_ROOT" archive HEAD -o "$STAGE/proto.tar" \
 	proto/Cargo.toml \
 	proto/src
 tar -xpf "$STAGE/proto.tar" -C "$DEST"
+
+# zero-indexer-wire, which hub/Cargo.toml names as `../wire`. Only the manifest
+# and the source go in: the tests, the golden-vector fixture and wire/Cargo.lock
+# take no part in the build.
+git -C "$ZERO_ROOT" archive HEAD -o "$STAGE/wire.tar" \
+	wire/Cargo.toml \
+	wire/src
+tar -xpf "$STAGE/wire.tar" -C "$DEST"
 
 # Also not needed: a rust-toolchain.toml. The hub's own lockfile is
 # authoritative, and the pinned pallet-rust digest is the toolchain.
