@@ -8,6 +8,8 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+## v0.3.0 - 2026-12-15
+
 ### Changed
 
 - The hub binary carries the mainnet and testnet Sapling nullifiers from
@@ -22,6 +24,11 @@ changelog under `zero-indexer`.
   and the wallet was told "sent". Neither the hub nor the operator sees the
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
+- The shim and the hub parse NU8 transactions (version 7, ZIP 248). They move
+  to `zebra-chain` 19. V5 and V6 stay valid. A post-quantum transparent input
+  (ZIP 273) counts as a transparent input. A transparent-only spend larger
+  than the mixnet frame passes through to the operator's indexer, where it
+  was refused.
 - The shim lane cost counts 2 for each JoinSplit, as ZIP 218 and the hub do.
   With a hub, a V1 to V4 transaction that carries Sapling data is refused at
   the shim whether or not it fits its lane, so the operator's indexer does not
@@ -60,8 +67,7 @@ changelog under `zero-indexer`.
 - The hub carries a patched copy of `nym-sphinx-chunking` in `vendor/`. It
   drops a linked fragment, one from a set larger than 64, or one whose payload
   exceeds a regular sphinx packet, and holds at most 1024 incomplete sets.
-  Before, any sender to the hub's Nym address could keep incomplete sets in
-  memory for 30 minutes each, with no cap.
+  Past that cap it evicts the set that received a fragment least recently.
 
 ## v0.2.0 - 2026-12-09
 
