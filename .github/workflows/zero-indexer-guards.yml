@@ -335,6 +335,9 @@ jobs:
         working-directory: hub
         run: cargo test --all-targets --features mixnet-driver
 
+      - name: vendored nym-sphinx-chunking tests
+        run: cargo test --manifest-path vendor/nym-sphinx-chunking/Cargo.toml
+
       - name: shim tests (mixnet-driver)
         working-directory: shim
         run: cargo test --all-targets --features mixnet-driver

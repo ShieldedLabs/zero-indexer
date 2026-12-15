@@ -5125,7 +5125,6 @@ dependencies = [
 [[package]]
 name = "nym-sphinx-chunking"
 version = "1.21.5-rc.1"
-source = "git+https://github.com/nymtech/nym?tag=nym-binaries-v2026.15-bydgoszcz#451c2aa3692fc4dc00041b74a352d4158176d9c0"
 dependencies = [
  "dashmap",
  "log",
