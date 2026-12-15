@@ -3,8 +3,8 @@
 # every incomplete fragment set for 30 minutes with no count or byte cap, and
 # the sender chooses the set id, the total and the position. Anyone who has
 # the hub's Nym address could hold enclave memory at a low packet rate. This
-# copy caps the incomplete sets by count and by bytes (see
-# src/reconstruction.rs, MAX_INCOMPLETE_SETS and MAX_INCOMPLETE_BYTES). The
+# copy caps a set at 64 fragments and holds at most 1024 incomplete sets (see
+# src/reconstruction.rs). The
 # rest is verbatim; workspace dependencies are written out.
 
 [package]

@@ -238,7 +238,7 @@ opt-level = 3
 # binds when nym-sdk is in the graph, i.e. with mixnet-driver.
 [patch."https://github.com/nymtech/nym"]
 nym-upgrade-mode-check = { path = "../vendor/nym-upgrade-mode-check" }
-# Caps the SDK's incomplete fragment sets by count and bytes; see
+# Caps the SDK's incomplete fragment sets; see
 # vendor/nym-sphinx-chunking/Cargo.toml.
 nym-sphinx-chunking = { path = "../vendor/nym-sphinx-chunking" }
 
