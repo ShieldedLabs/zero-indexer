@@ -931,6 +931,7 @@ fn json(code: StatusCode, value: &serde_json::Value) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use crate::batcher::TipGuard;
+    use crate::chain::HeightNullifiers;
     use crate::spent::ChainNullifiers;
 
     #[test]
@@ -989,7 +990,12 @@ mod tests {
         let mined = crate::admission::inspect(PROVEN_A).orchard_nullifiers;
         let revealed = Arc::new(ChainNullifiers::new(2));
         for endpoint in 0..2 {
-            revealed.record(endpoint, 1, 100, vec![(1, mined.clone())]);
+            revealed.record(
+                endpoint,
+                1,
+                100,
+                vec![(1, HeightNullifiers::shielded(mined.clone()))],
+            );
         }
         // The tracker stays unbound, so the queue has no holdoff.
         let queue = Arc::new(Queue::watching(revealed));
