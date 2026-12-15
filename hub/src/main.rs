@@ -15,7 +15,7 @@ use zero_indexer_hub::admission;
 use zero_indexer_hub::batcher::{self, BatchParams, TipGuard, TipTracker};
 use zero_indexer_hub::chain::ChainClient;
 use zero_indexer_hub::config::{Config, Network};
-use zero_indexer_hub::queue::Queue;
+use zero_indexer_hub::queue::{self, Queue};
 use zero_indexer_hub::server::{self, Hub};
 use zero_indexer_hub::spent;
 use zero_indexer_hub::tip_guard;
@@ -91,7 +91,10 @@ async fn main() -> Result<(), BoxError> {
         spent::ChainNullifiers::new(chain.endpoint_count())
             .with_pinned(spent::pinned(config.network)),
     );
-    let queue = Arc::new(Queue::watching(revealed.clone()));
+    let queue = Arc::new(
+        Queue::watching(revealed.clone())
+            .closing_sapling_from(queue::nu8_activation(config.network)),
+    );
     queue.set_schedule(params.flush_budget, params.hold_span());
     let tip = Arc::new(TipTracker::new(guard));
 

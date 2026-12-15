@@ -19,6 +19,19 @@ changelog under `zero-indexer`.
   The shim and the hub move to `zebra-chain` 20.0.0 and the final
   `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent`
   0.13.0, `orchard` 0.17.0 and `sapling-crypto` 0.10.0.
+- The hub refuses (`rejected`) a V7 transaction that breaks a
+  transaction-local consensus rule of ZIP 248 or ZIP 219, by
+  `zcash_primitives`' `check_v7_consensus_rules`, before any proof check and
+  in every lane. A V7 transaction that pays into the Sapling pool, which
+  ZIP 219 makes invalid from NU8, used to take a proven slot and fail at the
+  node. The check reads no chain state and infers no activation height. A
+  V7 transaction with a bundle type `zcash_primitives` does not know is still
+  queued. The shim is unchanged.
+- From NU8 (mainnet 3,685,000, testnet 4,726,000), judged at the next
+  block, the hub refuses (`rejected`) a transaction of any version that pays
+  into the Sapling pool, or a coinbase with a Sapling output (ZIP 219). Before
+  NU8 such a V4, V5 or V6 transaction is still taken. On regtest the node
+  alone judges it.
 
 ## v0.3.0 - 2026-12-15
 
