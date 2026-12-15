@@ -694,6 +694,40 @@ mod tests {
             assert_eq!(classify(bytes), classify_with_evidence(bytes).class);
         }
     }
+
+    /// One JoinSplit is weight 2. A Sapling cost one under the lane cap fits;
+    /// the same cost plus one JoinSplit does not. Intercept refuses a V1 to V4
+    /// with Sapling data either way.
+    #[test]
+    fn one_joinsplit_crosses_the_sapling_lane_cap() {
+        fn facts(
+            joinsplits: usize,
+            spends: usize,
+            outputs: usize,
+            transparent_inputs: bool,
+        ) -> DivertFacts {
+            DivertFacts {
+                orchard: false,
+                sapling: true,
+                ironwood: false,
+                spends_outpoint: false,
+                transparent_inputs,
+                joinsplits,
+                sapling_spends: spends,
+                sapling_outputs: outputs,
+                orchard_actions: 0,
+                ironwood_actions: 0,
+                len: 0,
+            }
+        }
+
+        // Proven cap 216. 200 spends + 15 outputs = 215; one JoinSplit makes 217.
+        assert!(facts(0, 200, 15, false).divertible_sapling());
+        assert!(!facts(1, 200, 15, false).divertible_sapling());
+        // Unverified cap 64. 63 outputs fit; one JoinSplit makes 65.
+        assert!(facts(0, 0, 63, true).divertible_sapling());
+        assert!(!facts(1, 0, 63, true).divertible_sapling());
+    }
 }
 
 #[cfg(test)]

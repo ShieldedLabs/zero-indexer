@@ -23,9 +23,9 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 - The shim lane cost counts 2 for each JoinSplit, as ZIP 218 and the hub do.
-  A V4 transaction with Sapling data and JoinSplits near its lane cap now
-  passes through to the operator's indexer, where v0.2.0 refused it as a
-  retired format.
+  With a hub, a V1 to V4 transaction that carries Sapling data is refused at
+  the shim whether or not it fits its lane, so the operator's indexer does not
+  see it. A V1 to V4 the classifier would divert was already refused.
 
 ### Fixed
 
