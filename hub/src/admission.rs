@@ -1036,11 +1036,15 @@ pub(crate) mod tests {
 
     #[test]
     fn a_v7_transparent_spend_pays_zip_317_on_its_stated_fee() {
-        // Revision 3 prices a single-key Bonsai input at about 50 logical
-        // actions, 20 000 zat at 400 zat each.
+        // Revision 3 (ZIP 273) prices PQ input bytes P at
+        // `ceiling((5 * T + P) / 800)` logical actions, legacy bytes T at five
+        // times the weight. This single-key Bonsai input is about 7 843 bytes,
+        // so 10 actions, 4 000 zat at 400 zat each. zebra-chain 19 divided P by
+        // 160 (about 50 actions, 20 000 zat) and refused wallets that pay the
+        // real fee.
         let tx = Transaction::zcash_deserialize(&v7_pq_spend(0)[..]).unwrap();
         let conventional = u64::from(zip317::conventional_fee(&tx));
-        assert!((19_000..=21_000).contains(&conventional), "{conventional}");
+        assert_eq!(conventional, 4_000);
 
         assert!(inspect(&v7_pq_spend(0)).underpaid);
         assert!(inspect(&v7_pq_spend(conventional - 400)).underpaid);
@@ -1052,6 +1056,26 @@ pub(crate) mod tests {
         let queue = crate::queue::Queue::new();
         assert!(matches!(
             queue.admit(&v7_pq_spend(0), 1_000, 10, 10),
+            crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
+        ));
+    }
+
+    #[test]
+    fn a_v7_transparent_spend_paying_the_revision_3_fee_is_admitted() {
+        // What a wallet on zcash_primitives 0.32.0 pays for one single-key
+        // Bonsai input: 10 logical actions. 400 zat less is one action short.
+        let paid = inspect(&v7_pq_spend(4_000));
+        assert_eq!(paid.lane, Lane::Transparent);
+        assert!(!paid.underpaid);
+        assert!(inspect(&v7_pq_spend(3_600)).underpaid);
+
+        let queue = crate::queue::Queue::new();
+        assert!(matches!(
+            queue.admit(&v7_pq_spend(4_000), 1_000, 10, 10),
+            crate::queue::Admission::Admitted { .. }
+        ));
+        assert!(matches!(
+            queue.admit(&v7_pq_spend(3_600), 1_000, 10, 10),
             crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
         ));
     }

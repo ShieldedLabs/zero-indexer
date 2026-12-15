@@ -8,6 +8,18 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Fixed
+
+- The hub prices a post-quantum input (ZIP 273) by ZIP 317 Revision 3,
+  `ceiling((5 * T + P) / 800)` logical actions for legacy input bytes `T` and
+  PQ input bytes `P`. A single-key Bonsai spend (one input of about 7 843
+  bytes) costs 10 logical actions, 4 000 zat. `zebra-chain` 19 divided all
+  input bytes by 160, about 50 actions or 20 000 zat, so the hub refused
+  wallets that pay the fee Zebra 8.0.0 and `zcash_primitives` 0.32.0 charge.
+  The shim and the hub move to `zebra-chain` 20.0.0 and the final
+  `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent`
+  0.13.0, `orchard` 0.17.0 and `sapling-crypto` 0.10.0.
+
 ## v0.3.0 - 2026-12-15
 
 ### Changed
