@@ -8,31 +8,6 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
-### Fixed
-
-- The hub prices a post-quantum input (ZIP 273) by ZIP 317 Revision 3,
-  `ceiling((5 * T + P) / 800)` logical actions for legacy input bytes `T` and
-  PQ input bytes `P`. A single-key Bonsai spend (one input of about 7 843
-  bytes) costs 10 logical actions, 4 000 zat. `zebra-chain` 19 divided all
-  input bytes by 160, about 50 actions or 20 000 zat, so the hub refused
-  wallets that pay the fee Zebra 8.0.0 and `zcash_primitives` 0.32.0 charge.
-  The shim and the hub move to `zebra-chain` 20.0.0 and the final
-  `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent`
-  0.13.0, `orchard` 0.17.0 and `sapling-crypto` 0.10.0.
-- The hub refuses (`rejected`) a V7 transaction that breaks a
-  transaction-local consensus rule of ZIP 248 or ZIP 219, by
-  `zcash_primitives`' `check_v7_consensus_rules`, before any proof check and
-  in every lane. A V7 transaction that pays into the Sapling pool, which
-  ZIP 219 makes invalid from NU8, used to take a proven slot and fail at the
-  node. The check reads no chain state and infers no activation height. A
-  V7 transaction with a bundle type `zcash_primitives` does not know is still
-  queued. The shim is unchanged.
-- From NU8 (mainnet 3,685,000, testnet 4,726,000), judged at the next
-  block, the hub refuses (`rejected`) a transaction of any version that pays
-  into the Sapling pool, or a coinbase with a Sapling output (ZIP 219). Before
-  NU8 such a V4, V5 or V6 transaction is still taken. On regtest the node
-  alone judges it.
-
 ## v0.3.0 - 2026-12-15
 
 ### Changed
@@ -50,7 +25,7 @@ changelog under `zero-indexer`.
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
 - The shim and the hub parse NU8 transactions (version 7, ZIP 248). They move
-  to `zebra-chain` 19. V5 and V6 stay valid. A post-quantum transparent input
+  to `zebra-chain` 20. V5 and V6 stay valid. A post-quantum transparent input
   (ZIP 273) counts as a transparent input. A transparent-only spend larger
   than the mixnet frame passes through to the operator's indexer, where it
   was refused.
@@ -93,6 +68,28 @@ changelog under `zero-indexer`.
   drops a linked fragment, one from a set larger than 64, or one whose payload
   exceeds a regular sphinx packet, and holds at most 1024 incomplete sets.
   Past that cap it evicts the set that received a fragment least recently.
+- The hub prices a post-quantum input (ZIP 273) by ZIP 317 Revision 3,
+  `ceiling((5 * T + P) / 800)` logical actions for legacy input bytes `T` and
+  PQ input bytes `P`. A single-key Bonsai spend (one input of about 7 843
+  bytes) costs 10 logical actions, 4 000 zat. `zebra-chain` 19 divided all
+  input bytes by 160, about 50 actions or 20 000 zat, so the hub refused
+  wallets that pay the fee Zebra 8.0.0 and `zcash_primitives` 0.32.0 charge.
+  The shim and the hub move to `zebra-chain` 20.0.0 and the final
+  `zcash_primitives` 0.32.0, `zcash_protocol` 0.12.0, `zcash_transparent`
+  0.13.0, `orchard` 0.17.0 and `sapling-crypto` 0.10.0.
+- The hub refuses (`rejected`) a V7 transaction that breaks a
+  transaction-local consensus rule of ZIP 248 or ZIP 219, by
+  `zcash_primitives`' `check_v7_consensus_rules`, before any proof check and
+  in every lane. A V7 transaction that pays into the Sapling pool, which
+  ZIP 219 makes invalid from NU8, used to take a proven slot and fail at the
+  node. The check reads no chain state and infers no activation height. A
+  V7 transaction with a bundle type that `zcash_primitives` does not know is still
+  queued. The shim is unchanged.
+- From NU8 (mainnet 3,685,000, testnet 4,726,000), judged at the next
+  block, the hub refuses (`rejected`) a transaction of any version that pays
+  into the Sapling pool, or a coinbase with a Sapling output (ZIP 219). Before
+  NU8 such a V4, V5 or V6 transaction is still taken. On regtest the node
+  alone judges it.
 
 ## v0.2.0 - 2026-12-09
 
