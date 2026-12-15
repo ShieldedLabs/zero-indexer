@@ -341,44 +341,43 @@ impl MessageReconstructor {
         let set_id = fragment.id();
         let set_len = fragment.total_fragments();
 
+        // A hub frame is one 64 KiB frame and fits in one set. Refuse linked sets.
+        if fragment.previous_fragments_set_id().is_some()
+            || fragment.next_fragments_set_id().is_some()
+        {
+            debug!("fragment for set id {set_id} carries a linked set id; dropping it");
+            return None;
+        }
+
         // The first fragment of a set sizes its buffer. A later fragment that
         // declares another total would index past it.
-        if let Some(buf) = self.reconstructed_sets.get(&set_id) {
+        if let Some(buf) = self.reconstructed_sets.get_mut(&set_id) {
             if buf.fragments.len() != set_len as usize {
-                warn!("fragment for set id {set_id} declares another set size; dropping it");
+                debug!("fragment for set id {set_id} declares another set size; dropping it");
                 return None;
             }
+            let before = buf.bytes;
+            buf.insert_fragment(fragment);
+            self.bytes = self.bytes.saturating_sub(before).saturating_add(buf.bytes);
+        } else {
+            let mut buf = ReconstructionBuffer::new(set_len);
+            buf.insert_fragment(fragment);
+            self.bytes = self.bytes.saturating_add(buf.bytes);
+            self.reconstructed_sets.insert(set_id, buf);
         }
 
-        let is_new = !self.reconstructed_sets.contains_key(&set_id);
-        if is_new {
-            while self.reconstructed_sets.len() >= Self::MAX_INCOMPLETE_SETS {
-                if !self.evict_oldest(set_id) {
-                    break;
-                }
-            }
+        if self.is_message_fully_received(set_id) {
+            return Some(self.reconstruct_message(set_id));
         }
 
-        let buf = self
-            .reconstructed_sets
-            .entry(set_id)
-            .or_insert_with(|| ReconstructionBuffer::new(set_len));
-
-        let before = if is_new { 0 } else { buf.bytes };
-        buf.insert_fragment(fragment);
-        let after = buf.bytes;
-        self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
-        while self.bytes > Self::MAX_INCOMPLETE_BYTES {
+        while self.reconstructed_sets.len() > Self::MAX_INCOMPLETE_SETS
+            || self.bytes > Self::MAX_INCOMPLETE_BYTES
+        {
             if !self.evict_oldest(set_id) {
                 break;
             }
         }
-
-        if self.is_message_fully_received(set_id) {
-            Some(self.reconstruct_message(set_id))
-        } else {
-            None
-        }
+        None
     }
 
     /// Given raw `Fragment` data, tries to decode and return it.
@@ -695,6 +694,92 @@ mod message_reconstructor {
     }
 
     #[test]
+    fn cyclic_linked_sets_are_dropped() {
+        let mut reconstructor = MessageReconstructor::default();
+        let frag1 = Fragment::try_new(
+            &[1u8; 16],
+            1,
+            1,
+            1,
+            Some(2),
+            None,
+            AVAILABLE_PLAINTEXT_SIZE,
+        )
+        .unwrap();
+        let frag2 = Fragment::try_new(
+            &[2u8; 16],
+            2,
+            1,
+            1,
+            Some(1),
+            None,
+            AVAILABLE_PLAINTEXT_SIZE,
+        )
+        .unwrap();
+        assert!(reconstructor.insert_new_fragment(frag1).is_none());
+        assert!(reconstructor.insert_new_fragment(frag2).is_none());
+        assert!(reconstructor.reconstructed_sets.is_empty());
+        assert_eq!(reconstructor.bytes, 0);
+    }
+
+    #[test]
+    fn asymmetric_linked_sets_are_dropped() {
+        let mut reconstructor = MessageReconstructor::default();
+        // Set 2 has total=255 and post-links to missing set 3; set 1 pre-links to set 2.
+        let frag2 = Fragment::try_new(
+            &vec![2u8; crate::fragment::linked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)],
+            2,
+            u8::MAX,
+            u8::MAX,
+            None,
+            Some(3),
+            AVAILABLE_PLAINTEXT_SIZE,
+        )
+        .unwrap();
+        let frag1 = Fragment::try_new(
+            &[1u8; 16],
+            1,
+            1,
+            1,
+            Some(2),
+            None,
+            AVAILABLE_PLAINTEXT_SIZE,
+        )
+        .unwrap();
+        assert!(reconstructor.insert_new_fragment(frag2).is_none());
+        assert!(reconstructor.insert_new_fragment(frag1).is_none());
+        assert!(reconstructor.reconstructed_sets.is_empty());
+        assert_eq!(reconstructor.bytes, 0);
+    }
+
+    #[test]
+    fn single_fragment_message_at_cap_does_not_evict() {
+        let mut reconstructor = MessageReconstructor::default();
+        for _ in 0..MessageReconstructor::MAX_INCOMPLETE_SETS {
+            let raw = incomplete_set(2);
+            assert!(insert(&mut reconstructor, &raw[0]).is_none());
+        }
+        assert_eq!(
+            reconstructor.reconstructed_sets.len(),
+            MessageReconstructor::MAX_INCOMPLETE_SETS
+        );
+
+        let message = vec![42u8; 32];
+        let raw: Vec<_> =
+            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
+                .into_iter()
+                .flat_map(|fragment_set| fragment_set.into_iter())
+                .map(|x| x.into_bytes())
+                .collect();
+        assert_eq!(raw.len(), 1);
+        assert_eq!(insert(&mut reconstructor, &raw[0]).unwrap().0, message);
+        assert_eq!(
+            reconstructor.reconstructed_sets.len(),
+            MessageReconstructor::MAX_INCOMPLETE_SETS
+        );
+    }
+
+    #[test]
     fn incomplete_sets_are_capped_by_bytes() {
         let mut reconstructor = MessageReconstructor::default();
         for _ in 0..400 {
@@ -805,284 +890,6 @@ mod message_reconstructor {
 
         let first_set_id = Fragment::try_from_bytes(&raw_fragments[0]).unwrap().id();
         reconstructor.check_back_chain(first_set_id);
-    }
-
-    #[test]
-    fn checking_front_chain_returns_false_for_complete_set_but_incomplete_message() {
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        // note that first set is not fully inserted
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize - 1) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[255].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[256].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let second_set_id = Fragment::try_from_bytes(&raw_fragments[255]).unwrap().id();
-        assert!(!reconstructor.check_front_chain(second_set_id));
-    }
-
-    #[test]
-    fn checking_back_chain_returns_false_for_complete_set_but_incomplete_message() {
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        // notice that entirety of second set is not inserted
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[255].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let first_set_id = Fragment::try_from_bytes(&raw_fragments[0]).unwrap().id();
-
-        assert!(!reconstructor.check_back_chain(first_set_id));
-    }
-
-    #[test]
-    fn checking_front_chain_returns_true_for_if_there_are_no_more_front_sets() {
-        // case of 2 sets: [id1 -- id2], where id1 is completed and being checked
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        // notice that entirety of second set is not inserted
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[255].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let first_set_id = Fragment::try_from_bytes(&raw_fragments[0]).unwrap().id();
-
-        assert!(reconstructor.check_front_chain(first_set_id));
-    }
-
-    #[test]
-    fn checking_back_chain_returns_true_for_if_there_are_no_more_back_sets() {
-        // case of 2 sets: [id1 -- id2], where id2 is completed and being checked
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message =
-            vec![42u8; max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE) + 123];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        // note that first set is not fully inserted
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize - 1) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[255].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let second_set_id = Fragment::try_from_bytes(&raw_fragments[255]).unwrap().id();
-        assert!(reconstructor.check_back_chain(second_set_id));
-    }
-
-    #[test]
-    fn checking_front_chain_returns_true_for_complete_front_chain() {
-        // case of 3 sets: [id1 -- id2 -- id3], where id1 and id2 are completed and id2 is being checked
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + two_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize * 2) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        // notice that entirety of third set is not inserted
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[(u8::MAX as usize) * 2].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let second_set_id = Fragment::try_from_bytes(&raw_fragments[300]).unwrap().id();
-
-        assert!(reconstructor.check_front_chain(second_set_id));
-    }
-
-    #[test]
-    fn checking_back_chain_returns_true_for_complete_back_chain() {
-        // case of 3 sets: [id1 -- id2 -- id3], where id2 and id3 are completed and id2 is being checked
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + two_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        // note that first set is not fully inserted
-        for raw_fragment in raw_fragments.iter().skip(1).take(u8::MAX as usize * 2 - 1) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[(u8::MAX as usize) * 2].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let second_set_id = Fragment::try_from_bytes(&raw_fragments[300]).unwrap().id();
-
-        assert!(reconstructor.check_back_chain(second_set_id));
     }
 
     #[test]
@@ -1199,103 +1006,6 @@ mod message_reconstructor {
 
         let second_set_id = Fragment::try_from_bytes(&raw_fragments2[255]).unwrap().id();
         assert!(reconstructor.find_starting_set_id(second_set_id).is_none());
-    }
-
-    #[test]
-    fn finding_starting_set_id_returns_expected_starting_id() {
-        let mut reconstructor = MessageReconstructor::default();
-
-        let message = vec![
-            42u8;
-            max_one_way_linked_set_payload_length(AVAILABLE_PLAINTEXT_SIZE)
-                + unlinked_fragment_payload_max_len(AVAILABLE_PLAINTEXT_SIZE)
-                + 123
-        ];
-        let raw_fragments: Vec<_> =
-            crate::split_into_sets(&mut rand::rngs::OsRng, &message, AVAILABLE_PLAINTEXT_SIZE)
-                .into_iter()
-                .flat_map(|fragment_set| fragment_set.into_iter())
-                .map(|x| x.into_bytes())
-                .collect();
-
-        for raw_fragment in raw_fragments.iter().take(u8::MAX as usize) {
-            assert!(
-                reconstructor
-                    .insert_new_fragment(
-                        reconstructor
-                            .recover_fragment(raw_fragment.clone())
-                            .unwrap()
-                    )
-                    .is_none()
-            );
-        }
-
-        // notice that entirety of second set is not inserted
-        assert!(
-            reconstructor
-                .insert_new_fragment(
-                    reconstructor
-                        .recover_fragment(raw_fragments[255].clone())
-                        .unwrap()
-                )
-                .is_none()
-        );
-
-        let first_set_id = Fragment::try_from_bytes(&raw_fragments[0]).unwrap().id();
-        assert_eq!(
-            reconstructor.find_starting_set_id(first_set_id),
-            Some(first_set_id)
-        );
-
-        reconstructor.reconstructed_sets.insert(
-            12345,
-            ReconstructionBuffer {
-                is_complete: true,
-                previous_fragments_set_id: None,
-                next_fragments_set_id: Some(1234),
-                fragments: vec![],
-                last_fragment_timestamp: Instant::now(),
-                bytes: 0,
-            },
-        );
-
-        reconstructor.reconstructed_sets.insert(
-            1234,
-            ReconstructionBuffer {
-                is_complete: true,
-                previous_fragments_set_id: Some(12345),
-                next_fragments_set_id: Some(123),
-                fragments: vec![],
-                last_fragment_timestamp: Instant::now(),
-                bytes: 0,
-            },
-        );
-
-        reconstructor.reconstructed_sets.insert(
-            123,
-            ReconstructionBuffer {
-                is_complete: true,
-                previous_fragments_set_id: Some(1234),
-                next_fragments_set_id: Some(12),
-                fragments: vec![],
-                last_fragment_timestamp: Instant::now(),
-                bytes: 0,
-            },
-        );
-
-        reconstructor.reconstructed_sets.insert(
-            12,
-            ReconstructionBuffer {
-                is_complete: true,
-                previous_fragments_set_id: Some(123),
-                next_fragments_set_id: None,
-                fragments: vec![],
-                last_fragment_timestamp: Instant::now(),
-                bytes: 0,
-            },
-        );
-
-        assert_eq!(reconstructor.find_starting_set_id(12), Some(12345));
     }
 
     #[test]

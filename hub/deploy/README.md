@@ -48,7 +48,8 @@ and rustls on `aws-lc-rs`. The hub has no rocksdb and no `libzcash_script`.
 3. `RUSTFLAGS`, `SOURCE_DATE_EPOCH`, `CARGO_HOME`, `WORKDIR`.
 4. The committed `Cargo.lock` (it pins `zebra-chain` `=15.0.0` from crates.io
    by checksum), `proto/src/` and `wire/src/`. The archive also contains the vendored
-   `nym-upgrade-mode-check` (the crypto-common `[patch]` target) and the two
+   `nym-upgrade-mode-check` (the crypto-common `[patch]` target),
+   `nym-sphinx-chunking` (the fragment-cap `[patch]` target), and the two
    `webpki-roots` copies (the eMudhra-distrust `[patch.crates-io]` targets).
 5. **Network exception for the mixnet-driver build.** The compile `RUN` keeps
    the network on. The `build.rs` of `nym-network-defaults` runs
