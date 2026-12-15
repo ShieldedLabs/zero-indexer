@@ -228,7 +228,9 @@ pub enum Refusal {
     /// tell the wallet), and minting a new code would make an older shim answer
     /// `UnknownRefusal` for the length of any rolling deploy.
     Draining,
-    /// A proof or signature did not verify, this hub already published these
+    /// The transaction underpays ZIP 317, a V7 transaction breaks a
+    /// transaction-local consensus rule (ZIP 248, ZIP 219), a proof or
+    /// signature did not verify, this hub already published these
     /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
     /// same note. Over HTTP the reason is `rejected`; on the wire it
@@ -936,10 +938,12 @@ impl Queue {
         // admitted with no txid and no expiry, in the unverified lane.
         let inspected = admission::inspect(tx_bytes);
 
-        // Cheap byte-static check for proven-lane candidates before proof
-        // verification: refuse transactions that fail zebra-chain's ZIP 317
-        // mempool fee rules.
-        if inspected.underpaid {
+        // Cheap byte-static checks before proof verification: refuse
+        // transactions that fail zebra-chain's ZIP 317 mempool fee rules, and
+        // a V7 transaction that breaks a transaction-local consensus rule of
+        // ZIP 248 or ZIP 219 (such as value into the Sapling pool), which the
+        // node would refuse after it took a slot.
+        if inspected.underpaid || inspected.breaks_v7_rules {
             return Admission::Refused(Refusal::Rejected);
         }
 

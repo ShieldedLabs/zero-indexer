@@ -166,6 +166,10 @@ pub struct Inspected {
     /// proof verification. A transparent spend before V7 is never underpaid
     /// here: its fee needs the prevouts.
     pub underpaid: bool,
+    /// `true` when a V7 transaction, in any lane, breaks a transaction-local
+    /// consensus rule of ZIP 248 or ZIP 219: [`breaks_v7_rules`]. Never set
+    /// before V7.
+    pub breaks_v7_rules: bool,
     pending: Option<Pending>,
 }
 
@@ -240,6 +244,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         transparent_outputs: 0,
         shielded_cost: 0,
         underpaid: false,
+        breaks_v7_rules: false,
         pending: None,
     };
 
@@ -262,6 +267,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     // `outputs()` counts legacy outputs only.
     inspected.transparent_outputs = tx.outputs().len().saturating_add(tx.pq_output_count());
     inspected.shielded_cost = shielded_cost(&tx);
+    inspected.breaks_v7_rules = breaks_v7_rules(&tx, tx_bytes);
 
     if tx.has_orchard_shielded_data() || tx.has_sapling_shielded_data() {
         if let Some(pending) = prove_candidate(&tx) {
@@ -465,6 +471,32 @@ fn transparent_underpaid(tx: Transaction, tx_bytes: &[u8]) -> bool {
         return true;
     };
     !fee_passes_zip317(tx, miner_fee, tx_bytes.len())
+}
+
+/// Whether a V7 transaction breaks a transaction-local consensus rule, by
+/// `zcash_primitives`'s `check_v7_consensus_rules`: ZIP 248's rules, and
+/// ZIP 219's from NU8 (no value into the Sapling pool, and no Sapling output
+/// in a coinbase). It checks no proof, no signature and no chain state, and
+/// infers no activation height. Before V7 nothing here applies.
+///
+/// A transaction `zcash_primitives` cannot read, or one with a bundle type it
+/// does not know (`UnsupportedBundles`), is not refused here: a hub that lags
+/// an upgrade keeps queueing what it cannot judge, and the node decides.
+fn breaks_v7_rules(tx: &Transaction, tx_bytes: &[u8]) -> bool {
+    use zcash_primitives::transaction::{Transaction as RawTx, V7ConsensusError};
+    use zcash_protocol::consensus::BranchId;
+
+    if tx.version() < 7 {
+        return false;
+    }
+    // As in `transparent_underpaid`: a V7 header names its own branch.
+    let Ok(raw) = RawTx::read(tx_bytes, BranchId::Nu8) else {
+        return false;
+    };
+    match raw.check_v7_consensus_rules() {
+        Ok(()) | Err(V7ConsensusError::UnsupportedBundles) => false,
+        Err(_) => true,
+    }
 }
 
 /// The hash of one bundle's proof inputs. Equal keys mean the same proof; a
@@ -1067,6 +1099,7 @@ pub(crate) mod tests {
         let paid = inspect(&v7_pq_spend(4_000));
         assert_eq!(paid.lane, Lane::Transparent);
         assert!(!paid.underpaid);
+        assert!(!paid.breaks_v7_rules);
         assert!(inspect(&v7_pq_spend(3_600)).underpaid);
 
         let queue = crate::queue::Queue::new();
@@ -1078,6 +1111,231 @@ pub(crate) mod tests {
             queue.admit(&v7_pq_spend(3_600), 1_000, 10, 10),
             crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
         ));
+    }
+
+    /// The V7 transaction rules of `zcash_primitives`, for asserting which
+    /// rule a test transaction breaks.
+    fn v7_rules(bytes: &[u8]) -> Result<(), zcash_primitives::transaction::V7ConsensusError> {
+        use zcash_primitives::transaction::Transaction as RawTx;
+        use zcash_protocol::consensus::BranchId;
+
+        RawTx::read(bytes, BranchId::Nu8)
+            .expect("a test transaction parses")
+            .check_v7_consensus_rules()
+    }
+
+    /// [`V7_SAPLING_TO_IRONWOOD`] with its values turned around: the Sapling
+    /// bundle takes in what it gave out, so value enters the Sapling pool, and
+    /// the Ironwood bundle gives out enough to leave the transparent outputs
+    /// and the fee as they were. Its
+    /// proofs no longer match the values; the hub refuses it before it checks
+    /// a proof.
+    fn v7_into_sapling() -> Vec<u8> {
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData};
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+
+        let tx = RawTx::read(V7_SAPLING_TO_IRONWOOD, BranchId::Nu8)
+            .expect("a fixture parses")
+            .into_data();
+        let transparent = tx.transparent_bundle().cloned();
+        let paid_out: i64 = transparent
+            .iter()
+            .inspect(|bundle| assert_eq!(bundle.prevouts().count(), 0))
+            .flat_map(|bundle| bundle.output_values())
+            .map(|value| i64::try_from(u64::from(value)).unwrap())
+            .sum();
+        let fee = tx
+            .fee_paid(|_| Ok::<_, BalanceError>(None))
+            .unwrap()
+            .expect("a V7 transaction states its fee");
+        let fee = i64::try_from(u64::from(fee)).unwrap();
+        let sapling = tx.sapling_bundle().expect("a Sapling spend");
+        let out_of_sapling = i64::from(*sapling.value_balance());
+        assert!(out_of_sapling > 0);
+        let sapling = sapling_crypto::Bundle::from_parts(
+            sapling.shielded_spends().to_vec(),
+            sapling.shielded_outputs().to_vec(),
+            ZatBalance::from_i64(-out_of_sapling).unwrap(),
+            *sapling.authorization(),
+        )
+        .expect("the fixture's descriptions");
+        let ironwood = tx
+            .ironwood_bundle()
+            .cloned()
+            .expect("an Ironwood bundle")
+            .try_map_value_balance(|_| ZatBalance::from_i64(out_of_sapling + paid_out + fee))
+            .unwrap();
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_v7(
+            BranchId::Nu8,
+            tx.lock_time(),
+            tx.expiry_height(),
+            ZatBalance::from_i64(-paid_out).unwrap(),
+            |_| None,
+            Zatoshis::ZERO,
+            Zatoshis::from_u64(u64::try_from(fee).unwrap()).unwrap(),
+            transparent,
+            Some(sapling),
+            None,
+            Some(ironwood),
+        )
+        .expect("the V7 transaction balances")
+        .freeze()
+        .expect("a V7 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn a_v7_transaction_paying_into_sapling_is_refused() {
+        use zcash_primitives::transaction::V7ConsensusError;
+
+        // ZIP 219: from NU8 the Sapling pool balance must be nonnegative. This
+        // one would take a proven slot, pays its fee, and dies at the node.
+        let bytes = v7_into_sapling();
+        assert!(matches!(
+            v7_rules(&bytes),
+            Err(V7ConsensusError::SaplingPoolBalanceNegative { .. })
+        ));
+        let inspected = inspect(&bytes);
+        assert_eq!(inspected.lane, Lane::Proven);
+        assert!(!inspected.underpaid, "the fixture's fee");
+        assert!(inspected.breaks_v7_rules);
+
+        let queue = crate::queue::Queue::new();
+        assert!(matches!(
+            queue.admit(&bytes, 1_000, 10, 10),
+            crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
+        ));
+    }
+
+    /// A V7 coinbase at the NU8 height that pays 1 000 zat of its subsidy into
+    /// one Sapling output (taken from [`SAPLING_OUTPUTS_ONLY`]) and the rest to
+    /// one transparent output.
+    fn v7_coinbase_into_sapling() -> Vec<u8> {
+        use std::collections::BTreeMap;
+        use zcash_primitives::transaction::zip248::{
+            BundleId, BundleType, BundleVariant, CoinbaseBundle, ValuePoolDeltas,
+        };
+        use zcash_primitives::transaction::{Transaction as RawTx, TransactionData, TxVersion};
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{Authorized, Bundle, TxOut};
+
+        const SUBSIDY: i64 = 156_250_000;
+        const INTO_SAPLING: i64 = 1_000;
+        let source = RawTx::read(SAPLING_OUTPUTS_ONLY, BranchId::Nu8)
+            .expect("a fixture parses")
+            .into_data();
+        let outputs = source.sapling_bundle().expect("Sapling outputs");
+        let sapling = sapling_crypto::Bundle::from_parts(
+            vec![],
+            outputs.shielded_outputs()[..1].to_vec(),
+            ZatBalance::from_i64(-INTO_SAPLING).unwrap(),
+            *outputs.authorization(),
+        )
+        .expect("one output");
+        let height = BlockHeight::from_u32(3_685_000);
+        let coinbase = CoinbaseBundle::from_parts(
+            height,
+            Zatoshis::from_u64(u64::try_from(SUBSIDY).unwrap()).unwrap(),
+            vec![],
+            vec![0x51],
+            None,
+        )
+        .expect("a coinbase bundle");
+        let miner = SUBSIDY - INTO_SAPLING;
+        let transparent = Bundle::from_parts(
+            vec![],
+            vec![TxOut::new(
+                Zatoshis::from_u64(u64::try_from(miner).unwrap()).unwrap(),
+                zebra_chain::transparent::Script::new(&[0x51]).into(),
+            )],
+            vec![],
+            vec![],
+            Authorized,
+        );
+        let id = |bundle_type| BundleId::new(bundle_type, BundleVariant::DEFAULT);
+        let deltas = ValuePoolDeltas::from_entries([
+            (
+                id(BundleType::COINBASE),
+                coinbase.value_pool_delta(Zatoshis::ZERO),
+            ),
+            (
+                id(BundleType::TRANSPARENT),
+                ZatBalance::from_i64(-miner).unwrap(),
+            ),
+            (
+                id(BundleType::SAPLING),
+                ZatBalance::from_i64(-INTO_SAPLING).unwrap(),
+            ),
+        ])
+        .unwrap();
+        let mut bytes = Vec::new();
+        TransactionData::from_parts_with_value_pool_deltas(
+            TxVersion::V7,
+            BranchId::Nu8,
+            0,
+            height,
+            deltas,
+            Some(transparent),
+            None,
+            Some(sapling),
+            None,
+            None,
+            Some(coinbase),
+            BTreeMap::new(),
+        )
+        .expect("consistent parts")
+        .freeze()
+        .expect("a V7 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn a_v7_coinbase_with_a_sapling_output_is_refused() {
+        use zcash_primitives::transaction::V7ConsensusError;
+
+        // ZIP 219: from NU8 a coinbase has no Sapling outputs.
+        let bytes = v7_coinbase_into_sapling();
+        assert!(matches!(
+            v7_rules(&bytes),
+            Err(V7ConsensusError::CoinbaseSaplingOutputs { output_count: 1 })
+        ));
+        let inspected = inspect(&bytes);
+        assert!(inspected.txid.is_some(), "zebra-chain parses it");
+        assert!(inspected.breaks_v7_rules);
+
+        let queue = crate::queue::Queue::new();
+        assert!(matches!(
+            queue.admit(&bytes, 1_000, 10, 10),
+            crate::queue::Admission::Refused(crate::queue::Refusal::Rejected)
+        ));
+    }
+
+    #[test]
+    fn valid_v7_transactions_keep_the_v7_rules_and_earlier_ones_are_not_checked() {
+        for bytes in [
+            V7_PROVEN_A.to_vec(),
+            V7_SAPLING_TO_IRONWOOD.to_vec(),
+            v7_pq_spend(4_000),
+        ] {
+            assert_eq!(v7_rules(&bytes), Ok(()));
+            assert!(!inspect(&bytes).breaks_v7_rules);
+        }
+        // Before V7 the rules are not checked, into Sapling (ZIP 219) or not.
+        for bytes in [
+            PROVEN_A,
+            IRONWOOD_TO_SAPLING,
+            SHIELD_TO_SAPLING,
+            TRANSPARENT_ONLY,
+        ] {
+            assert!(!inspect(bytes).breaks_v7_rules);
+        }
     }
 
     #[test]
