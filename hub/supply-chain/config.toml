@@ -1823,7 +1823,7 @@ version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.orchard]]
-version = "0.17.0-pre.0"
+version = "0.17.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.p256]]
@@ -2207,7 +2207,7 @@ version = "1.0.6"
 criteria = "safe-to-deploy"
 
 [[exemptions.sapling-crypto]]
-version = "0.10.0-pre.0"
+version = "0.10.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.schannel]]
@@ -3039,7 +3039,7 @@ version = "0.8.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_address]]
-version = "0.15.0-pre.1"
+version = "0.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_encoding]]
@@ -3059,15 +3059,15 @@ version = "0.5.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_primitives]]
-version = "0.32.0-pre.1"
+version = "0.32.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_protocol]]
-version = "0.12.0-pre.1"
+version = "0.12.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_script]]
-version = "0.7.0-pre.0"
+version = "0.7.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_spec]]
@@ -3075,11 +3075,11 @@ version = "0.2.1"
 criteria = "safe-to-deploy"
 
 [[exemptions.zcash_transparent]]
-version = "0.13.0-pre.1"
+version = "0.13.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zebra-chain]]
-version = "19.0.0"
+version = "20.0.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy]]
@@ -3127,7 +3127,7 @@ version = "1.0.23"
 criteria = "safe-to-deploy"
 
 [[exemptions.zpq-blake2-160]]
-version = "0.4.0-rc.2"
+version = "0.4.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zstd]]

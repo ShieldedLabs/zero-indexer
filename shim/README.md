@@ -404,7 +404,7 @@ The fixtures in `tests/fixtures/`:
 
 ## Notes for whoever picks this up
 
-- `zebra-chain` is an exact-version crates.io pin (`=19.0.0`), fixed by the
+- `zebra-chain` is an exact-version crates.io pin (`=20.0.0`), fixed by the
   `Cargo.lock` checksums.
 - The gRPC types come from `../proto` (`zero-indexer-proto`), a path crate with
   committed generated code and no build script. See `../proto/README.md`.
