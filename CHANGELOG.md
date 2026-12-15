@@ -26,7 +26,12 @@ changelog under `zero-indexer`.
   ZIP 219 makes invalid from NU8, used to take a proven slot and fail at the
   node. The check reads no chain state and infers no activation height. A
   V7 transaction with a bundle type `zcash_primitives` does not know is still
-  queued. V5 and V6 transactions are unchanged. The shim is unchanged.
+  queued. The shim is unchanged.
+- From NU8 (mainnet 3,685,000, testnet 4,726,000), judged at the next
+  block, the hub refuses (`rejected`) a transaction of any version that pays
+  into the Sapling pool, or a coinbase with a Sapling output (ZIP 219). Before
+  NU8 such a V4, V5 or V6 transaction is still taken. On regtest the node
+  alone judges it.
 
 ## v0.3.0 - 2026-12-15
 

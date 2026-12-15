@@ -170,6 +170,10 @@ pub struct Inspected {
     /// consensus rule of ZIP 248 or ZIP 219: [`breaks_v7_rules`]. Never set
     /// before V7.
     pub breaks_v7_rules: bool,
+    /// `true` when the transaction, of any version, breaks ZIP 219 once NU8
+    /// is active: [`pays_into_sapling`]. Whether NU8 is active at the height
+    /// it would be mined is the queue's call.
+    pub pays_into_sapling: bool,
     pending: Option<Pending>,
 }
 
@@ -245,6 +249,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         shielded_cost: 0,
         underpaid: false,
         breaks_v7_rules: false,
+        pays_into_sapling: false,
         pending: None,
     };
 
@@ -268,6 +273,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     inspected.transparent_outputs = tx.outputs().len().saturating_add(tx.pq_output_count());
     inspected.shielded_cost = shielded_cost(&tx);
     inspected.breaks_v7_rules = breaks_v7_rules(&tx, tx_bytes);
+    inspected.pays_into_sapling = pays_into_sapling(&tx);
 
     if tx.has_orchard_shielded_data() || tx.has_sapling_shielded_data() {
         if let Some(pending) = prove_candidate(&tx) {
@@ -497,6 +503,15 @@ fn breaks_v7_rules(tx: &Transaction, tx_bytes: &[u8]) -> bool {
         Ok(()) | Err(V7ConsensusError::UnsupportedBundles) => false,
         Err(_) => true,
     }
+}
+
+/// Whether `tx` breaks ZIP 219 once NU8 is active, in any transaction
+/// version: value enters the Sapling pool (a negative Sapling value balance),
+/// or a coinbase carries a Sapling output, a zero-valued one included. Before
+/// NU8 both are valid, so this alone refuses nothing.
+fn pays_into_sapling(tx: &Transaction) -> bool {
+    i64::from(tx.sapling_value_balance().sapling_amount()) < 0
+        || (tx.is_coinbase() && tx.sapling_outputs().next().is_some())
 }
 
 /// The hash of one bundle's proof inputs. Equal keys mean the same proof; a
@@ -1336,6 +1351,76 @@ pub(crate) mod tests {
         ] {
             assert!(!inspect(bytes).breaks_v7_rules);
         }
+    }
+
+    #[test]
+    fn a_payment_into_sapling_is_flagged_in_every_version() {
+        // ZIP 219 closes the Sapling pool to new value from NU8 for V4 to V7.
+        for bytes in [
+            IRONWOOD_TO_SAPLING.to_vec(),
+            V5_SHIELD_TO_SAPLING.to_vec(),
+            SHIELD_TO_SAPLING.to_vec(),
+            v7_into_sapling(),
+            v7_coinbase_into_sapling(),
+        ] {
+            assert!(inspect(&bytes).pays_into_sapling);
+        }
+        // Value leaving Sapling, or never touching it, is not flagged.
+        for bytes in [
+            SAPLING_TO_IRONWOOD,
+            V5_SAPLING_TO_SAPLING,
+            SAPLING_TO_SAPLING,
+            V5_SAPLING_DESHIELD,
+            SAPLING_DESHIELD,
+            V7_SAPLING_TO_IRONWOOD,
+            PROVEN_A,
+            V7_PROVEN_A,
+            TRANSPARENT_ONLY,
+        ] {
+            assert!(!inspect(bytes).pays_into_sapling);
+        }
+    }
+
+    #[test]
+    fn a_payment_into_sapling_is_refused_from_nu8_at_the_next_block() {
+        use crate::queue::{Admission, Queue, Refusal};
+
+        // At tip 1 000 the next block is 1 001.
+        let admit = |queue: &Queue, bytes: &[u8]| queue.admit(bytes, 1_000, 10, 10);
+        let below = Queue::new().closing_sapling_from(Some(1_002));
+        assert!(matches!(
+            admit(&below, IRONWOOD_TO_SAPLING),
+            Admission::Admitted { .. }
+        ));
+        let from = Queue::new().closing_sapling_from(Some(1_001));
+        assert_eq!(
+            admit(&from, IRONWOOD_TO_SAPLING),
+            Admission::Refused(Refusal::Rejected)
+        );
+        assert_eq!(
+            admit(&from, SHIELD_TO_SAPLING),
+            Admission::Refused(Refusal::Rejected)
+        );
+        // Value out of Sapling is still taken from NU8.
+        assert!(matches!(
+            admit(&from, SAPLING_TO_IRONWOOD),
+            Admission::Admitted { .. }
+        ));
+        // A queue built by `new` leaves ZIP 219 to the node before V7.
+        assert!(matches!(
+            admit(&Queue::new(), IRONWOOD_TO_SAPLING),
+            Admission::Admitted { .. }
+        ));
+    }
+
+    #[test]
+    fn zip_219_starts_at_nu8() {
+        use crate::config::Network;
+        use crate::queue::nu8_activation;
+
+        assert_eq!(nu8_activation(Network::Mainnet), Some(3_685_000));
+        assert_eq!(nu8_activation(Network::Testnet), Some(4_726_000));
+        assert_eq!(nu8_activation(Network::Regtest), None);
     }
 
     #[test]

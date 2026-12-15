@@ -85,7 +85,9 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::admission::{self, Inspected, Lane};
+use crate::config::Network;
 use crate::spent::ChainNullifiers;
+use zebra_chain::parameters::constants::activation_heights;
 use zebra_chain::transparent::OutPoint;
 use zero_indexer_wire::lane::{PROVEN_FLUSH_BUDGET, UNVERIFIED_FLUSH_BUDGET};
 
@@ -229,7 +231,8 @@ pub enum Refusal {
     /// `UnknownRefusal` for the length of any rolling deploy.
     Draining,
     /// The transaction underpays ZIP 317, a V7 transaction breaks a
-    /// transaction-local consensus rule (ZIP 248, ZIP 219), a proof or
+    /// transaction-local consensus rule (ZIP 248, ZIP 219), a transaction of
+    /// any version pays into the Sapling pool from NU8 (ZIP 219), a proof or
     /// signature did not verify, this hub already published these
     /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
@@ -797,6 +800,21 @@ pub struct Queue {
     /// The nullifiers the chain has revealed. A queue built by `new` holds no
     /// views, so its check is off.
     revealed: Arc<ChainNullifiers>,
+    /// NU8's activation height on the hub's network, from which ZIP 219
+    /// closes the Sapling pool to new value. `None`, as in a queue built by
+    /// `new`, turns that check off.
+    sapling_closed_from: Option<u32>,
+}
+
+/// NU8's activation height on `network`, as `zebra-chain` sets it: where
+/// ZIP 219 starts. `None` on regtest, whose upgrades activate where its node's
+/// config says; there the node alone judges ZIP 219.
+pub fn nu8_activation(network: Network) -> Option<u32> {
+    match network {
+        Network::Mainnet => Some(activation_heights::mainnet::NU8.0),
+        Network::Testnet => Some(activation_heights::testnet::NU8.0),
+        Network::Regtest => None,
+    }
 }
 
 impl Queue {
@@ -837,7 +855,15 @@ impl Queue {
             #[cfg(test)]
             after_verify: None,
             revealed: Arc::new(ChainNullifiers::new(0)),
+            sapling_closed_from: None,
         }
+    }
+
+    /// The same queue, refusing from `height` on a transaction of any version
+    /// that pays into the Sapling pool (ZIP 219). Give it [`nu8_activation`].
+    pub fn closing_sapling_from(mut self, height: Option<u32>) -> Self {
+        self.sapling_closed_from = height;
+        self
     }
 
     /// The same queue with other cost caps, so a test can reach them.
@@ -944,6 +970,16 @@ impl Queue {
         // ZIP 248 or ZIP 219 (such as value into the Sapling pool), which the
         // node would refuse after it took a slot.
         if inspected.underpaid || inspected.breaks_v7_rules {
+            return Admission::Refused(Refusal::Rejected);
+        }
+        // ZIP 219, in every version: from NU8 no value enters the Sapling
+        // pool. Judged at the next block, `tip + 1`. An entry admitted just
+        // below NU8 and published at or above it still fails at the node.
+        if inspected.pays_into_sapling
+            && self
+                .sapling_closed_from
+                .is_some_and(|nu8| tip.saturating_add(1) >= nu8)
+        {
             return Admission::Refused(Refusal::Rejected);
         }
 
