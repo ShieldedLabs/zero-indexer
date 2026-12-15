@@ -1,8 +1,9 @@
 // Copyright 2021 - Nym Technologies SA <contact@nymtech.net>
 // SPDX-License-Identifier: Apache-2.0
-use crate::fragment::Fragment;
+use crate::fragment::{Fragment, unlinked_fragment_payload_max_len};
 use crate::{ChunkingError, monitoring};
 use log::*;
+use nym_sphinx_params::packet_sizes::PacketSize;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -178,6 +179,10 @@ impl MessageReconstructor {
     /// A hub frame is one 64 KiB frame: at most this many fragments, and one set.
     const MAX_SET_FRAGMENTS: u8 = 64;
 
+    /// Payload of one regular sphinx packet. A larger payload is an extended packet.
+    const MAX_FRAGMENT_PAYLOAD: usize =
+        unlinked_fragment_payload_max_len(PacketSize::RegularPacket.plaintext_size());
+
     /// The most incomplete sets held at once.
     const MAX_INCOMPLETE_SETS: usize = 1024;
 
@@ -318,6 +323,7 @@ impl MessageReconstructor {
         let set_len = fragment.total_fragments();
 
         if set_len > Self::MAX_SET_FRAGMENTS
+            || fragment.payload().len() > Self::MAX_FRAGMENT_PAYLOAD
             || fragment.previous_fragments_set_id().is_some()
             || fragment.next_fragments_set_id().is_some()
         {
@@ -675,6 +681,35 @@ mod message_reconstructor {
         assert!(reconstructor.insert_new_fragment(frag1).is_none());
         assert!(reconstructor.insert_new_fragment(frag2).is_none());
         assert!(reconstructor.reconstructed_sets.is_empty());
+    }
+
+    #[test]
+    fn an_extended_packet_payload_is_dropped() {
+        let mut reconstructor = MessageReconstructor::default();
+        let regular = Fragment::try_new(
+            &vec![1u8; MessageReconstructor::MAX_FRAGMENT_PAYLOAD],
+            1,
+            1,
+            1,
+            None,
+            None,
+            32 * 1024,
+        )
+        .unwrap();
+        assert!(reconstructor.insert_new_fragment(regular).is_some());
+
+        let extended = Fragment::try_new(
+            &vec![2u8; unlinked_fragment_payload_max_len(32 * 1024)],
+            2,
+            1,
+            1,
+            None,
+            None,
+            32 * 1024,
+        )
+        .unwrap();
+        assert!(reconstructor.insert_new_fragment(extended).is_none());
+        assert!(!reconstructor.reconstructed_sets.contains_key(&2));
     }
 
     #[test]

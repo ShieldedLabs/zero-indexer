@@ -58,9 +58,10 @@ changelog under `zero-indexer`.
   against an unknown anchor came back at each flush and held a proven slot for
   the life of the process.
 - The hub carries a patched copy of `nym-sphinx-chunking` in `vendor/`. It
-  drops a linked fragment or one from a set larger than 64, and holds at most
-  1024 incomplete sets. Before, any sender to the hub's Nym address could keep
-  incomplete sets in memory for 30 minutes each, with no cap.
+  drops a linked fragment, one from a set larger than 64, or one whose payload
+  exceeds a regular sphinx packet, and holds at most 1024 incomplete sets.
+  Before, any sender to the hub's Nym address could keep incomplete sets in
+  memory for 30 minutes each, with no cap.
 
 ## v0.2.0 - 2026-12-09
 
