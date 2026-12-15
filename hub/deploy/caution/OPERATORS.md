@@ -43,16 +43,23 @@ is a single-hub procedure, and failover is the wrong design.
 - **Reads the Orchard, Ironwood, and Sapling nullifiers** that each indexer reports mined
   (`GetBlockRangeNullifiers`), from NU6.3 activation to the tip, then every
   30 seconds. On mainnet the first read takes about 15 s for Orchard alone.
-  The request now includes Ironwood, so a chunk can be larger. A body over the
-  4 MiB cap fails that call. The hub retries the same range without Ironwood.
-  If that retry also fails, the chunk halves, as it does today. Admission does
-  not wait for it. The check is on when two or more views are current and not
-  full. With one indexer, its single view is sufficient. The log shows
-  `nullifier set synced`, or `nullifier check is off` with `reason=quorum`.
-  Every configured indexer must honor `PoolType::Ironwood`. A 200 whose
-  `ironwood_actions` are empty disables the Ironwood refusal until that
-  indexer is upgraded. An RPC error on the Ironwood pool does not. It retries
-  Sapling and Orchard, and that view abstains for Ironwood only.
+  The request includes Ironwood, so a chunk can be larger. A body over the
+  4 MiB cap, and any other error that is not a rejection of the pool, halves
+  the chunk and retries that same range with Ironwood. Nothing is recorded
+  until a combined read fits. At one block the hub reads Sapling and Orchard
+  only, and the next round starts again at that height with Ironwood.
+  gRPC status 3 or 12 means the indexer rejected `PoolType::Ironwood`. The hub
+  then reads Sapling and Orchard only, and does not shrink the chunk. That
+  view abstains for Ironwood until the process restarts. With two indexers,
+  one abstaining view turns the Ironwood refusal off. The Orchard and Sapling
+  refusal stays on once the views are current. Admission does not wait for the
+  read. The Orchard and Sapling check is on when two or more views are current
+  and not full. With one indexer, its single view is sufficient. The log says
+  Ironwood copies pass while that check is off, and that they are refused
+  while it is on. A 200 whose `ironwood_actions` are empty is a vote that
+  those prefixes are absent. An empty 200, and a pool the indexer rejected,
+  are not read again outside the 10-block reorg window, so an indexer that
+  starts returning Ironwood later does not fill those heights in.
 - **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
   still verifies, so the hub needs the Sapling history. The binary carries the
   mainnet and testnet Sapling nullifiers from Sapling activation up to NU6.3.

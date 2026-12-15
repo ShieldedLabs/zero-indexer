@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -44,6 +45,13 @@ struct MockIndexer {
     ranges: Arc<Mutex<Vec<(u64, u64)>>>,
     /// Whether each entry of `ranges` asked for `PoolType::Ironwood`.
     asked_ironwood: Arc<Mutex<Vec<bool>>>,
+    /// When set, a request that names Ironwood gets gRPC status 12.
+    reject_ironwood: Arc<AtomicBool>,
+    /// An Ironwood request wider than this gets gRPC 8. `u64::MAX` disables it.
+    /// A shielded-only read ignores it.
+    ironwood_max: Arc<AtomicU64>,
+    /// Ironwood requests that still fail with gRPC 8 before `ironwood_max` applies.
+    ironwood_fails_left: Arc<AtomicUsize>,
 }
 
 /// Nullifiers by height.
@@ -52,13 +60,13 @@ type Mined = BTreeMap<u64, Vec<[u8; 32]>>;
 /// An indexer at `TIP` whose chain carries `orchard` nullifiers at the given
 /// heights, and nothing else.
 async fn spawn_indexer(orchard: Mined) -> MockIndexer {
-    spawn_limited_indexer(orchard, Mined::new(), u64::MAX, false).await
+    spawn_limited_indexer(orchard, Mined::new(), Mined::new(), u64::MAX, false).await
 }
 
 /// An indexer at `TIP` whose chain carries `sapling` spend nullifiers at the
 /// given heights, and nothing else.
 async fn spawn_sapling_indexer(sapling: Mined) -> MockIndexer {
-    spawn_limited_indexer(Mined::new(), sapling, u64::MAX, false).await
+    spawn_limited_indexer(Mined::new(), sapling, Mined::new(), u64::MAX, false).await
 }
 
 /// As [`spawn_indexer`], with Sapling spends too, but a range wider than
@@ -67,6 +75,7 @@ async fn spawn_sapling_indexer(sapling: Mined) -> MockIndexer {
 async fn spawn_limited_indexer(
     orchard: Mined,
     sapling: Mined,
+    ironwood: Mined,
     max_blocks: u64,
     reject_ironwood: bool,
 ) -> MockIndexer {
@@ -74,21 +83,40 @@ async fn spawn_limited_indexer(
     let addr = listener.local_addr().unwrap();
     let ranges = Arc::new(Mutex::new(Vec::new()));
     let asked_ironwood = Arc::new(Mutex::new(Vec::new()));
-    let (orchard, seen, asked) = (
-        Arc::new((orchard, sapling)),
+    let reject = Arc::new(AtomicBool::new(reject_ironwood));
+    let ironwood_max = Arc::new(AtomicU64::new(u64::MAX));
+    let ironwood_fails_left = Arc::new(AtomicUsize::new(0));
+    let (mined, seen, asked, reject_flag, wide, fails) = (
+        Arc::new((orchard, sapling, ironwood)),
         ranges.clone(),
         asked_ironwood.clone(),
+        reject.clone(),
+        ironwood_max.clone(),
+        ironwood_fails_left.clone(),
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (orchard, seen, asked) = (orchard.clone(), seen.clone(), asked.clone());
+            let (mined, seen, asked, reject_flag, wide, fails) = (
+                mined.clone(),
+                seen.clone(),
+                asked.clone(),
+                reject_flag.clone(),
+                wide.clone(),
+                fails.clone(),
+            );
             tokio::spawn(async move {
                 let _ = http2::Builder::new(TokioExecutor::new())
                     .serve_connection(
                         TokioIo::new(stream),
                         service_fn(move |req: Request<Incoming>| {
-                            let (orchard, seen, asked) =
-                                (orchard.clone(), seen.clone(), asked.clone());
+                            let (mined, seen, asked, reject_flag, wide, fails) = (
+                                mined.clone(),
+                                seen.clone(),
+                                asked.clone(),
+                                reject_flag.clone(),
+                                wide.clone(),
+                                fails.clone(),
+                            );
                             async move {
                                 let path = req.uri().path().to_owned();
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
@@ -101,14 +129,30 @@ async fn spawn_limited_indexer(
                                         range.pool_types.contains(&(PoolType::Ironwood as i32));
                                     seen.lock().unwrap().push((start, end));
                                     asked.lock().unwrap().push(wants_ironwood);
-                                    if reject_ironwood && wants_ironwood {
+                                    if reject_flag.load(Ordering::Relaxed) && wants_ironwood {
                                         return Ok(grpc_status("12"));
+                                    }
+                                    // Status 8, not 3 or 12: the hub halves, and at one
+                                    // block it stores Sapling and Orchard only.
+                                    if wants_ironwood
+                                        && (fails
+                                            .try_update(
+                                                Ordering::Relaxed,
+                                                Ordering::Relaxed,
+                                                |left| left.checked_sub(1),
+                                            )
+                                            .is_ok()
+                                            || end - start + 1 > wide.load(Ordering::Relaxed))
+                                    {
+                                        return Ok(grpc_status("8"));
                                     }
                                     if end - start + 1 > max_blocks {
                                         return Ok(grpc_status("8"));
                                     }
                                     (start..=end)
-                                        .map(|height| compact_block(height, &orchard.0, &orchard.1))
+                                        .map(|height| {
+                                            compact_block(height, &mined.0, &mined.1, &mined.2)
+                                        })
                                         .collect()
                                 } else {
                                     vec![LightdInfo {
@@ -129,10 +173,13 @@ async fn spawn_limited_indexer(
         addr,
         ranges,
         asked_ironwood,
+        reject_ironwood: reject,
+        ironwood_max,
+        ironwood_fails_left,
     }
 }
 
-fn compact_block(height: u64, orchard: &Mined, sapling: &Mined) -> Vec<u8> {
+fn compact_block(height: u64, orchard: &Mined, sapling: &Mined, ironwood: &Mined) -> Vec<u8> {
     let spends = sapling
         .get(&height)
         .into_iter()
@@ -148,11 +195,21 @@ fn compact_block(height: u64, orchard: &Mined, sapling: &Mined) -> Vec<u8> {
             ..Default::default()
         })
         .collect();
+    let ironwood_actions = ironwood
+        .get(&height)
+        .into_iter()
+        .flatten()
+        .map(|nf| CompactOrchardAction {
+            nullifier: nf.to_vec(),
+            ..Default::default()
+        })
+        .collect();
     CompactBlock {
         height,
         vtx: vec![CompactTx {
             spends,
             actions,
+            ironwood_actions,
             ..Default::default()
         }],
         ..Default::default()
@@ -230,8 +287,22 @@ async fn a_copy_of_a_transaction_every_indexer_reports_mined_is_refused() {
 
 #[tokio::test]
 async fn an_indexer_that_rejects_the_ironwood_pool_still_refuses_a_mined_orchard_copy() {
-    let a = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), u64::MAX, true).await;
-    let b = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), u64::MAX, true).await;
+    let a = spawn_limited_indexer(
+        mined(1500, PROVEN_A),
+        Mined::new(),
+        Mined::new(),
+        u64::MAX,
+        true,
+    )
+    .await;
+    let b = spawn_limited_indexer(
+        mined(1500, PROVEN_A),
+        Mined::new(),
+        Mined::new(),
+        u64::MAX,
+        true,
+    )
+    .await;
     let chain = ChainClient::new(vec![a.addr, b.addr], None).unwrap();
     let revealed = Arc::new(ChainNullifiers::new(2));
     let queue = Queue::watching(revealed.clone());
@@ -244,14 +315,150 @@ async fn an_indexer_that_rejects_the_ironwood_pool_still_refuses_a_mined_orchard
     for indexer in [&a, &b] {
         let ranges = indexer.ranges.lock().unwrap().clone();
         let asked = indexer.asked_ironwood.lock().unwrap().clone();
-        assert!(
-            ranges
-                .windows(2)
-                .enumerate()
-                .any(|(i, pair)| { pair[0] == pair[1] && asked[i] && !asked[i + 1] }),
-            "a shielded-only retry of the same range"
+        // One rejected Ironwood read, then Sapling+Orchard at the full chunk.
+        // A halving fallback would finish the tip one block at a time.
+        assert_eq!(
+            ranges,
+            vec![(1, 5000), (1, 5000), (5001, 10_000), (10_001, 12_500)]
         );
+        assert_eq!(asked, vec![true, false, false, false]);
     }
+}
+
+#[tokio::test]
+async fn a_wide_ironwood_read_is_retried_smaller_before_it_is_recorded() {
+    let indexer = spawn_limited_indexer(
+        mined(1500, PROVEN_A),
+        Mined::new(),
+        Mined::new(),
+        1500,
+        false,
+    )
+    .await;
+    let chain = ChainClient::new(vec![indexer.addr], None).unwrap();
+    let revealed = Arc::new(ChainNullifiers::new(1));
+
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    let ranges = indexer.ranges.lock().unwrap().clone();
+    let asked = indexer.asked_ironwood.lock().unwrap().clone();
+    assert_eq!(ranges[0], (1, 5000));
+    assert!(asked[0]);
+    assert_eq!(ranges[1], (1, 2500));
+    assert!(asked[1], "the smaller retry still asks for Ironwood");
+    assert_eq!(
+        admit(&Queue::watching(revealed), PROVEN_A),
+        Admission::Refused(Refusal::Rejected)
+    );
+}
+
+#[tokio::test]
+async fn a_pool_rejection_after_a_read_abstains_for_the_old_ironwood_prefix() {
+    let indexer = spawn_limited_indexer(
+        BTreeMap::from([(1500, vec![[1; 32]])]),
+        Mined::new(),
+        BTreeMap::from([(1500, vec![[9; 32]])]),
+        u64::MAX,
+        false,
+    )
+    .await;
+    let chain = ChainClient::new(vec![indexer.addr], None).unwrap();
+    let revealed = Arc::new(ChainNullifiers::new(1));
+
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    assert!(revealed.any_ironwood_revealed(&[[9; 32]], TIP));
+    assert!(revealed.any_revealed(&[[1; 32]], TIP));
+
+    indexer.reject_ironwood.store(true, Ordering::Relaxed);
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    assert!(
+        !revealed.any_ironwood_revealed(&[[9; 32]], TIP),
+        "the prefix is still stored below the reorg window; a blind view abstains"
+    );
+    assert!(revealed.any_revealed(&[[1; 32]], TIP));
+    // Both prefixes are below the window. Wiping the Ironwood one and then
+    // abstaining would still pass the asserts above.
+    assert_eq!(revealed.held(), vec![2]);
+}
+
+#[tokio::test]
+async fn a_one_block_ironwood_hole_clears_after_a_halved_reread() {
+    // 5000 halves twelve times to 1, then that one-block Ironwood read fails.
+    // The shielded read of block 1 is the hole. A halve that clears
+    // `every_chunk_combined` leaves the view blind, and the next round
+    // rewinds instead of staying in the reorg window.
+    let indexer = spawn_limited_indexer(
+        BTreeMap::from([(1, vec![[1; 32]])]),
+        Mined::new(),
+        BTreeMap::from([(1, vec![[9; 32]])]),
+        u64::MAX,
+        false,
+    )
+    .await;
+    indexer.ironwood_fails_left.store(13, Ordering::Relaxed);
+    let chain = ChainClient::new(vec![indexer.addr], None).unwrap();
+    let revealed = Arc::new(ChainNullifiers::new(1));
+
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    let ranges = indexer.ranges.lock().unwrap().clone();
+    let asked = indexer.asked_ironwood.lock().unwrap().clone();
+    let hole = ranges
+        .iter()
+        .position(|range| *range == (1, 1))
+        .expect("the one-block Ironwood read");
+    assert!(asked[hole]);
+    assert_eq!(ranges[hole + 1], (1, 1));
+    assert!(!asked[hole + 1], "block 1 was stored without Ironwood");
+    assert_eq!(ranges[hole + 2].0, 2);
+    assert!(!revealed.any_ironwood_revealed(&[[9; 32]], TIP));
+    assert!(revealed.any_revealed(&[[1; 32]], TIP));
+
+    let at = ranges.len();
+    indexer.ironwood_max.store(2500, Ordering::Relaxed);
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    let ranges = indexer.ranges.lock().unwrap().clone();
+    let asked = indexer.asked_ironwood.lock().unwrap().clone();
+    assert_eq!(ranges[at], (1, 5000));
+    assert!(asked[at]);
+    assert_eq!(ranges[at + 1], (1, 2500));
+    assert!(asked[at + 1], "the halved retry still asks for Ironwood");
+    assert_eq!(ranges[at + 2].0, 2501, "the halved range was recorded");
+    assert!(revealed.any_ironwood_revealed(&[[9; 32]], TIP));
+
+    let at = ranges.len();
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 1);
+    let window = u64::from(TIP - RESYNC_DEPTH + 1);
+    assert_eq!(
+        indexer.ranges.lock().unwrap()[at],
+        (window, u64::from(TIP)),
+        "the hole is closed, so this round stays in the reorg window"
+    );
+}
+
+#[tokio::test]
+async fn one_blind_view_does_not_delete_an_ironwood_prefix_the_others_hold() {
+    // Three indexers, quorum 2. If the rejecting view deleted the prefix and
+    // kept voting, the intersection would fail. Abstaining leaves the other
+    // two, and the prefix still refuses.
+    let spawn = || {
+        spawn_limited_indexer(
+            BTreeMap::from([(1500, vec![[1; 32]])]),
+            Mined::new(),
+            BTreeMap::from([(1500, vec![[9; 32]])]),
+            u64::MAX,
+            false,
+        )
+    };
+    let a = spawn().await;
+    let b = spawn().await;
+    let c = spawn().await;
+    let chain = ChainClient::new(vec![a.addr, b.addr, c.addr], None).unwrap();
+    let revealed = Arc::new(ChainNullifiers::new(3));
+
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 3);
+    a.reject_ironwood.store(true, Ordering::Relaxed);
+    assert_eq!(sync_once(&revealed, &chain, FROM, TIP).await, 3);
+    assert!(revealed.any_ironwood_revealed(&[[9; 32]], TIP));
+    assert!(revealed.any_revealed(&[[1; 32]], TIP));
 }
 
 #[tokio::test]
@@ -303,7 +510,14 @@ fn mainnet_starts_where_the_proofs_do() {
 async fn a_chunk_too_dense_to_read_shrinks_until_it_passes() {
     // Every range over 1,500 blocks fails. The sync shrinks its chunk until its
     // reads pass, and reaches the tip.
-    let indexer = spawn_limited_indexer(mined(1500, PROVEN_A), Mined::new(), 1500, false).await;
+    let indexer = spawn_limited_indexer(
+        mined(1500, PROVEN_A),
+        Mined::new(),
+        Mined::new(),
+        1500,
+        false,
+    )
+    .await;
     let chain = ChainClient::new(vec![indexer.addr], None).unwrap();
     let revealed = ChainNullifiers::new(1);
 

@@ -167,6 +167,20 @@ impl std::fmt::Display for GrpcStatusError {
 
 impl std::error::Error for GrpcStatusError {}
 
+/// Whether `err` is a gRPC status that means the indexer rejected a pool.
+///
+/// `3` is INVALID_ARGUMENT, `12` is UNIMPLEMENTED. lightwalletd and Zaino use
+/// one of these when `PoolType::Ironwood` is not a pool they serve. A size
+/// limit and a dropped connection are other errors, and the sync retries those
+/// with a smaller chunk instead of giving up on the pool.
+pub(crate) fn grpc_status_rejects_pool(err: &crate::BoxError) -> bool {
+    matches!(
+        err.downcast_ref::<GrpcStatusError>()
+            .map(|status| status.code.as_str()),
+        Some("3" | "12")
+    )
+}
+
 /// The outcome of publishing one transaction.
 ///
 /// `AlreadyKnown` and `AlreadyMined` are successes, and saying so explicitly

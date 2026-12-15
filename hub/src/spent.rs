@@ -245,13 +245,19 @@ struct View {
     /// failed, or fell back, holds what it saw before and may hold a block a
     /// reorg has since taken back.
     fresh: bool,
-    /// Set when an Ironwood read failed and the Sapling+Orchard retry of that
-    /// range succeeded. The view still votes for Orchard and Sapling. It
-    /// abstains for Ironwood until a round that starts at [`sync_from`] reads
-    /// every chunk with Ironwood included. A 200 with empty `ironwood_actions`
-    /// does not set this: that vote says those prefixes are absent.
-    /// [`Default`] leaves this false.
+    /// Set when a range was stored without Ironwood. The view still votes for
+    /// Orchard and Sapling. It abstains for Ironwood. A 200 with empty
+    /// `ironwood_actions` does not set this: that vote says those prefixes are
+    /// absent. [`Default`] leaves this false.
     ironwood_blind: bool,
+    /// The indexer answered gRPC 3 or 12 for `PoolType::Ironwood`. Later reads
+    /// skip that pool and do not shrink the chunk. Cleared only by process
+    /// start. [`Default`] leaves this false.
+    ironwood_unsupported: bool,
+    /// Lowest height stored with no Ironwood nullifiers after a one-block
+    /// fallback. The next round re-reads from here. `None` when the gap is
+    /// closed, or when the pool was rejected and there is nothing to retry.
+    ironwood_hole: Option<u32>,
 }
 
 impl View {
@@ -513,11 +519,66 @@ impl ChainNullifiers {
         })
     }
 
-    /// A round that re-read from `sync_from` with Ironwood in every chunk.
-    fn clear_ironwood_blind(&self, endpoint: usize) {
+    /// The round started at `start` and every chunk included Ironwood. Drop the
+    /// blind flag when that range covers the hole. A pool the indexer rejected
+    /// stays blind.
+    fn clear_ironwood_blind(&self, endpoint: usize, start: u32) {
         if let Some(mut view) = self.view(endpoint) {
-            view.ironwood_blind = false;
+            if view.ironwood_unsupported {
+                return;
+            }
+            if view.ironwood_hole.is_some_and(|hole| start <= hole) {
+                view.ironwood_blind = false;
+                view.ironwood_hole = None;
+            }
         }
+    }
+
+    /// Remember that `height` was stored with no Ironwood nullifiers.
+    fn note_ironwood_hole(&self, endpoint: usize, height: u32) {
+        if let Some(mut view) = self.view(endpoint) {
+            view.ironwood_hole = Some(view.ironwood_hole.map_or(height, |hole| hole.min(height)));
+        }
+    }
+
+    /// This indexer rejects the Ironwood pool. Stop asking, and do not rewind.
+    fn mark_ironwood_unsupported(&self, endpoint: usize) {
+        if let Some(mut view) = self.view(endpoint) {
+            view.ironwood_unsupported = true;
+            view.ironwood_blind = true;
+        }
+    }
+
+    fn ironwood_unsupported(&self, endpoint: usize) -> bool {
+        self.view(endpoint)
+            .is_some_and(|view| view.ironwood_unsupported)
+    }
+
+    /// Where the next read starts. A hole pulls it back so the gap is filled.
+    /// A rejected pool does not: re-reading it would only fail again.
+    fn ironwood_resume(&self, endpoint: usize, from: u32) -> u32 {
+        let resume = self.resume_from(endpoint, from);
+        self.view(endpoint).map_or(resume, |view| {
+            if view.ironwood_unsupported {
+                resume
+            } else {
+                view.ironwood_hole
+                    .map_or(resume, |hole| resume.min(hole).max(from))
+            }
+        })
+    }
+
+    /// Enough current views are voting for Ironwood. A blind view abstains.
+    fn ironwood_check_on(&self, tip: u32) -> bool {
+        if self.views.is_empty() {
+            return false;
+        }
+        let voting = self
+            .locked()
+            .iter()
+            .filter(|view| view.is_current(tip) && !view.ironwood_blind)
+            .count();
+        voting >= voters_required(self.views.len())
     }
 
     /// Blind one view to Ironwood. Tests use this; a live view is blinded only
@@ -650,15 +711,22 @@ async fn sync_endpoint(
         );
         return false;
     }
-    let mut start = spent.resume_from(endpoint, from);
-    // A window-only reread does not clear `ironwood_blind`: nullifiers below
-    // the window stay in the set, and a hole there lasts until `retreated`.
-    let started_at_from = start == from;
+    let mut start = spent.ironwood_resume(endpoint, from);
+    // A window-only reread does not cover a hole below it, so it does not
+    // clear the blind flag. A rejected pool never clears it.
+    let started = start;
     let mut every_chunk_combined = true;
     while start <= tip {
-        let end = start
-            .saturating_add(spent.chunk(endpoint).saturating_sub(1))
-            .min(tip);
+        if spent.ironwood_unsupported(endpoint) {
+            let end = chunk_end(spent, endpoint, start, tip);
+            if !fallback_shielded(spent, chain, endpoint, addr, start, end, false).await {
+                return false;
+            }
+            every_chunk_combined = false;
+            start = end.saturating_add(1);
+            continue;
+        }
+        let end = chunk_end(spent, endpoint, start, tip);
         match chain.nullifiers(addr, start, end, LIVE_POOLS).await {
             Ok(blocks) => {
                 if spent.record(endpoint, start, end, blocks) {
@@ -670,6 +738,40 @@ async fn sync_endpoint(
                     );
                 }
                 spent.adapt_chunk(endpoint, true);
+                start = end.saturating_add(1);
+            }
+            Err(err) if crate::chain::grpc_status_rejects_pool(&err) => {
+                // The pool is not served. Record Sapling and Orchard at this
+                // chunk size. Shrinking would walk the rest of the chain one
+                // block at a time, and the Orchard check would stay off.
+                every_chunk_combined = false;
+                spent.mark_ironwood_unsupported(endpoint);
+                tracing::warn!(
+                    %addr,
+                    start,
+                    end,
+                    reason = %err,
+                    "nullifier sync: indexer rejected the Ironwood pool; reading Sapling and Orchard"
+                );
+                if !fallback_shielded(spent, chain, endpoint, addr, start, end, false).await {
+                    return false;
+                }
+                start = end.saturating_add(1);
+            }
+            Err(err) if spent.chunk(endpoint) > 1 => {
+                // Same start, smaller end, still asking for Ironwood. The
+                // range is not recorded until a combined read fits. This
+                // attempt is not a stored chunk, so a later combined record
+                // of the hole can still clear the blind flag.
+                spent.adapt_chunk(endpoint, false);
+                tracing::warn!(
+                    %addr,
+                    start,
+                    end,
+                    next_chunk = spent.chunk(endpoint),
+                    reason = %err,
+                    "nullifier sync: Ironwood read failed; retrying a smaller range"
+                );
             }
             Err(err) => {
                 every_chunk_combined = false;
@@ -678,45 +780,69 @@ async fn sync_endpoint(
                     start,
                     end,
                     reason = %err,
-                    "nullifier sync: Ironwood read failed; retrying Sapling and Orchard"
+                    "nullifier sync: one-block Ironwood read failed; reading Sapling and Orchard"
                 );
-                match chain.nullifiers(addr, start, end, SHIELDED_POOLS).await {
-                    Ok(blocks) => {
-                        if spent.record_blind(endpoint, start, end, blocks) {
-                            tracing::error!(
-                                %addr,
-                                cap = MAX_NULLIFIERS_PER_INDEXER,
-                                height = end,
-                                "nullifier set full for this indexer; this view abstains"
-                            );
-                        }
-                        // The combined body did not fit. Halve the next chunk.
-                        // The view stays current for Orchard and Sapling.
-                        spent.adapt_chunk(endpoint, false);
-                    }
-                    Err(err) => {
-                        // Retried from the same start next round, with half the blocks.
-                        spent.mark_stale(endpoint);
-                        spent.adapt_chunk(endpoint, false);
-                        tracing::warn!(
-                            %addr,
-                            start,
-                            end,
-                            next_chunk = spent.chunk(endpoint),
-                            reason = %err,
-                            "nullifier sync: read failed"
-                        );
-                        return false;
-                    }
+                if !fallback_shielded(spent, chain, endpoint, addr, start, end, true).await {
+                    return false;
                 }
+                start = end.saturating_add(1);
             }
         }
-        start = end.saturating_add(1);
     }
-    if started_at_from && every_chunk_combined {
-        spent.clear_ironwood_blind(endpoint);
+    if every_chunk_combined {
+        spent.clear_ironwood_blind(endpoint, started);
     }
     true
+}
+
+fn chunk_end(spent: &ChainNullifiers, endpoint: usize, start: u32, tip: u32) -> u32 {
+    start
+        .saturating_add(spent.chunk(endpoint).saturating_sub(1))
+        .min(tip)
+}
+
+/// Record `start..=end` with Sapling and Orchard only, and keep the chunk.
+/// `hole` remembers `start` so the next round re-reads it with Ironwood.
+/// Returns false when that read failed and the view is stale.
+async fn fallback_shielded(
+    spent: &ChainNullifiers,
+    chain: &ChainClient,
+    endpoint: usize,
+    addr: SocketAddr,
+    start: u32,
+    end: u32,
+    hole: bool,
+) -> bool {
+    match chain.nullifiers(addr, start, end, SHIELDED_POOLS).await {
+        Ok(blocks) => {
+            if spent.record_blind(endpoint, start, end, blocks) {
+                tracing::error!(
+                    %addr,
+                    cap = MAX_NULLIFIERS_PER_INDEXER,
+                    height = end,
+                    "nullifier set full for this indexer; this view abstains"
+                );
+            }
+            if hole {
+                spent.note_ironwood_hole(endpoint, start);
+            }
+            spent.adapt_chunk(endpoint, true);
+            true
+        }
+        Err(err) => {
+            spent.mark_stale(endpoint);
+            spent.adapt_chunk(endpoint, false);
+            tracing::warn!(
+                %addr,
+                start,
+                end,
+                next_chunk = spent.chunk(endpoint),
+                reason = %err,
+                "nullifier sync: read failed"
+            );
+            false
+        }
+    }
 }
 
 /// The pools the live range reads: Sapling, Orchard, and Ironwood, in one call.
@@ -747,20 +873,28 @@ pub async fn run(
     }
 
     let started = Instant::now();
-    let mut state: Option<NullifierCheck> = None;
+    let mut state: Option<(NullifierCheck, bool)> = None;
     loop {
         let observed = tip.observed_height();
         if observed > 0 {
             let current = spent.current(observed);
             let now = spent.nullifier_check(observed);
-            if state != Some(now) {
-                state = Some(now);
-                if now == NullifierCheck::On {
+            let ironwood = spent.ironwood_check_on(observed);
+            if state != Some((now, ironwood)) {
+                state = Some((now, ironwood));
+                if now == NullifierCheck::On && ironwood {
                     tracing::info!(
                         synced_to = ?spent.synced_to(),
                         held = ?spent.held(),
                         elapsed_s = started.elapsed().as_secs(),
                         "nullifier set synced; copies of mined Orchard, Ironwood, and Sapling transactions are refused"
+                    );
+                } else if now == NullifierCheck::On {
+                    tracing::info!(
+                        synced_to = ?spent.synced_to(),
+                        held = ?spent.held(),
+                        elapsed_s = started.elapsed().as_secs(),
+                        "nullifier set synced; copies of mined Orchard and Sapling transactions are refused; Ironwood copies pass"
                     );
                 } else if let Some(reason) = now.reason() {
                     tracing::warn!(
