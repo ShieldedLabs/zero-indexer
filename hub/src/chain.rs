@@ -1037,6 +1037,11 @@ const PERMANENT_REJECTIONS: &[&str] = &[
     // The inputs are gone. A retry re-offers bytes that can never be valid.
     "conflict",
     "already spent",
+    // Zebra's transparent script check: `zebra-script`'s `ScriptInvalid`, which
+    // Zebra wraps as "could not verify a transparent script". A bad signature,
+    // or a script that fails against the output it spends. The bytes name that
+    // output, and its script and value never change.
+    "script verification failed",
 ];
 
 /// Both word orders, for each pool. Matched before [`PERMANENT_REJECTIONS`]:
@@ -1385,6 +1390,12 @@ mod tests {
             "dust",
             "tx expired",
             "txn-mempool-conflict",
+            // Zebra 7.1.0 through Zinder v0.33.2, code -25, a transparent spend
+            // with a bad signature. It used to fall through to the retry default
+            // and burn `MAX_REQUEUE_ATTEMPTS` flushes.
+            "failed to validate tx: WtxId(\"private\"), error: transaction did not pass \
+             consensus validation: could not verify a transparent script: script \
+             verification failed",
         ] {
             match classify_publish_error(permanent) {
                 Publish::Rejected { .. } => {}
