@@ -1,14 +1,12 @@
-//! The shim-to-hub wire frames, version 1: `SubmitV1` out and `AckV1` back for
-//! a diverted migration; `LookupV1` out and `LookupReplyV1` back for a
-//! hub-served `GetTransaction` (the shim is stateless and routes every lookup
-//! to the hub).
+//! The shim-to-hub wire frames, version 1: `SubmitV1` from the shim to the hub
+//! and `AckV1` back for a diverted migration; `LookupV1` from the shim to the
+//! hub and `LookupReplyV1` back for a hub-served `GetTransaction` (the shim is
+//! stateless and routes every lookup to the hub).
 //!
-//! This is the byte layout the Nym mixnet transport carries. It is written here
-//! and, byte for byte, in `zero-indexer-hub`'s own `wire` module. The two crates
-//! are separate workspaces on purpose (each lockfile is authoritative for its own
-//! reproducible build), so the codec cannot be shared as a dependency; instead a
-//! committed golden-vector file, identical in both crates' fixtures, fails a test
-//! loudly the moment the two encoders drift.
+//! This is the byte layout the Nym mixnet transport carries. It is in one path
+//! crate, `wire/`, that both workspaces name as `../wire`. Each workspace
+//! lockfile stays authoritative for its own reproducible build. The committed
+//! golden vectors and a hash in `guards.sh` pin the bytes.
 //!
 //! Two properties this layer exists to hold:
 //!
@@ -21,8 +19,8 @@
 //!   after the frame is decrypted.
 //! * **No txid as a correlation handle.** Correlation between a request and its
 //!   reply is by a random 16-byte nonce the shim mints, never a txid (the txid
-//!   is a control input an adversary could write; the shim computes it itself
-//!   from the bytes). The nonce is echoed in the reply and matched there. The
+//!   is a control input an adversary could write; both ends compute it from the
+//!   bytes instead). The nonce is echoed in the reply and matched there. The
 //!   one hash the wire does carry is `LookupV1`'s queried hash, which IS the
 //!   query, not a handle: the reply echoes only the nonce.
 //!
@@ -64,6 +62,15 @@
 //! (the hub answers a bad request as `bad_frame`), but the bytes past the
 //! declared region are never read, so nothing downstream can smuggle meaning
 //! into the padding.
+//!
+//! A parse failure of the transaction INSIDE the frame is NOT a wire error: the
+//! frame decodes fine and the bytes are queued and published like any other
+//! (item 5 of `hub/REVIEW.md`). Only the frame envelope is this crate's concern.
+
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+pub mod lane;
 
 use zeroize::Zeroizing;
 
@@ -84,8 +91,8 @@ pub const LOOKUP_BYTES: usize = 64;
 /// The request nonce is 16 bytes.
 pub const NONCE_BYTES: usize = 16;
 
-/// A 16-byte request nonce, minted per submission from `OsRng` and echoed in the
-/// ack. It is the ONLY correlation handle on the wire.
+/// A 16-byte request nonce, minted per submission by the shim from `OsRng` and
+/// echoed in the ack. It is the ONLY correlation handle on the wire.
 pub type Nonce = [u8; NONCE_BYTES];
 
 /// `SubmitV1` magic. The final byte is the version.
@@ -111,8 +118,8 @@ const LOOKUP_REPLY_HEADER_BYTES: usize = 33;
 
 /// The largest transaction this transport will carry. A transaction larger than
 /// this cannot be privately batched, which is the price of leaking zero bits of
-/// length; the caller must surface it to the wallet as an error, never broadcast
-/// it another way.
+/// length; the shim surfaces it to the wallet as an error and broadcasts it no
+/// other way.
 ///
 /// Bounded by the LOOKUP REPLY header, not the submit header, even though it
 /// gates a submit. The reply header is nine bytes wider, so a transaction sized
@@ -127,12 +134,11 @@ pub const MAX_NYM_TX_BYTES: usize = FRAME_BYTES - LOOKUP_REPLY_HEADER_BYTES;
 /// order).
 pub const MAX_LOOKUP_HASH_BYTES: usize = LOOKUP_BYTES - LOOKUP_HEADER_BYTES;
 
-/// The largest transaction a `LookupReplyV1` can serve. Nine bytes SMALLER than
-/// [`MAX_NYM_TX_BYTES`], because the reply header carries `disp` and `height`
-/// that the submit header does not; a transaction admitted near the submit cap
-/// therefore cannot be served back, and the hub's lookup arm answers it `error`,
-/// which fails closed at the shim. Unreachable for migrations sized under both
-/// caps.
+/// The largest transaction a `LookupReplyV1` can serve. Equal to
+/// [`MAX_NYM_TX_BYTES`], which is bounded by this same reply header, so any
+/// transaction admitted over the mixnet fits a reply. A larger one, for
+/// example a mined transaction from the indexer, is answered `error`, which
+/// fails closed at the shim.
 pub const MAX_LOOKUP_REPLY_TX_BYTES: usize = FRAME_BYTES - LOOKUP_REPLY_HEADER_BYTES;
 
 /// Why a frame could not be built or read. Every decode failure means the same
@@ -225,7 +231,10 @@ pub enum AckRefusal {
     ExpiryTooTight,
     /// Larger than the fixed frame.
     TooLarge,
-    /// The hub queue is at its byte budget.
+    /// The hub cannot take it: a lane, the byte budget, the entry cap or the
+    /// flush budget is full, or every verification slot is busy. Also sent for
+    /// a draining hub and for `rejected` (see the hub's `From<queue::Refusal>`
+    /// impl in `hub/src/nym.rs`).
     QueueFull,
     /// The chain tip is stale, so admission cannot be trusted.
     TipStale,
@@ -288,6 +297,18 @@ pub fn encode_submit(nonce: &Nonce, tx: &[u8]) -> Result<Zeroizing<Vec<u8>>, Wir
     frame[20..24].copy_from_slice(&(tx.len() as u32).to_be_bytes());
     frame[SUBMIT_HEADER_BYTES..SUBMIT_HEADER_BYTES + tx.len()].copy_from_slice(tx);
     Ok(frame)
+}
+
+/// Whether these bytes are shaped like a `SubmitV1` frame rather than a bare
+/// transaction.
+///
+/// Cheap and unambiguous: a Zcash transaction begins with its version header
+/// (`0x05000080`, `0x06000080`, ...), never with `ZNS1`, and a bare transaction
+/// is essentially never exactly [`FRAME_BYTES`] long. Used by the clearnet
+/// submit path to accept both the padded frame and the bare transaction an
+/// older shim sends, so the two sides can be deployed in either order.
+pub fn is_submit_frame(bytes: &[u8]) -> bool {
+    bytes.len() == FRAME_BYTES && bytes[0..4] == SUBMIT_MAGIC
 }
 
 /// Read a `SubmitV1` frame back to its nonce and transaction bytes. Strict on the
@@ -511,7 +532,9 @@ pub fn decode_lookup_reply(frame: &[u8]) -> Result<(Nonce, LookupReply), WireErr
     let mut nonce = [0u8; NONCE_BYTES];
     nonce.copy_from_slice(&frame[4..20]);
     let disp = frame[20];
-    let height = u64::from_be_bytes(frame[21..29].try_into().expect("eight bytes"));
+    let height = u64::from_be_bytes([
+        frame[21], frame[22], frame[23], frame[24], frame[25], frame[26], frame[27], frame[28],
+    ]);
     let declared = u32::from_be_bytes([frame[29], frame[30], frame[31], frame[32]]) as usize;
     match disp {
         0 => {
@@ -539,12 +562,14 @@ pub fn decode_lookup_reply(frame: &[u8]) -> Result<(Nonce, LookupReply), WireErr
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
 
-    /// The committed golden vectors, byte-identical to the hub crate's copy. If
-    /// this file and either crate's encoder disagree, the codecs have drifted and
-    /// this test fails loudly. Regenerate with `regenerate_wire_vectors` (ignored).
+    /// The committed golden vectors. If this file and the encoder disagree, the
+    /// v1 bytes have changed and this test fails loudly. A SHA-256 of the file in
+    /// `guards.sh` is the second pin. Regenerate with `regenerate_wire_vectors`
+    /// (ignored).
     const VECTORS: &[u8] = include_bytes!("../tests/fixtures/wire_v1_vectors.bin");
 
     /// The canonical nonce for the golden vectors: 0xA0..0xAF.
@@ -611,9 +636,8 @@ mod tests {
 
     #[test]
     fn the_encoder_reproduces_the_committed_golden_vectors() {
-        // Byte-equality both pins this crate's encoder and, because the hub crate
-        // commits the identical file and runs the identical assertion, proves the
-        // two independent codecs agree on every byte, padding included.
+        // Byte-equality pins the encoder on every byte, padding included. The
+        // hub and the shim both use this encoder, so the two ends agree.
         assert_eq!(build_vectors().as_slice(), VECTORS);
         assert_eq!(
             VECTORS.len(),
@@ -989,8 +1013,8 @@ mod tests {
 
     /// Rewrite the committed golden-vector file from the current encoder. Ignored
     /// because it writes into the source tree; run deliberately with
-    /// `cargo test regenerate_wire_vectors -- --ignored`, then copy the file to
-    /// the hub crate's fixtures so both stay byte-identical.
+    /// `cargo test regenerate_wire_vectors -- --ignored`. A changed file also
+    /// changes its SHA-256, so update the pin in `guards.sh` too.
     #[test]
     #[ignore = "writes tests/fixtures/wire_v1_vectors.bin"]
     fn regenerate_wire_vectors() {
@@ -999,18 +1023,20 @@ mod tests {
     }
 }
 
-/// Kani proof harnesses for the decoders of the frames the shim reads from its
-/// Nym address, `AckV1` and `LookupReplyV1`. Run with `cargo kani --lib` from
-/// `shim`. Each harness covers every input within its stated bound, not a
-/// sample.
+/// Kani proof harnesses for the `SubmitV1`, `AckV1`, `LookupV1` and
+/// `LookupReplyV1` codecs. Run with `cargo kani --lib` from `wire`. Each harness
+/// covers every input within its stated bound, not a sample.
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
 
-    /// Larger than an ack, so the wrong-length arm is reached from both sides.
+    /// Larger than any frame the codecs accept, so the wrong-length arm is
+    /// reached from both sides.
     const MAX_INPUT: usize = 72;
 
-    const _: () = assert!(MAX_INPUT > ACK_BYTES);
+    // The never-panic proofs reach the wrong-length arms from both sides only
+    // while the input bound exceeds both frame sizes.
+    const _: () = assert!(MAX_INPUT > ACK_BYTES && MAX_INPUT > LOOKUP_BYTES);
 
     /// `decode_ack` returns (never panics) on any byte string of length 0..=72.
     #[kani::proof]
@@ -1027,6 +1053,15 @@ mod kani_proofs {
         );
     }
 
+    /// Every refusal's code parses back to that refusal. `AckRefusal` derives
+    /// `kani::Arbitrary`, so a new variant is covered here and in
+    /// `ack_round_trips` without editing either harness.
+    #[kani::proof]
+    fn every_refusal_code_round_trips() {
+        let refusal: AckRefusal = kani::any();
+        assert_eq!(AckRefusal::from_code(refusal.code()), Some(refusal));
+    }
+
     /// Every nonce and every disposition survives encode then decode.
     #[kani::proof]
     #[kani::unwind(80)]
@@ -1034,6 +1069,101 @@ mod kani_proofs {
         let nonce: Nonce = kani::any();
         let kind: AckKind = kani::any();
         assert_eq!(decode_ack(&encode_ack(&nonce, kind)), Ok((nonce, kind)));
+    }
+
+    /// `decode_lookup` returns (never panics) on any byte string of length 0..=72.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn decode_lookup_never_panics() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let _ = decode_lookup(&buf[..len]);
+    }
+
+    /// Every nonce and every hash of 0..=MAX_LOOKUP_HASH_BYTES bytes survives
+    /// encode then decode.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_round_trips() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_LOOKUP_HASH_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_LOOKUP_HASH_BYTES);
+        let hash = &buf[..len];
+        let frame = encode_lookup(&nonce, hash).expect("a hash within the cap encodes");
+        let (got_nonce, got_hash) = decode_lookup(&frame).expect("an encoded frame decodes");
+        assert_eq!(got_nonce, nonce);
+        assert_eq!(got_hash.as_slice(), hash);
+    }
+
+    /// Every hash of MAX_LOOKUP_HASH_BYTES + 1 up to MAX_INPUT bytes is refused
+    /// by `encode_lookup`. The guard is a single `len > cap` comparison, so
+    /// longer hashes take the same branch; the proof itself covers only this
+    /// bounded range.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn lookup_over_cap_is_err() {
+        let nonce: Nonce = kani::any();
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len > MAX_LOOKUP_HASH_BYTES && len <= MAX_INPUT);
+        assert!(encode_lookup(&nonce, &buf[..len]).is_err());
+    }
+
+    /// `peek_lookup_nonce` returns (never panics) on any byte string of length
+    /// 0..=72. It recovers a nonce exactly when the string is at least a lookup
+    /// header long and carries the lookup magic, and that nonce is the one
+    /// `decode_lookup` reads whenever the frame decodes.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn peek_lookup_nonce_matches_the_header() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let frame = &buf[..len];
+        let peeked = peek_lookup_nonce(frame);
+        let shaped = len >= LOOKUP_HEADER_BYTES && frame[0..4] == LOOKUP_MAGIC;
+        assert_eq!(peeked.is_some(), shaped);
+        if let Ok((nonce, _)) = decode_lookup(frame) {
+            assert_eq!(peeked, Some(nonce));
+        }
+    }
+
+    /// `peek_nonce` returns (never panics) on any byte string of length 0..=72,
+    /// and recovers a nonce exactly when the string is at least a submit
+    /// header long and carries the submit magic.
+    #[kani::proof]
+    #[kani::unwind(80)]
+    fn peek_nonce_matches_the_header() {
+        let buf: [u8; MAX_INPUT] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= MAX_INPUT);
+        let frame = &buf[..len];
+        let shaped = len >= SUBMIT_HEADER_BYTES && frame[0..4] == SUBMIT_MAGIC;
+        assert_eq!(peek_nonce(frame).is_some(), shaped);
+    }
+
+    /// `decode_submit` returns (never panics) on every `FRAME_BYTES` frame and
+    /// on every shorter prefix of one. When it decodes, the transaction is
+    /// exactly the declared length, within the budget, and `peek_nonce`
+    /// recovers the same nonce.
+    #[kani::proof]
+    fn decode_submit_never_panics() {
+        let buf: Box<[u8; FRAME_BYTES]> = Box::new(kani::any());
+        let len: usize = kani::any();
+        kani::assume(len <= FRAME_BYTES);
+        let frame = &buf[..len];
+        if let Ok((nonce, tx)) = decode_submit(frame) {
+            let declared = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
+            assert_eq!(tx.len(), declared as usize);
+            assert!(tx.len() <= MAX_NYM_TX_BYTES);
+            assert_eq!(peek_nonce(frame), Some(nonce));
+            // Skip the zeroizing drop: it wipes up to MAX_NYM_TX_BYTES one
+            // byte at a time, which Kani unrolls, and wiping is not what this
+            // proof is about.
+            std::mem::forget(tx);
+        }
     }
 
     /// `decode_lookup_reply` returns (never panics) on every `FRAME_BYTES`

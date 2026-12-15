@@ -432,8 +432,8 @@ INDEXERS_ENV=$INDEXERS
 # so a dirty tree does not corrupt the build; it corrupts the OPERATOR'S
 # understanding of it, by making them think they deployed the edit they are
 # looking at.
-if [ -n "$(git -C "$ZERO_ROOT" status --porcelain -- hub)" ]; then
-	echo "error: hub has uncommitted changes." >&2
+if [ -n "$(git -C "$ZERO_ROOT" status --porcelain -- hub proto wire vendor)" ]; then
+	echo "error: hub, proto, wire or vendor has uncommitted changes." >&2
 	echo "       This assembles from git archive HEAD, so those changes would" >&2
 	echo "       NOT be deployed. Commit them first." >&2
 	exit 1

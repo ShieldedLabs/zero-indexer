@@ -38,8 +38,9 @@
 #   hub/                          the crate, including this file under deploy/
 #   vendor/                       the [patch] targets (see assemble.sh)
 #   proto/                        zero-indexer-proto: Cargo.toml and src/
-# hub/, vendor/ and proto/ are siblings, so the hub's `../vendor/*` and
-# `../proto` path references resolve unchanged. No manifest is edited, anywhere.
+#   wire/                         zero-indexer-wire: Cargo.toml and src/
+# hub/, vendor/, proto/ and wire/ are siblings, so the hub's `../vendor/*`,
+# `../proto` and `../wire` path references resolve unchanged. No manifest is edited, anywhere.
 # zebra-chain comes from crates.io, pinned by the committed Cargo.lock.
 #
 # BUILD THIS FILE FROM INSIDE THE CONTEXT, not from the working tree:
@@ -102,7 +103,7 @@ ENV SOURCE_DATE_EPOCH=1
 # pure-Rust reimplementation. It links clean without them. If a future dependency breaks
 # the link, restore the reference's flags before debugging anything else.
 
-# The context root holds hub/, vendor/ and proto/.
+# The context root holds hub/, vendor/, proto/ and wire/.
 COPY . ./
 
 WORKDIR /usr/src/app/hub

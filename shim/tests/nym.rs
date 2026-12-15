@@ -13,9 +13,9 @@ use zero_indexer_shim::hub::{HubTransport, Lookup, Submit};
 use zero_indexer_shim::nym::{
     run_transport, NymError, NymHandle, OutFrame, LOOKUP_REPLY_SURBS, SUBMIT_REPLY_SURBS,
 };
-use zero_indexer_shim::wire::{
-    self, AckKind, AckRefusal, LookupReply, FRAME_BYTES, LOOKUP_BYTES, MAX_LOOKUP_HASH_BYTES,
-    MAX_NYM_TX_BYTES,
+use zero_indexer_wire::{
+    self as wire, AckKind, AckRefusal, LookupReply, FRAME_BYTES, LOOKUP_BYTES,
+    MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES,
 };
 use zeroize::Zeroizing;
 

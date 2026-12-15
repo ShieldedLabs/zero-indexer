@@ -18,7 +18,7 @@ use zero_indexer_hub::chain::ChainClient;
 use zero_indexer_hub::nym::{run_listener, Received, Reply, SenderTag};
 use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::Hub;
-use zero_indexer_hub::wire::{
+use zero_indexer_wire::{
     decode_ack, decode_lookup_reply, encode_lookup, encode_submit, AckKind, AckRefusal,
     LookupReply, Nonce, LOOKUP_BYTES, MAX_LOOKUP_HASH_BYTES, MAX_LOOKUP_REPLY_TX_BYTES,
     MAX_NYM_TX_BYTES,

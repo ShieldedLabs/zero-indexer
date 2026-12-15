@@ -10,7 +10,8 @@ when you find them, but a bug does not need one to be worth reporting.
 ## This repository
 
 - zero-indexer is first-party code: the shim (`shim/`), the hub (`hub/`), the gRPC
-  types (`proto/`) and the Quint specification (`spec/`).
+  types (`proto/`), the wire frames and lane rules (`wire/`) and the Quint
+  specification (`spec/`).
 - `vendor/` holds patched copies of crates.io crates. Review the lines that
   differ from the published crate.
 

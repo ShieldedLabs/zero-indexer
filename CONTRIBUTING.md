@@ -23,6 +23,14 @@ cargo test --all-targets --features mixnet-driver
 cargo vet --locked
 ```
 
+`wire/` is a third workspace: the wire frames and lane rules that the hub and the shim share. Run these in `wire/`:
+
+```bash
+cargo fmt --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets
+```
+
 Run these from the repository root:
 
 ```bash
@@ -47,7 +55,7 @@ CHECK_TIERS=simulation sh spec/quint/check.sh
 
 `hub/deploy/EXPECTED_SHA256` and `shim/deploy/EXPECTED_SHA256` hold the hash of each binary as built from `main`. The reproduce workflows build each binary two times from cold and compare the result with that hash.
 
-The hash depends on `src/`, `Cargo.toml`, `Cargo.lock` and `proto/src/`. Any edit to them changes the hash, even an edit that only moves lines in `src/`. The deploy READMEs for the [hub](./hub/deploy/README.md) and the [shim](./shim/deploy/README.md) list the other inputs.
+The hash depends on `src/`, `Cargo.toml`, `Cargo.lock`, `proto/src/` and `wire/src/`. Any edit to them changes the hash, even an edit that only moves lines in `src/`. The deploy READMEs for the [hub](./hub/deploy/README.md) and the [shim](./shim/deploy/README.md) list the other inputs.
 
 - Put a new hash in its own commit, and say so in the pull request.
 - For the shim, follow the re-baseline steps in its [deploy README](./shim/deploy/README.md). In the same commit, update the current row of its "Recorded hashes" table. `guards.sh` fails if that row and `EXPECTED_SHA256` differ.

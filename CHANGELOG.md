@@ -22,6 +22,10 @@ changelog under `zero-indexer`.
   and the wallet was told "sent". Neither the hub nor the operator sees the
   bytes. A transaction followed by more bytes is refused the same way. A shim
   without a hub still forwards everything.
+- The shim lane cost counts 2 for each JoinSplit, as ZIP 218 and the hub do.
+  With a hub, a V1 to V4 transaction that carries Sapling data is refused at
+  the shim whether or not it fits its lane, so the operator's indexer does not
+  see it. A V1 to V4 the classifier would divert was already refused.
 
 ### Fixed
 

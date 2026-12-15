@@ -57,8 +57,11 @@ use std::time::{Duration, Instant};
 
 use crate::admission::Lane;
 use crate::chain::{ChainClient, Publish, SPLIT_VERDICT};
-use crate::queue::{Queue, BLOCK_SHIELDED_BUDGET, FLUSH_BUDGET, RESERVE, UNVERIFIED_FLUSH_BUDGET};
+use crate::queue::Queue;
 use crate::tip_guard;
+use zero_indexer_wire::lane::{
+    BLOCK_SHIELDED_BUDGET, FLUSH_BUDGET, RESERVE, UNVERIFIED_FLUSH_BUDGET,
+};
 
 /// Blocks between flushes. Sixty blocks is about 25 minutes at 25 s.
 pub const FLUSH_INTERVAL_BLOCKS: u32 = 60;

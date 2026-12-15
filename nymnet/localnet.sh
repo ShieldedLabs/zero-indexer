@@ -218,7 +218,7 @@ cmd_lookup() {
 
 cmd_wire() {
   require_up
-  "$PROBE_BIN" wire "$NETWORK_JSON" "$SCRIPT_DIR/../shim/tests/fixtures/wire_v1_vectors.bin"
+  "$PROBE_BIN" wire "$NETWORK_JSON" "$SCRIPT_DIR/../wire/tests/fixtures/wire_v1_vectors.bin"
 }
 
 cmd_e2e() {

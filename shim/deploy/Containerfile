@@ -49,8 +49,9 @@
 #   vendor/nym-upgrade-mode-check/  the crypto-common [patch] target
 #   vendor/webpki-roots-0.2{4.0,5.4}/  the eMudhra-distrust [patch] targets
 #   proto/                        zero-indexer-proto: Cargo.toml and src/
-# shim/, vendor/ and proto/ are siblings, so the shim's `../vendor/*` and
-# `../proto` path references resolve unchanged. No manifest is edited, anywhere.
+#   wire/                         zero-indexer-wire: Cargo.toml and src/
+# shim/, vendor/, proto/ and wire/ are siblings, so the shim's `../vendor/*`,
+# `../proto` and `../wire` path references resolve unchanged. No manifest is edited, anywhere.
 # zebra-chain comes from crates.io, pinned by the committed Cargo.lock.
 #
 # BUILD THIS FILE FROM INSIDE THE CONTEXT, not from the working tree:
@@ -119,7 +120,7 @@ ENV SOURCE_DATE_EPOCH=1
 # the pure-Rust reimplementation. It links clean without them. If a future dependency breaks
 # the link, restore the reference's flags before debugging anything else.
 
-# The context root holds shim/, vendor/ and proto/.
+# The context root holds shim/, vendor/, proto/ and wire/.
 COPY . ./
 
 WORKDIR /usr/src/app/shim

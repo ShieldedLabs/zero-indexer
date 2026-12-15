@@ -27,11 +27,11 @@ use nym_topology::{
 };
 use zeroize::Zeroizing;
 
-/// Matches FRAME_BYTES in the shim/hub wire modules.
+/// Matches FRAME_BYTES in zero-indexer-wire.
 const FRAME_BYTES: usize = 65536;
-/// Matches ACK_BYTES in the shim/hub wire modules.
+/// Matches ACK_BYTES in zero-indexer-wire.
 const ACK_BYTES: usize = 64;
-/// Matches LOOKUP_BYTES in the shim/hub wire modules.
+/// Matches LOOKUP_BYTES in zero-indexer-wire.
 const LOOKUP_BYTES: usize = 64;
 /// D3's fixed submit SURB count (the 12-15 range; middle picked).
 const SUBMIT_SURBS: u32 = 13;
@@ -320,14 +320,14 @@ async fn cmd_smoke(network: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Carry the crates' committed golden-vector frames through the real mixnet.
+/// Carry the committed golden-vector frames through the real mixnet.
 ///
-/// Reads `wire_v1_vectors.bin` (the fixture both the shim and hub commit
-/// byte-identically), sends its actual `SubmitV1` and `LookupV1` bytes from a
-/// shim-side client, has a hub-side client verify them byte-for-byte and
-/// answer with the fixture's own `AckV1` and found-`LookupReplyV1`, then
+/// Reads `wire_v1_vectors.bin` (the one fixture of zero-indexer-wire, in
+/// `wire/tests/fixtures/`), sends its actual `SubmitV1` and `LookupV1` bytes
+/// from a shim-side client, has a hub-side client verify them byte-for-byte
+/// and answer with the fixture's own `AckV1` and found-`LookupReplyV1`, then
 /// verifies the replies byte-for-byte AND with an independent offset-level
-/// decode of the layout (a third implementation, so it doubles as a
+/// decode of the layout (a second implementation, so it doubles as a
 /// differential check on the codec). Proves the committed frames ride SDK
 /// chunking, sphinx transport, and SURB replies unmodified.
 async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {

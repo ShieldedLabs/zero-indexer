@@ -10275,6 +10275,14 @@ dependencies = [
  "zcash_protocol",
  "zebra-chain",
  "zero-indexer-proto",
+ "zero-indexer-wire",
+ "zeroize",
+]
+
+[[package]]
+name = "zero-indexer-wire"
+version = "0.1.0"
+dependencies = [
  "zeroize",
 ]
 

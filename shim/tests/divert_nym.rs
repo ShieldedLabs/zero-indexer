@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use zero_indexer_shim::classify::{classify, classify_with_evidence, Class};
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::nym::{run_transport, NymHandle};
-use zero_indexer_shim::wire::{self, AckKind, AckRefusal, LookupReply, MAX_NYM_TX_BYTES};
+use zero_indexer_wire::{self as wire, AckKind, AckRefusal, LookupReply, MAX_NYM_TX_BYTES};
 
 mod common;
 use common::{

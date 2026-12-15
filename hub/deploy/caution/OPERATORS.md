@@ -108,7 +108,7 @@ that it cannot parse, in their own small lane.
 | `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, every current view reports one of the transaction's Orchard, Ironwood, or Sapling nullifiers mined, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
 
 Over Nym, `draining` and `rejected` go on the wire as `queue_full`
-(`hub/src/wire.rs`). A Nym shim does not wait for the answer, so no refusal
+(`hub/src/nym.rs`). A Nym shim does not wait for the answer, so no refusal
 reaches a wallet.
 
 The queue is **not persisted**. An enclave has no disk, and a persisted queue
