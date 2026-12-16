@@ -1,8 +1,8 @@
 //! Runtime configuration: where the shim listens, and which indexer it fronts.
 //!
-//! Two addresses are the minimum. Wallet-facing TLS (ACME), backend and hub
-//! TLS, and a hub transport are optional; with none of them set, the shim is a
-//! forward-only plaintext h2c proxy.
+//! Two addresses and a hub transport are the minimum. Wallet-facing TLS (ACME)
+//! and backend and hub TLS are optional. With no hub transport the shim refuses
+//! to start unless forward-only is asked for (`--require-diversion false`).
 
 use std::net::SocketAddr;
 
@@ -49,9 +49,9 @@ pub struct Config {
 
     /// Divert Orchard-touching SendTransactions to this hub instead of
     /// forwarding them to the backing indexer. A literal SocketAddr, same
-    /// discipline as `--backend`. UNSET means forward-only: the shim classifies
-    /// and logs but diverts nothing, which is the merged proof-of-concept
-    /// behaviour.
+    /// discipline as `--backend`. With neither this nor `--hub-nym` set, the
+    /// shim refuses to start unless `--require-diversion false` asks for
+    /// forward-only: it then classifies and logs but diverts nothing.
     #[arg(long, env = "ZIS_HUB")]
     pub hub: Option<SocketAddr>,
 
@@ -76,7 +76,7 @@ pub struct Config {
     #[arg(long, env = "ZIS_HUB_NYM", value_delimiter = ',')]
     pub hub_nym: Vec<String>,
 
-    /// Refuse to start unless a hub transport is configured.
+    /// Refuse to start unless a hub transport is configured. ON by default.
     ///
     /// Without this, a shim whose hub configuration is missing, empty, or
     /// whitespace resolves to [`HubSelection::ForwardOnly`] -- "No privacy" in
@@ -89,13 +89,17 @@ pub struct Config {
     /// `ZIS_HUB_NYM=` templated in as an empty string is the shape this arrives
     /// in most often, and it is indistinguishable from "not configured" by
     /// design (see `hub_selection`), so no amount of care in a deploy script
-    /// closes it. Set this on any deployment whose purpose is privacy.
+    /// closes it.
     ///
-    /// Forward-only remains a legitimate mode -- it is the merged
-    /// proof-of-concept behaviour and it is useful for a pass-through test --
-    /// which is why this is opt-in rather than the default. The manifest's
-    /// `unit.env` is measured into PCR0/PCR1, so whether a deployment set it is
-    /// visible to anyone running `caution verify`.
+    /// The default was `false` until 0.4.0. A public shim was then found
+    /// running forward-only because it had been deployed without `--hub`, and
+    /// nothing at startup said so. Forward-only remains a legitimate mode (a
+    /// pass-through test, the proof-of-concept behaviour), so it is still
+    /// reachable, but only by asking for it: `--require-diversion false` or
+    /// `ZIS_REQUIRE_DIVERSION=false`. The manifest's `unit.env` is measured
+    /// into PCR0/PCR1, so whether a deployment opted out is visible to anyone
+    /// running `caution verify`.
+    ///
     /// Takes an explicit `true`/`false`: it is usually set from the
     /// environment, where a bare flag would read as set whenever the variable
     /// merely exists. Same discipline as the hub's `--http-submit`.
@@ -103,7 +107,7 @@ pub struct Config {
         long = "require-diversion",
         env = "ZIS_REQUIRE_DIVERSION",
         action = clap::ArgAction::Set,
-        default_value_t = false
+        default_value_t = true
     )]
     pub require_diversion: bool,
 
@@ -281,9 +285,9 @@ pub enum ConfigError {
     /// The same hub address appears twice. Harmless to send to, but it means
     /// the operator believes there is redundancy that does not exist.
     DuplicateNymAddress(String),
-    /// `--require-diversion` was set and no hub transport resolved, so this
-    /// shim would have run forward-only: serving wallets, diverting nothing,
-    /// and looking healthy while doing it.
+    /// `--require-diversion` is on (the default) and no hub transport
+    /// resolved, so this shim would have run forward-only: serving wallets,
+    /// diverting nothing, and looking healthy while doing it.
     DiversionRequired,
 }
 
@@ -301,10 +305,11 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "--hub-nym lists the same address twice: {addr}")
             }
             ConfigError::DiversionRequired => f.write_str(
-                "--require-diversion is set but no hub transport is configured: this shim \
-                 would forward every migration to the operator's indexer while appearing \
-                 healthy. Set --hub (clearnet) or --hub-nym (mixnet), or drop \
-                 --require-diversion to run deliberately in forward-only mode.",
+                "no hub transport is configured: this shim would forward every migration to \
+                 the operator's indexer while appearing healthy. Set --hub <ip>:443 --hub-tls \
+                 <name> (clearnet; ZIS_HUB and ZIS_HUB_TLS) or --hub-nym <addresses> (mixnet; \
+                 ZIS_HUB_NYM). To run forward-only on purpose, with no privacy, set \
+                 --require-diversion false (ZIS_REQUIRE_DIVERSION=false).",
             ),
         }
     }
@@ -382,41 +387,78 @@ fn is_nym_address(addr: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// A config with no transport configured at all.
-    fn forward_only() -> Config {
+    /// A config with no transport configured at all, and every other setting
+    /// at its default.
+    fn no_hub() -> Config {
         Config::parse_from(["zero-indexer-shim", "--backend", "127.0.0.1:1"])
     }
 
+    /// The same, with forward-only asked for explicitly.
+    fn forward_only() -> Config {
+        Config::parse_from([
+            "zero-indexer-shim",
+            "--backend",
+            "127.0.0.1:1",
+            "--require-diversion",
+            "false",
+        ])
+    }
+
     #[test]
-    fn require_diversion_refuses_a_shim_that_would_divert_nothing() {
+    fn the_default_refuses_a_shim_that_would_divert_nothing() {
         // Without this the shim starts, serves wallets, answers lookups, and
         // sends every migration straight to the operator -- indistinguishable
-        // from working, from outside.
-        let mut cfg = forward_only();
-        cfg.require_diversion = true;
+        // from working, from outside. A public shim ran that way because it was
+        // deployed without --hub, so since 0.4.0 the check is on by default.
+        let cfg = no_hub();
+        assert!(cfg.require_diversion, "fail-closed is the default");
         assert_eq!(cfg.hub_selection(), Err(ConfigError::DiversionRequired));
     }
 
     #[test]
-    fn require_diversion_refuses_an_empty_hub_list_too() {
+    fn the_refusal_names_the_flags_that_fix_it() {
+        // An operator reading this in a startup log has no other guide, so it
+        // names both transports and the deliberate way out.
+        let message = ConfigError::DiversionRequired.to_string();
+        for flag in [
+            "--hub <ip>:443",
+            "--hub-tls <name>",
+            "--hub-nym",
+            "--require-diversion false",
+            "ZIS_REQUIRE_DIVERSION=false",
+        ] {
+            assert!(message.contains(flag), "{flag} missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn the_default_refuses_an_empty_hub_list_too() {
         // `ZIS_HUB_NYM=` reaches clap as one EMPTY value, which `hub_selection`
-        // deliberately treats as "not configured". That is the case this flag
+        // deliberately treats as "not configured". That is the case this check
         // exists for: no deploy script can distinguish it.
-        let mut cfg = forward_only();
-        cfg.require_diversion = true;
+        let mut cfg = no_hub();
         cfg.hub_nym = vec![String::new(), "   ".to_owned()];
         assert_eq!(cfg.hub_selection(), Err(ConfigError::DiversionRequired));
     }
 
     #[test]
-    fn require_diversion_is_satisfied_by_either_transport() {
-        let mut clearnet = forward_only();
-        clearnet.require_diversion = true;
+    fn either_transport_satisfies_the_default() {
+        let mut clearnet = no_hub();
         clearnet.hub = Some("127.0.0.1:443".parse().unwrap());
-        assert!(matches!(
+        clearnet.hub_tls = Some("hub.example".to_owned());
+        assert_eq!(
             clearnet.hub_selection(),
-            Ok(HubSelection::Http(_))
-        ));
+            Ok(HubSelection::Http("127.0.0.1:443".parse().unwrap()))
+        );
+
+        let mut mixnet = no_hub();
+        mixnet.hub_nym = vec!["identity.encryption@gateway".to_owned()];
+        assert_eq!(
+            mixnet.hub_selection(),
+            Ok(HubSelection::Nym(vec![
+                "identity.encryption@gateway".to_owned()
+            ]))
+        );
     }
 
     #[test]
@@ -427,13 +469,7 @@ mod tests {
         // mirror-image mistake on the hub's `--allow-plaintext-indexer` would
         // have turned a protection OFF. Both take an explicit value for that
         // reason; this pins it.
-        let off = Config::parse_from([
-            "zero-indexer-shim",
-            "--backend",
-            "127.0.0.1:1",
-            "--require-diversion",
-            "false",
-        ]);
+        let off = forward_only();
         assert!(!off.require_diversion);
         assert_eq!(off.hub_selection(), Ok(HubSelection::ForwardOnly));
 
@@ -449,13 +485,17 @@ mod tests {
     }
 
     #[test]
-    fn forward_only_still_works_when_nobody_asked_for_privacy() {
-        // It is the merged proof-of-concept behaviour and a legitimate
-        // pass-through test mode, which is why the check is opt-in.
+    fn forward_only_still_works_when_asked_for_explicitly() {
+        // It is the proof-of-concept behaviour and a legitimate pass-through
+        // test mode, so it stays reachable, but only by opting out.
         assert_eq!(
             forward_only().hub_selection(),
             Ok(HubSelection::ForwardOnly)
         );
+        // An empty mixnet list with the opt-out is still forward-only.
+        let mut empty = forward_only();
+        empty.hub_nym = vec![String::new()];
+        assert_eq!(empty.hub_selection(), Ok(HubSelection::ForwardOnly));
     }
 
     #[test]
@@ -496,9 +536,15 @@ mod hub_selection_tests {
     }
 
     #[test]
-    fn no_hub_is_forward_only() {
+    fn no_hub_is_refused_unless_forward_only_is_asked_for() {
         assert_eq!(
-            parse(&[]).hub_selection().unwrap(),
+            parse(&[]).hub_selection(),
+            Err(ConfigError::DiversionRequired)
+        );
+        assert_eq!(
+            parse(&["--require-diversion", "false"])
+                .hub_selection()
+                .unwrap(),
             HubSelection::ForwardOnly
         );
     }
@@ -569,13 +615,18 @@ mod hub_selection_tests {
         // delimiter clap splits whatever the variable holds. Both cases below
         // used to abort startup, the first of them breaking a working clearnet
         // deployment that merely templated the new variable in as empty.
-        let empty = parse(&["--hub-nym", ""]);
+        let empty = parse(&["--hub-nym", "", "--require-diversion", "false"]);
         assert_eq!(
             empty.hub_nym,
             vec![String::new()],
             "the field really does hold one empty entry"
         );
         assert_eq!(empty.hub_selection().unwrap(), HubSelection::ForwardOnly);
+        assert_eq!(
+            parse(&["--hub-nym", ""]).hub_selection(),
+            Err(ConfigError::DiversionRequired),
+            "and by default an empty list is refused like an unset one"
+        );
 
         let with_http = parse(&["--hub", "10.0.0.5:9069", "--hub-nym", ""]);
         assert_eq!(
@@ -586,7 +637,9 @@ mod hub_selection_tests {
 
         // Whitespace and stray separators are empty too.
         assert_eq!(
-            parse(&["--hub-nym", " , ,"]).hub_selection().unwrap(),
+            parse(&["--hub-nym", " , ,", "--require-diversion", "false"])
+                .hub_selection()
+                .unwrap(),
             HubSelection::ForwardOnly
         );
     }

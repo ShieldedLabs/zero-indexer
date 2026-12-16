@@ -16,10 +16,11 @@ design and its limits are in [`README.md`](../README.md).
 
 ## Scope
 
-- **Two modes.** With no hub, the shim is forward-only: it classifies, logs,
-  and forwards every verdict. With `--hub` (clearnet HTTP) or `--hub-nym` (the
-  Nym mixnet), it diverts. `--require-diversion true` stops startup when no hub
-  transport is set. Set it on every deployment whose purpose is privacy.
+- **Two modes.** With `--hub` (clearnet HTTP) or `--hub-nym` (the Nym
+  mixnet), the shim diverts. With no hub and `--require-diversion false`, it is
+  forward-only: it classifies, logs, and forwards every verdict. Since 0.4.0
+  `--require-diversion` defaults to `true`, so a shim with no hub transport
+  refuses to start unless forward-only is asked for.
 - **Refusals in every mode.** A `SendTransaction` body that the shim cannot
   buffer is never forwarded: over 4 MiB, a failed client stream, a read over
   30 s, or a spent body budget. Bytes that the shim cannot read cannot be
@@ -261,10 +262,15 @@ old hash.
 
 ```sh
 cargo build --release
-./target/release/zero-indexer-shim --listen 127.0.0.1:9068 --backend 127.0.0.1:9067
+./target/release/zero-indexer-shim --listen 127.0.0.1:9068 --backend 127.0.0.1:9067 \
+  --hub <hub-ip>:443 --hub-tls <hub-domain>
 ```
 
-The defaults are the pair above. 9067 is the usual lightwalletd and Zaino gRPC
+A hub transport (`--hub` and `--hub-tls`, or `--hub-nym`) is required. To try
+the shim with no hub, as a forward-only proxy that adds no privacy, replace the
+hub flags with `--require-diversion false`.
+
+The listen and backend defaults are the pair above. 9067 is the usual lightwalletd and Zaino gRPC
 port, so the operator's indexer keeps its address and the shim takes a new one.
 Point a wallet at the shim's address.
 
@@ -279,7 +285,7 @@ or `false`, so an empty variable does not turn it on.
 | `--hub` | `ZIS_HUB` | unset |
 | `--hub-tls` | `ZIS_HUB_TLS` | unset: plaintext to the hub |
 | `--hub-nym` | `ZIS_HUB_NYM` | unset. A comma-separated list. Do not set it with `--hub`. |
-| `--require-diversion` | `ZIS_REQUIRE_DIVERSION` | `false` |
+| `--require-diversion` | `ZIS_REQUIRE_DIVERSION` | `true`: no hub transport stops startup. `false` runs forward-only. Before 0.4.0 the default was `false`. |
 | `--broadcast-only` | `ZIS_BROADCAST_ONLY` | `false` |
 | `--nym-rotation-secs` | `ZIS_NYM_ROTATION_SECS` | unset: no rotation |
 | `--nym-gateway` | `ZIS_NYM_GATEWAY` | unset: the SDK chooses. A comma-separated list of gateway identity keys. |

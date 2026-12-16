@@ -93,9 +93,9 @@ sh shim/deploy/caution/assemble-caution.sh \
   --hub-tls     <hub-domain>
 ```
 
-The shim diverts transactions only when `--hub` or `--hub-nym` (the Nym transport) is set. Otherwise the shim forwards each `SendTransaction` it reads in full to the operator's indexer, unparseable ones included. Shielded Labs gives you the hub's address and domain.
+The shim diverts transactions only when `--hub` or `--hub-nym` (the Nym transport) is set. Shielded Labs gives you the hub's address and domain. Since 0.4.0, one of the two is required: without either, the assembler stops, and the shim refuses to start. `--forward-only` asks for a shim with no hub, which forwards each `SendTransaction` it reads in full to the operator's indexer, unparseable ones included, and adds no privacy.
 
-With either flag, the assembler also sets `ZIS_REQUIRE_DIVERSION=true`. Audit step 4 checks for this setting. With `--hub-nym`, the assembler also needs one or more `--nym-egress` rules for the Nym gateways.
+With either hub flag, the assembler also sets `ZIS_REQUIRE_DIVERSION=true`. With `--forward-only`, it sets `ZIS_REQUIRE_DIVERSION=false`. Audit step 4 checks this setting. With `--hub-nym`, the assembler also needs one or more `--nym-egress` rules for the Nym gateways.
 
 ### Dependencies
 
@@ -138,11 +138,10 @@ shim/target/release/zero-indexer-shim \
   --listen            127.0.0.1:9068 \
   --backend           <indexer-ipv4>:<port> \
   --backend-tls       <name-on-indexer-cert> \
-  --hub-nym           <hub-nym-address> \
-  --require-diversion true
+  --hub-nym           <hub-nym-address>
 ```
 
-With `--require-diversion true`, the shim starts only when `--hub` or `--hub-nym` is set. Audit step 4 checks for this setting.
+The shim starts only when `--hub` or `--hub-nym` is set. `--require-diversion` defaults to `true` since 0.4.0; `--require-diversion false` runs a forward-only shim with no privacy.
 
 ## How it works
 

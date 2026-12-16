@@ -8,8 +8,29 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking for shim operators.** A shim with no hub transport refuses to
+  start. `--require-diversion` (`ZIS_REQUIRE_DIVERSION`) defaults to `true`,
+  where it was `false`, and the startup error names the missing flags:
+  `--hub <ip>:443 --hub-tls <name>` or `--hub-nym`. A public shim had run
+  forward-only, adding no privacy, because it was deployed without `--hub`.
+  Forward-only now has to be asked for: `ZIS_REQUIRE_DIVERSION=false` for the
+  binary, `--forward-only` for `assemble-caution.sh`, and `FORWARD_ONLY=1` for
+  `deploy.sh`. Each script stops with no hub and no opt-out. A manifest with a
+  hub is unchanged and still carries `ZIS_REQUIRE_DIVERSION = "true"`. A
+  forward-only manifest now carries `ZIS_REQUIRE_DIVERSION = "false"`.
+  Operators who run the binary by hand with no hub add
+  `--require-diversion false`.
+- The shim's `/nym-status` gains `diversion_transport`: `"clearnet"`
+  (`--hub`), `"nym"` (`--hub-nym`) or `null` (forward-only). It is
+  configuration, set once at startup.
+
 ### Fixed
 
+- A clearnet shim (`--hub`) reports `diversion_configured: true` on
+  `/nym-status`. It reported `false`, which read exactly like a forward-only
+  shim, although it was diverting. Only the Nym driver set the field.
 - The hub drops a transaction that Zebra refuses with "script verification
   failed" (a bad transparent signature, or a script that fails against the
   output it spends) at the first flush. It was retried for up to

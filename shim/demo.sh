@@ -93,8 +93,10 @@ run_live() {
     # zis::proxy=debug turns on the per-request line, which the binary keeps
     # below its default level on purpose: it is an access log on the operator's
     # box. The demo wants to show it.
+    # The demo has no hub, so it asks for forward-only explicitly: without
+    # --require-diversion false the shim refuses to start with no hub.
     RUST_LOG="${RUST_LOG:-zis::proxy=debug,info}" ./target/debug/zero-indexer-shim \
-        --listen "$LISTEN" --backend "$BACKEND" >"$log" 2>&1 &
+        --listen "$LISTEN" --backend "$BACKEND" --require-diversion false >"$log" 2>&1 &
     local pid=$!
     # shellcheck disable=SC2064
     trap "kill $pid 2>/dev/null; wait $pid 2>/dev/null; rm -f '$log'" EXIT

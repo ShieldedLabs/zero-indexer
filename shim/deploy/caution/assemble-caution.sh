@@ -20,15 +20,18 @@
 #       [--app-source <public-git-url>] \
 #       ( --hub <ip:port> --hub-tls <hub-cert-name>              # clearnet hop
 #       | --hub-nym <addr1,addr2> --nym-egress <cidr:port[:proto]> ... # mixnet
-#           [--nym-rotation-secs <n>] )                          \
+#           [--nym-rotation-secs <n>]                            \
+#       | --forward-only )                                       # no privacy
 #       [dest-dir]
 #
 # --hub (clearnet) or --hub-nym (mixnet) turns diversion ON; they are mutually
-# exclusive. Without either, the shim is forward-only: it classifies and logs,
-# and still hands every migration to the operator's indexer.
+# exclusive. One of them is required. --forward-only is the explicit opt-out: the
+# shim classifies and logs, and still hands every migration to the operator's
+# indexer.
 #
 # With --hub or --hub-nym, this script also writes ZIS_REQUIRE_DIVERSION=true.
-# Auditors check for it in step 4 of the auditor procedure.
+# Auditors check for it in step 4 of the auditor procedure. With --forward-only
+# it writes ZIS_REQUIRE_DIVERSION=false, without which the shim refuses to start.
 #
 # --hub-nym diverts over the Nym mixnet. It needs one or more --nym-egress
 # allowlist rules (the gateway(s) and nym-api set, from the host operator), and
@@ -65,6 +68,7 @@ TLS_DOMAIN=""
 APP_SOURCE=""
 DEBUG="false"
 SSH_KEYS=""
+FORWARD_ONLY="false"
 DEST=""
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -95,6 +99,9 @@ while [ $# -gt 0 ]; do
 		--nym-rotation-secs) NYM_ROTATION=$2; shift 2 ;;
 		--tls-domain)       TLS_DOMAIN=$2; shift 2 ;;
 		--app-source)       APP_SOURCE=$2; shift 2 ;;
+		# Deploy with no hub, on purpose. Writes ZIS_REQUIRE_DIVERSION=false into
+		# the manifest, where `caution verify` shows it. No privacy.
+		--forward-only)     FORWARD_ONLY="true"; shift ;;
 		--debug)            DEBUG="true"; shift ;;
 		# One authorized debug-console SSH public key, repeatable. Required with
 		# --debug (SSH opens then); recorded-but-unused otherwise. A key line carries
@@ -110,6 +117,22 @@ done
 [ -n "$BACKEND" ] || { echo "error: --backend is required (e.g. 66.42.124.202:443)" >&2; exit 2; }
 [ -n "$BACKEND_TLS" ] || { echo "error: --backend-tls is required (the DNS name the backend's cert carries)" >&2; exit 2; }
 [ -n "$TLS_DOMAIN" ] || { echo "error: --tls-domain is required (the name wallets connect to)" >&2; exit 2; }
+
+# A hub transport is required, and forward-only has to be asked for by name. A
+# public shim once ran forward-only because it was assembled without --hub: it
+# served wallets and handed every migration to its operator, and nothing said
+# so. The shim itself refuses to start in that state since 0.4.0; refusing here
+# says why before anything is pushed.
+if [ -z "$HUB$HUB_NYM" ] && [ "$FORWARD_ONLY" != "true" ]; then
+	echo "error: no hub transport. Pass --hub <ip>:443 --hub-tls <name> (clearnet)" >&2
+	echo "       or --hub-nym <addresses> --nym-egress <rule> (mixnet). To deploy a" >&2
+	echo "       shim that diverts nothing and adds no privacy, pass --forward-only." >&2
+	exit 2
+fi
+if [ -n "$HUB$HUB_NYM" ] && [ "$FORWARD_ONLY" = "true" ]; then
+	echo "error: --forward-only with --hub or --hub-nym. Pick one: a hub, or no hub." >&2
+	exit 2
+fi
 
 # Debug mode opens SSH on the parent host; without a key you hold, the console you
 # are turning on is one only someone else can read. Require the key as an explicit
@@ -163,12 +186,10 @@ echo "$BACKEND_IP" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || {
 echo "$BACKEND_PORT" | grep -qE '^[0-9]+$' || {
 	echo "error: --backend port '$BACKEND_PORT' is not numeric" >&2; exit 2; }
 
-# --hub turns DIVERSION ON. Without it the shim is forward-only: it classifies
+# --hub turns DIVERSION ON. With --forward-only instead, the shim classifies
 # and logs but hands every migration to the operator's indexer exactly as the
-# proof of concept did, which is no privacy at all. That is the default on
-# purpose, so an operator who deploys this without having been given a hub
-# address gets working, honest, unchanged behaviour rather than a shim that
-# fails every migration.
+# proof of concept did, which is no privacy at all. That used to be what a
+# missing --hub meant; since 0.4.0 it has to be asked for (checked above).
 STAGE=$(mktemp -d)
 KEEP="$STAGE/keep"
 # On ANY exit, put a preserved deployment link (see the block above the
@@ -424,17 +445,26 @@ EOF
 	fi
 	echo "==> DIVERSION ON: Orchard-touching transactions go to $HUB, not to the operator's indexer."
 else
-	echo "==> forward-only: no --hub, so migrations are forwarded to the operator's indexer (no privacy)."
+	echo "==> FORWARD-ONLY (--forward-only): migrations are forwarded to the operator's indexer (no privacy)."
 fi
 
-# With this flag, the shim exits at startup if the manifest's hub lines are lost
-# or blank. It is written only with a hub, so a forward-only shim can start.
+# With "true", the shim exits at startup if the manifest's hub lines are lost
+# or blank. The shim defaults to that since 0.4.0, but the line is still written
+# so that step 4 of the auditor procedure reads it from the manifest. With
+# --forward-only, "false" is written instead, or the shim would not start.
 if [ -n "$HUB$HUB_NYM" ]; then
 	cat >> "$HUB_ENV" <<'EOF'
 
       # With this set, the shim starts only when a hub transport is configured.
       # Auditors check for it in step 4 of the auditor procedure.
       ZIS_REQUIRE_DIVERSION = "true"
+EOF
+else
+	cat >> "$HUB_ENV" <<'EOF'
+
+      # FORWARD-ONLY, asked for with --forward-only. No hub transport: every
+      # migration goes to the operator's indexer. No privacy.
+      ZIS_REQUIRE_DIVERSION = "false"
 EOF
 fi
 
@@ -560,8 +590,9 @@ cmp "$NESTED" "$DEST/Containerfile" || {
 # egress CIDR ends up disagreeing with ZIS_BACKEND: the enclave would then boot,
 # fail every dial, and look like a shim bug rather than a firewall one.
 # The two hub markers carry multi-line content and are injected with awk from
-# the files built above, so nothing has to survive sed quoting. Both are empty
-# in the forward-only case, and an empty file removes the marker line entirely.
+# the files built above, so nothing has to survive sed quoting. In the
+# forward-only case the egress marker is empty, and an empty file removes the
+# marker line entirely; the env marker carries only the opt-out.
 RENDERED="$STAGE/caution.hcl"
 awk -v egress="$HUB_EGRESS" -v env="$HUB_ENV" -v appsrc="$APP_SRC_FILE" -v sshkeys="$SSH_BLOCK" '
 	/__HUB_EGRESS__/     { while ((getline l < egress) > 0) print l; next }
@@ -616,7 +647,7 @@ zero-indexer-shim Caution enclave ('$NAME')
 source repo:     github.com/ShieldedLabs/zero-indexer
 serves:          $TLS_DOMAIN (TLS terminated in-enclave, ACME production)
 backend:         $BACKEND verified as $BACKEND_TLS
-diversion:       $(if [ -n "$HUB_NYM" ]; then echo "ON -> Nym mixnet, hub(s): $HUB_NYM"; elif [ -n "$HUB" ]; then echo "ON -> hub $HUB${HUB_TLS:+ verified as $HUB_TLS}"; else echo "OFF (forward-only, no privacy)"; fi)
+diversion:       $(if [ -n "$HUB_NYM" ]; then echo "ON -> Nym mixnet, hub(s): $HUB_NYM"; elif [ -n "$HUB" ]; then echo "ON -> hub $HUB${HUB_TLS:+ verified as $HUB_TLS}"; else echo "OFF (--forward-only, no privacy)"; fi)
 app source:      $([ -n "$APP_SOURCE" ] && echo "$APP_SOURCE" || echo "none (not independently verifiable)")
 source commit:   $SHA
 expected binary: $EXPECTED

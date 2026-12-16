@@ -8,14 +8,18 @@ verdict. The shim routes on the request path only
 
 The shim has two modes:
 
-- **Forward-only** (no `--hub` and no `--hub-nym`). The shim classifies, logs,
-  and forwards each `SendTransaction` that it reads in full to your indexer.
-  This mode adds no privacy.
 - **Diversion** (`--hub` or `--hub-nym`). The shim sends each marked
   transaction to a Shielded Labs hub, and your indexer does not get it. A
   marked transaction has Orchard actions, has Sapling data that fits its hub
-  lane, or is a transparent-only spend. Deploy this mode. A change from
-  forward-only to diversion is a redeploy.
+  lane, or is a transparent-only spend. Deploy this mode.
+- **Forward-only** (`--forward-only`, no hub). The shim classifies, logs, and
+  forwards each `SendTransaction` that it reads in full to your indexer. This
+  mode adds no privacy. A change from forward-only to diversion is a redeploy.
+
+Since 0.4.0, a hub transport is required. With no `--hub` and no `--hub-nym`,
+`assemble-caution.sh` stops unless you pass `--forward-only`, and the shim
+itself refuses to start unless `ZIS_REQUIRE_DIVERSION=false` is set. Before
+0.4.0, a missing `--hub` gave a forward-only shim with no warning.
 
 In both modes, the shim refuses a `SendTransaction` body that it cannot buffer:
 one over 4 MiB, a failed client stream, a read over 30 s, or a spent body
@@ -74,7 +78,8 @@ app by hand: `teardown --byoc` cannot see it, and it then blocks VPC deletion.
 
 1. Create an empty **public** git repository for the assembled tree.
    Verification depends on it.
-2. Assemble the enclave app, with the hub flags from "Diversion":
+2. Assemble the enclave app, with the hub flags from "Diversion". Without
+   them, the script stops:
 
    ```bash
    sh shim/deploy/caution/assemble-caution.sh \
@@ -82,7 +87,9 @@ app by hand: `teardown --byoc` cannot see it, and it then blocks VPC deletion.
      --backend     <indexer-ipv4>:<port> \
      --backend-tls <name-on-indexer-cert> \
      --tls-domain  <wallet-facing-domain> \
-     --app-source  <public-git-url>
+     --app-source  <public-git-url> \
+     --hub         <hub-ip>:443 \
+     --hub-tls     <hub-domain>
    ```
 
 3. From the directory that the script creates, log in and create the app:
@@ -339,7 +346,7 @@ writes them into `unit.env` of the generated `caution.hcl`.
 | `ZIS_HUB_NYM` | hub Nym addresses, a comma-separated list | `--hub-nym` |
 | `ZIS_NYM_GATEWAY` | pinned entry gateways, by IDENTITY key. Each client rebuild rotates to the next | `--nym-gateway`, repeatable. Optional |
 | `ZIS_NYM_ROTATION_SECS` | the period of mixnet identity rotation | `--nym-rotation-secs`. Unset: no rotation |
-| `ZIS_REQUIRE_DIVERSION` | exit at startup if no hub transport is configured | `true`. The script writes it with `--hub` or `--hub-nym`. Step 4 of the auditor procedure checks it |
+| `ZIS_REQUIRE_DIVERSION` | exit at startup if no hub transport is configured | default **`true`** since 0.4.0. The script writes `true` with `--hub` or `--hub-nym`, and `false` only with `--forward-only`. Step 4 of the auditor procedure checks it |
 | `ZIS_LOOKUP_TIMEOUT_SECS` | how long a Nym `GetTransaction` waits for the hub before it fails closed | default **90 s**. A clearnet lookup has a fixed 15 s limit. The value **multiplies** by the number of `--hub-nym` addresses. No script flag |
 | `ZIS_CAUTION_ATTESTATION` | the shim answers `/attestation` and `/.well-known/caution/health` itself | default **`true`**, correct on managed Caution. Under h2c the platform routes these paths to the app. A shim that forwards them to your indexer fails its health check and does not boot |
 | `ZIS_BROADCAST_ONLY` | relay only `SendTransaction` and `GetTransaction`. Other gRPC methods get `UNIMPLEMENTED` | default `false`. No script flag |
@@ -429,13 +436,14 @@ credential) mechanism is in the code at this time, so the recovery is manual.
 
   ```
   curl https://<tls-domain>/nym-status
-  {"diversion_configured":true,"mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0,"backend_tls_probe_group":"X25519MLKEM768"}
+  {"diversion_configured":true,"diversion_transport":"nym","mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0,"backend_tls_probe_group":"X25519MLKEM768"}
   ```
 
   | field | alert when |
   |---|---|
-  | `diversion_configured` | `false` on a shim that you built with `--hub-nym`: it is forward-only and hides nothing |
-  | `mixnet_connected` | `false`: **the shim drops migrations silently now** |
+  | `diversion_configured` | `false`: the shim is forward-only and hides nothing. `true` with `--hub` or `--hub-nym`. Before 0.4.0, a clearnet (`--hub`) shim also showed `false` |
+  | `diversion_transport` | not the transport that you built with: `"clearnet"` for `--hub`, `"nym"` for `--hub-nym`, `null` for forward-only |
+  | `mixnet_connected` | `false` on a `"nym"` shim: **the shim drops migrations silently now**. Always `false` on a `"clearnet"` shim, which has no mixnet client |
   | `client_deaths` | increases steadily: gateway churn |
   | `consecutive_rebuild_failures` | non-zero and increasing: the client is down and does not recover |
   | `backend_tls_probe_group` | `"X25519MLKEM768"`: the latest probe completed with the hybrid group. `"classical"`: the backend chose a classical group in the latest probe. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: the latest probe handshake failed. `"plaintext"`: the hop has no TLS (`ZIS_BACKEND_TLS` unset), so no probe runs |
@@ -477,7 +485,8 @@ The timing shows which failure you have:
 
 ## Forward-only caveat
 
-Tell this to anyone who relies on a shim deployed without `--hub` or
-`--hub-nym`. That shim forwards **every** request to your indexer, the
+Tell this to anyone who relies on a shim deployed with `--forward-only`, or
+deployed before 0.4.0 without `--hub` or `--hub-nym`. That shim forwards
+**every** request to your indexer, the
 Orchard-touching `SendTransaction`s included. It diverts and hides nothing.
 Privacy starts when diversion is on.

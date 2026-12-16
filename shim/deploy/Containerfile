@@ -204,7 +204,8 @@ RUN awk '/^(emSign ECC Root CA - G3|AAA Certificate Services)$/ { skip = 1 } \
 # that ship are provably the same file.
 COPY --from=export /zero-indexer-shim /zero-indexer-shim
 
-# Configuration is two flags, or ZIS_LISTEN / ZIS_BACKEND in the environment.
-# Defaults are 127.0.0.1:9068 (listen) and 127.0.0.1:9067 (backend); a container
-# or enclave deployment will want ZIS_LISTEN=0.0.0.0:9068.
+# Configuration is flags, or ZIS_* variables in the environment. Defaults are
+# 127.0.0.1:9068 (listen) and 127.0.0.1:9067 (backend); a container or enclave
+# deployment will want ZIS_LISTEN=0.0.0.0:9068. A hub transport (ZIS_HUB and
+# ZIS_HUB_TLS, or ZIS_HUB_NYM) is required unless ZIS_REQUIRE_DIVERSION=false.
 ENTRYPOINT ["/zero-indexer-shim"]
