@@ -168,8 +168,9 @@ async fn main() -> Result<(), BoxError> {
         HubSelection::Nym(addresses) => nym_diversion(&config, addresses, &mixnet_status)?,
         HubSelection::ForwardOnly => {
             tracing::warn!(
-                "no --hub: FORWARD-ONLY. Migrations are classified and logged but forwarded to \
-                 the operator's indexer. No privacy until a hub is set."
+                "no --hub and --require-diversion false: FORWARD-ONLY, as asked. Migrations are \
+                 classified and logged but forwarded to the operator's indexer. No privacy until \
+                 a hub is set."
             );
             None
         }

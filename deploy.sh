@@ -123,8 +123,15 @@ if [ "$COMPONENT" = shim ]; then
   # deployed with this script, only by calling assemble-caution.sh by hand.
   [ -n "${HUB:-}" ] && set -- "$@" --hub "$HUB"
   [ -n "${HUB_TLS:-}" ] && set -- "$@" --hub-tls "$HUB_TLS"
+  # No hub is refused unless asked for by name: a shim with no hub serves
+  # wallets and diverts nothing, and since 0.4.0 it will not start without the
+  # explicit opt-out that FORWARD_ONLY=1 passes to the assembler.
   if [ -z "${HUB:-}" ] && [ -z "${HUB_NYM:-}" ]; then
-    warn "neither HUB nor HUB_NYM set: this shim will be FORWARD-ONLY (it diverts nothing)"
+    [ "${FORWARD_ONLY:-0}" = 1 ] || die "neither HUB nor HUB_NYM set. Set HUB and HUB_TLS (clearnet) or HUB_NYM (mixnet); for a shim that diverts nothing, set FORWARD_ONLY=1"
+    warn "FORWARD_ONLY=1: this shim will be FORWARD-ONLY (it diverts nothing)"
+    set -- "$@" --forward-only
+  elif [ "${FORWARD_ONLY:-0}" = 1 ]; then
+    die "FORWARD_ONLY=1 with HUB or HUB_NYM set. Pick one: a hub, or no hub"
   fi
 elif [ "$COMPONENT" = hub ]; then
   : "${INDEXERS:?set INDEXERS for a hub}"; : "${INDEXER_TLS:?set INDEXER_TLS for a hub}"

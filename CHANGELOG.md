@@ -8,6 +8,21 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking for shim operators.** A shim with no hub transport refuses to
+  start. `--require-diversion` (`ZIS_REQUIRE_DIVERSION`) defaults to `true`,
+  where it was `false`, and the startup error names the missing flags:
+  `--hub <ip>:443 --hub-tls <name>` or `--hub-nym`. A public shim had run
+  forward-only, adding no privacy, because it was deployed without `--hub`.
+  Forward-only now has to be asked for: `ZIS_REQUIRE_DIVERSION=false` for the
+  binary, `--forward-only` for `assemble-caution.sh`, and `FORWARD_ONLY=1` for
+  `deploy.sh`. Each script stops with no hub and no opt-out. A manifest with a
+  hub is unchanged and still carries `ZIS_REQUIRE_DIVERSION = "true"`. A
+  forward-only manifest now carries `ZIS_REQUIRE_DIVERSION = "false"`.
+  Operators who run the binary by hand with no hub add
+  `--require-diversion false`.
+
 ### Fixed
 
 - The hub drops a transaction that Zebra refuses with "script verification
