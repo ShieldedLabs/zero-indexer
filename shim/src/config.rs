@@ -49,9 +49,9 @@ pub struct Config {
 
     /// Divert Orchard-touching SendTransactions to this hub instead of
     /// forwarding them to the backing indexer. A literal SocketAddr, same
-    /// discipline as `--backend`. UNSET means forward-only: the shim classifies
-    /// and logs but diverts nothing, which is the merged proof-of-concept
-    /// behaviour.
+    /// discipline as `--backend`. With neither this nor `--hub-nym` set, the
+    /// shim refuses to start unless `--require-diversion false` asks for
+    /// forward-only: it then classifies and logs but diverts nothing.
     #[arg(long, env = "ZIS_HUB")]
     pub hub: Option<SocketAddr>,
 

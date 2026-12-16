@@ -262,10 +262,15 @@ old hash.
 
 ```sh
 cargo build --release
-./target/release/zero-indexer-shim --listen 127.0.0.1:9068 --backend 127.0.0.1:9067
+./target/release/zero-indexer-shim --listen 127.0.0.1:9068 --backend 127.0.0.1:9067 \
+  --hub <hub-ip>:443 --hub-tls <hub-domain>
 ```
 
-The defaults are the pair above. 9067 is the usual lightwalletd and Zaino gRPC
+A hub transport (`--hub` and `--hub-tls`, or `--hub-nym`) is required. To try
+the shim with no hub, as a forward-only proxy that adds no privacy, replace the
+hub flags with `--require-diversion false`.
+
+The listen and backend defaults are the pair above. 9067 is the usual lightwalletd and Zaino gRPC
 port, so the operator's indexer keeps its address and the shim takes a new one.
 Point a wallet at the shim's address.
 
