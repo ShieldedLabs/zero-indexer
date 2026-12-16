@@ -145,12 +145,14 @@ async fn the_shim_serves_its_own_status_and_never_proxies_it() {
         body.contains("\"diversion_configured\":false"),
         "forward-only shim should not claim diversion: {body}"
     );
+    assert!(body.contains("\"diversion_transport\":null"), "{body}");
 
     // Once the driver has published its lifecycle, the endpoint reflects it.
     status.set_configured();
     status.set_connected();
     let body = body_of(&mut client, shim, "GET", "/nym-status").await;
     assert!(body.contains("\"diversion_configured\":true"), "{body}");
+    assert!(body.contains("\"diversion_transport\":\"nym\""), "{body}");
     assert!(body.contains("\"mixnet_connected\":true"), "{body}");
 
     // Connected: /healthz agrees. Checked here and at every state below,
@@ -236,6 +238,49 @@ async fn the_shim_serves_its_own_status_and_never_proxies_it() {
         0,
         "the shim's own endpoints must be answered locally"
     );
+}
+
+/// A clearnet shim (`--hub`) reports diversion on, over clearnet, and its
+/// `/healthz` stays 200: it has no mixnet client to wait for. It used to report
+/// `diversion_configured: false`, which read exactly like a forward-only shim.
+#[tokio::test]
+async fn a_clearnet_shim_reports_its_diversion() {
+    use zero_indexer_shim::nym::MixnetStatus;
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(connections.clone()).await;
+
+    let status = MixnetStatus::default();
+    status.set_clearnet_diversion();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let shim = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = zero_indexer_shim::serve_with_shutdown(
+            listener,
+            backend,
+            None,
+            None,
+            CautionRelay::default(),
+            false,
+            status,
+            std::future::pending::<()>(),
+        )
+        .await;
+    });
+
+    let mut client = connect_h2(shim).await;
+    let body = body_of(&mut client, shim, "GET", "/nym-status").await;
+    assert!(body.contains("\"diversion_configured\":true"), "{body}");
+    assert!(
+        body.contains("\"diversion_transport\":\"clearnet\""),
+        "{body}"
+    );
+    assert!(body.contains("\"mixnet_connected\":false"), "{body}");
+    assert_eq!(
+        request_path(&mut client, shim, "GET", "/healthz").await,
+        StatusCode::OK
+    );
+    assert_eq!(connections.load(Ordering::SeqCst), 0);
 }
 
 /// With the relay OFF, `/attestation` is not special: it dials the operator like

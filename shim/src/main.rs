@@ -161,6 +161,9 @@ async fn main() -> Result<(), BoxError> {
                 "diversion ENABLED: Orchard-touching sends and all GetTransaction go to the hub, \
                  not the operator"
             );
+            // So /nym-status says diversion is on, over clearnet. Set only once
+            // the hub client is built, after any startup error above.
+            mixnet_status.set_clearnet_diversion();
             Some(Arc::new(Diversion {
                 hub: HubClient::new(hub_addr, hub_tls).into(),
             }))

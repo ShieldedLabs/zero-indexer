@@ -409,10 +409,17 @@ check_shim_clearnet_status() {
   http_request GET "$SHIM/nym-status" "$SMOKE_HTTP_TIMEOUT" "$SHIM_PROTO"
   no_reply shim:clearnet-status && return
   _conn=$(json_field "$BODY" mixnet_connected)
-  if [ "$CODE" = 200 ] && [ "$_conn" = false ]; then
-    pass shim:clearnet-status "$CODE, mixnet_connected=false as expected; diversion is over HTTPS, proven by shim:lookup below, ${SECS}s"
+  _div=$(json_field "$BODY" diversion_configured)
+  _via=$(json_field "$BODY" diversion_transport)
+  # A shim before 0.4.0 has no diversion_transport and reports
+  # diversion_configured=false over clearnet, so only a present field is held
+  # to it.
+  if [ "$CODE" = 200 ] && [ "$_conn" = false ] \
+    && { [ -z "$_via" ] || { [ "$_via" = '"clearnet"' ] && [ "$_div" = true ]; }; }; then
+    pass shim:clearnet-status "$CODE, mixnet_connected=false as expected, diversion_transport=${_via:-<absent, pre-0.4.0>}; diversion is over HTTPS, proven by shim:lookup below, ${SECS}s"
   else
-    fail shim:clearnet-status "$CODE, mixnet_connected=${_conn:-<absent>}, ${SECS}s ${CURL_ERR}"
+    fail shim:clearnet-status "$CODE, mixnet_connected=${_conn:-<absent>}, diversion_configured=${_div:-<absent>}, diversion_transport=${_via:-<absent>}, ${SECS}s ${CURL_ERR}"
+    [ "$_via" = null ] && note "diversion_transport=null means this shim has no hub and would FORWARD migrations to the operator"
   fi
 }
 

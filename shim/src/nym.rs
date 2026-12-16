@@ -120,9 +120,14 @@ pub const LOOKUP_REPLY_SURBS: u32 = 60;
 /// stream runs continuously either way, so none of it is a divert oracle.
 ///
 /// The TLS field is the latest result of a probe of an operator-configured
-/// peer, on a random timer that no wallet event starts.
+/// peer, on a random timer that no wallet event starts. The diversion fields are
+/// configuration, set once at startup from the resolved `HubSelection`.
 #[derive(Clone, Default)]
 pub struct MixnetStatus(std::sync::Arc<MixnetStatusInner>);
+
+const TRANSPORT_NONE: u8 = 0;
+const TRANSPORT_CLEARNET: u8 = 1;
+const TRANSPORT_NYM: u8 = 2;
 
 const PROBE_GROUP_UNKNOWN: u8 = 0;
 const PROBE_GROUP_PQ: u8 = 1;
@@ -141,7 +146,14 @@ fn unix_now() -> u64 {
 #[derive(Default)]
 struct MixnetStatusInner {
     /// Diversion over the mixnet is configured at all (`--hub-nym` was set).
+    /// Gates `is_healthy`: only a shim with a mixnet client can lose it.
     configured: AtomicBool,
+    /// Which transport carries diversions: 0 = none (forward-only), 1 =
+    /// clearnet (`--hub`), 2 = Nym (`--hub-nym`). Set once at startup and
+    /// served as `diversion_configured` and `diversion_transport`. A clearnet
+    /// shim used to report `diversion_configured: false`, which read exactly
+    /// like forward-only.
+    transport: AtomicU8,
     /// A client is currently built and connected to its gateway.
     connected: AtomicBool,
     /// How many times the client has died since start. Climbing means gateway
@@ -192,7 +204,17 @@ impl MixnetStatus {
     /// first build, so a shim that never connects still reports honestly.
     pub fn set_configured(&self) {
         self.0.configured.store(true, Ordering::Relaxed);
+        self.0.transport.store(TRANSPORT_NYM, Ordering::Relaxed);
         self.0.started_unix.store(unix_now(), Ordering::Relaxed);
+    }
+
+    /// Mark that diversion is configured over the clearnet hop (`--hub`).
+    /// Called once at startup. A config fact: it does not touch `configured`,
+    /// so `/healthz` does not wait for a mixnet client this shim never runs.
+    pub fn set_clearnet_diversion(&self) {
+        self.0
+            .transport
+            .store(TRANSPORT_CLEARNET, Ordering::Relaxed);
     }
 
     /// A client is up. Clears the consecutive-failure run.
@@ -234,8 +256,13 @@ impl MixnetStatus {
     }
 
     /// The status as the JSON the endpoint serves. Hand-rolled rather than
-    /// pulling in serde_json for five scalars.
+    /// pulling in serde_json for six scalars.
     pub fn to_json(&self) -> String {
+        let transport = match self.0.transport.load(Ordering::Relaxed) {
+            TRANSPORT_CLEARNET => "\"clearnet\"",
+            TRANSPORT_NYM => "\"nym\"",
+            _ => "null",
+        };
         let probe_group = match self.0.backend_tls_probe_group.load(Ordering::Relaxed) {
             PROBE_GROUP_PQ => "\"X25519MLKEM768\"",
             PROBE_GROUP_CLASSICAL => "\"classical\"",
@@ -243,8 +270,9 @@ impl MixnetStatus {
             _ => "null",
         };
         format!(
-            "{{\"diversion_configured\":{},\"mixnet_connected\":{},\"client_deaths\":{},\"consecutive_rebuild_failures\":{},\"backend_tls_probe_group\":{}}}",
-            self.0.configured.load(Ordering::Relaxed),
+            "{{\"diversion_configured\":{},\"diversion_transport\":{},\"mixnet_connected\":{},\"client_deaths\":{},\"consecutive_rebuild_failures\":{},\"backend_tls_probe_group\":{}}}",
+            self.0.transport.load(Ordering::Relaxed) != TRANSPORT_NONE,
+            transport,
             self.0.connected.load(Ordering::Relaxed),
             self.0.deaths.load(Ordering::Relaxed),
             self.0.consecutive_failures.load(Ordering::Relaxed),
@@ -1206,6 +1234,43 @@ mod throughput_budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_names_the_diversion_transport_in_every_mode() {
+        // Forward-only: no hub, nothing to report up, nothing to be down.
+        let forward_only = MixnetStatus::default();
+        let json = forward_only.to_json();
+        assert!(json.contains("\"diversion_configured\":false"), "{json}");
+        assert!(json.contains("\"diversion_transport\":null"), "{json}");
+        assert!(forward_only.is_healthy());
+
+        // Clearnet: diverting, and saying so. It used to report
+        // `diversion_configured: false`, which read exactly like forward-only.
+        // It has no mixnet client, so /healthz must not wait for one.
+        let clearnet = MixnetStatus::default();
+        clearnet.set_clearnet_diversion();
+        let json = clearnet.to_json();
+        assert!(json.contains("\"diversion_configured\":true"), "{json}");
+        assert!(
+            json.contains("\"diversion_transport\":\"clearnet\""),
+            "{json}"
+        );
+        assert!(json.contains("\"mixnet_connected\":false"), "{json}");
+        assert!(
+            clearnet.is_healthy(),
+            "a clearnet shim has no client to lose"
+        );
+
+        // Nym: diverting over the mixnet, healthy only once the client is up.
+        let nym = MixnetStatus::default();
+        nym.set_configured();
+        let json = nym.to_json();
+        assert!(json.contains("\"diversion_configured\":true"), "{json}");
+        assert!(json.contains("\"diversion_transport\":\"nym\""), "{json}");
+        assert!(!nym.is_healthy(), "configured but not yet connected");
+        nym.set_connected();
+        assert!(nym.is_healthy());
+    }
 
     #[test]
     fn the_backend_tls_probe_group_holds_the_latest_round() {

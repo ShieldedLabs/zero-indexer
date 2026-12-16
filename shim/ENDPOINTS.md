@@ -133,7 +133,7 @@ then answers 503.
 | path | handling |
 |---|---|
 | `/healthz` | Answered locally. 200 `ok`. 503 when a configured mixnet client is not connected, or when the hub returned a transaction on an unknown consensus branch. |
-| `/nym-status` | Answered locally, as JSON. |
+| `/nym-status` | Answered locally, as JSON. `diversion_configured` is `true` with a hub, and `diversion_transport` is `"clearnet"`, `"nym"` or `null` (forward-only). Both are configuration, set at startup. |
 | `/nym-diag` | Answered locally, as JSON, when `ZIS_DIAG=true`. Otherwise forwarded, as an unknown path is. |
 | `/.well-known/caution/health` | Answered locally with 200 when `ZIS_CAUTION_ATTESTATION=true` (the default). Otherwise forwarded. |
 | `/attestation` | Relayed to bootproofd at `ZIS_CAUTION_BOOTPROOFD_ADDR` (default `127.0.0.1:49502`) when `ZIS_CAUTION_ATTESTATION=true`. Otherwise forwarded. |

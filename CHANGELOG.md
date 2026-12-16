@@ -22,9 +22,15 @@ changelog under `zero-indexer`.
   forward-only manifest now carries `ZIS_REQUIRE_DIVERSION = "false"`.
   Operators who run the binary by hand with no hub add
   `--require-diversion false`.
+- The shim's `/nym-status` gains `diversion_transport`: `"clearnet"`
+  (`--hub`), `"nym"` (`--hub-nym`) or `null` (forward-only). It is
+  configuration, set once at startup.
 
 ### Fixed
 
+- A clearnet shim (`--hub`) reports `diversion_configured: true` on
+  `/nym-status`. It reported `false`, which read exactly like a forward-only
+  shim, although it was diverting. Only the Nym driver set the field.
 - The hub drops a transaction that Zebra refuses with "script verification
   failed" (a bad transparent signature, or a script that fails against the
   output it spends) at the first flush. It was retried for up to

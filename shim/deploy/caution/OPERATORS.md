@@ -436,13 +436,14 @@ credential) mechanism is in the code at this time, so the recovery is manual.
 
   ```
   curl https://<tls-domain>/nym-status
-  {"diversion_configured":true,"mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0,"backend_tls_probe_group":"X25519MLKEM768"}
+  {"diversion_configured":true,"diversion_transport":"nym","mixnet_connected":true,"client_deaths":0,"consecutive_rebuild_failures":0,"backend_tls_probe_group":"X25519MLKEM768"}
   ```
 
   | field | alert when |
   |---|---|
-  | `diversion_configured` | `false` on a shim that you built with `--hub-nym`: it is forward-only and hides nothing |
-  | `mixnet_connected` | `false`: **the shim drops migrations silently now** |
+  | `diversion_configured` | `false`: the shim is forward-only and hides nothing. `true` with `--hub` or `--hub-nym`. Before 0.4.0, a clearnet (`--hub`) shim also showed `false` |
+  | `diversion_transport` | not the transport that you built with: `"clearnet"` for `--hub`, `"nym"` for `--hub-nym`, `null` for forward-only |
+  | `mixnet_connected` | `false` on a `"nym"` shim: **the shim drops migrations silently now**. Always `false` on a `"clearnet"` shim, which has no mixnet client |
   | `client_deaths` | increases steadily: gateway churn |
   | `consecutive_rebuild_failures` | non-zero and increasing: the client is down and does not recover |
   | `backend_tls_probe_group` | `"X25519MLKEM768"`: the latest probe completed with the hybrid group. `"classical"`: the backend chose a classical group in the latest probe. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: the latest probe handshake failed. `"plaintext"`: the hop has no TLS (`ZIS_BACKEND_TLS` unset), so no probe runs |
