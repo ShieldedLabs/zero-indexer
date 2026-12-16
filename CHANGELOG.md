@@ -8,6 +8,14 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Fixed
+
+- The hub drops a transaction that Zebra refuses with "script verification
+  failed" (a bad transparent signature, or a script that fails against the
+  output it spends) at the first flush. It was retried for up to
+  `MAX_REQUEUE_ATTEMPTS` flushes, since no rejection pattern matched Zebra's
+  wording.
+
 ## v0.3.0 - 2026-12-15
 
 ### Changed
