@@ -10251,6 +10251,7 @@ dependencies = [
  "hyper 1.11.0",
  "hyper-util",
  "nym-sdk",
+ "nym-sphinx-chunking",
  "nym-topology",
  "orchard",
  "prost 0.14.4",
