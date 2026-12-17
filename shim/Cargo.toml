@@ -152,7 +152,7 @@ zebra-chain = { version = "=20.0.0", features = ["proptest-impl"] }
 # zebra-chain.
 orchard = "=0.17.0"
 # The fragment reconstructor nym-sdk receives with, for tests/nym_fragments.rs.
-# The [patch] below binds it to vendor/nym-sphinx-chunking.
+# The [patch] below binds it to vendor/nym-sphinx-chunking in every test build.
 nym-sphinx-chunking = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
 zcash_protocol = "=0.12.0"
 hex = "0.4"
