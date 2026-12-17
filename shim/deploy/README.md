@@ -73,6 +73,7 @@ The shim has no rocksdb and no `libzcash_script`, so the recipe has none of thei
 ```
 shim/                                  the crate, including deploy/
 vendor/nym-upgrade-mode-check/         the crypto-common [patch] target
+vendor/nym-sphinx-chunking/            the fragment-cap [patch] target
 vendor/webpki-roots-0.2{4.0,5.4}/      the eMudhra-distrust [patch] targets
 proto/                                 zero-indexer-proto: Cargo.toml and src/
 wire/                                  zero-indexer-wire: Cargo.toml and src/

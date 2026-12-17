@@ -36,6 +36,10 @@ changelog under `zero-indexer`.
   output it spends) at the first flush. It was retried for up to
   `MAX_REQUEUE_ATTEMPTS` flushes, since no rejection pattern matched Zebra's
   wording.
+- The shim links the patched `nym-sphinx-chunking` in `vendor/` that the hub
+  links. It drops a linked fragment, one from a set larger than 64, or one
+  whose payload exceeds a regular sphinx packet, and holds at most 1024
+  incomplete sets. The largest frame a hub sends fits in one such set.
 
 ## v0.3.0 - 2026-12-15
 
