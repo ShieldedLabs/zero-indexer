@@ -108,3 +108,43 @@ gh release create vX.Y.Z --verify-tag --title "zero-indexer vX.Y.Z" --notes-file
 **Forum and X.** Post the release on the [Zcash Community Forum](https://forum.zcashcommunity.com/) and on X. Add one sentence on rollout order and on any new flags that operators must set. Point readers at the [hub operator guide](hub/deploy/caution/OPERATORS.md) and the [shim operator guide](shim/deploy/caution/OPERATORS.md).
 
 **Dashboard.** Notify the [indexer dashboard](https://zecblock.com/network/attestations) maintainers. Send them the tag, the commit and both `EXPECTED_SHA256` values at that commit.
+
+## 6. After each shim deploy
+
+Do these steps after every shim deploy: a release rollout, a redeploy, or a new operator. They get the shim verified and listed for wallet users.
+
+Sync through a shim is ordinary lightwalletd. Orchard sends go to the hub.
+
+**ZecBlock.** Each redeploy changes the build hash. Until ZecBlock repins it, the shim reads `failed` with release `mismatch` on the [attestation page](https://zecblock.com/network/attestations).
+
+1. On deploy day, open a pull request to [Kenbak/zecblock](https://github.com/Kenbak/zecblock) that pins the new build inputs from the shim's live `/attestation` manifest. Example: [Kenbak/zecblock#570](https://github.com/Kenbak/zecblock/pull/570).
+2. The ZecBlock maintainer reproduces the build and merges.
+3. Before you announce the shim, check that it reads `verified reproduced_match`:
+
+```sh
+curl -s https://api.zecblock.com/v1/network/attestations |
+  jq -r '.data.endpoints[] | select(.hostname == "<tls-domain>") | "\(.status) \(.latest.release)"'
+```
+
+**hosh.** [hosh](https://hosh.zec.rocks) is a public monitor of light-wallet servers. The Zingo apps read their server list from its JSON (`https://hosh.zec.rocks/api/v0/zec.json`). Ask zec.rocks, the operator of hosh, to list the shim.
+
+**Wallet server lists.** Offer each wallet with a built-in server list a pull request titled "Consider adding `<tls-domain>`". First read three things in the wallet's repository:
+
+- How the wallet uses the list. Many wallets feed it into automatic selection, failover, or submission to every listed server. Keep the shim out of those paths where the list format allows.
+- The transaction expiry. The hub refuses an expiry under 120 blocks (`MIN_WALLET_EXPIRY` in `hub/src/batcher.rs`).
+- The contribution rules. For example, ZODL needs a linked issue for every pull request.
+
+Submission to every listed server also sends the transaction to ordinary indexers, so the shim adds nothing there.
+
+Wallets with a built-in list, read 2026-12-18:
+
+| Wallet | List use | Expiry (blocks) |
+|---|---|---|
+| Zingo mobile, Zingo PC | built-in list only when hosh is empty; Zingo PC auto-selection can pick from it | 120 |
+| ZODL Android | Public automatic mode picks from the list | 120 |
+| ZODL iOS | Automatic mode submits each send to every listed server, so add the shim to the picker only | 120 |
+| Vizor | Automatic mode uses a fixed allowlist; manual failover walks the whole list | tip + 121 |
+| Unstoppable Android, iOS | Auto-Select, on by default, picks from the whole list | SDK default, not checked |
+| Zipher | manual pick; failover uses a separate list | 120 |
+| Cake | auto-switching uses only nodes with `isEnabledForAutoSwitching` | 120 |
+| Noir | its own zero-indexer registry, which reaches installs through Noir's registry service | 5; [noir-wallet#305](https://github.com/NoirWallet/noir-wallet/pull/305) raises it to 120 |
