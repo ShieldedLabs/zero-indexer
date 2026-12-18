@@ -118,7 +118,7 @@ Sync through a shim is ordinary lightwalletd. Orchard sends go to the hub.
 **ZecBlock.** Each redeploy changes the build hash. Until ZecBlock repins it, the shim reads `failed` with release `mismatch` on the [attestation page](https://zecblock.com/network/attestations).
 
 1. On deploy day, open a pull request to [Kenbak/zecblock](https://github.com/Kenbak/zecblock) that pins the new build inputs from the shim's live `/attestation` manifest. Example: [Kenbak/zecblock#570](https://github.com/Kenbak/zecblock/pull/570).
-2. The ZecBlock maintainer reproduces the build and merges.
+2. The ZecBlock maintainer merges it, then runs the reproduction build that sets the new baseline.
 3. Before you announce the shim, check that it reads `verified reproduced_match`:
 
 ```sh
@@ -131,7 +131,7 @@ curl -s https://api.zecblock.com/v1/network/attestations |
 **Wallet server lists.** Offer each wallet with a built-in server list a pull request titled "Consider adding `<tls-domain>`". First read three things in the wallet's repository:
 
 - How the wallet uses the list. Many wallets feed it into automatic selection, failover, or submission to every listed server. Keep the shim out of those paths where the list format allows.
-- The transaction expiry. The hub refuses an expiry under 120 blocks (`MIN_WALLET_EXPIRY` in `hub/src/batcher.rs`).
+- The transaction expiry. The supported minimum is 120 blocks (`MIN_WALLET_EXPIRY` in `hub/src/batcher.rs`). The hub refuses a send that expires before its next flush plus the mining margin (`expiry_too_tight`). Offer the list pull request only after a wallet with a shorter expiry ships a fix.
 - The contribution rules. For example, ZODL needs a linked issue for every pull request.
 
 Submission to every listed server also sends the transaction to ordinary indexers, so the shim adds nothing there.
@@ -147,4 +147,4 @@ Wallets with a built-in list, read 2026-12-18:
 | Unstoppable Android, iOS | Auto-Select, on by default, picks from the whole list | SDK default, not checked |
 | Zipher | manual pick; failover uses a separate list | 120 |
 | Cake | auto-switching uses only nodes with `isEnabledForAutoSwitching` | 120 |
-| Noir | its own zero-indexer registry, which reaches installs through Noir's registry service | 5; [noir-wallet#305](https://github.com/NoirWallet/noir-wallet/pull/305) raises it to 120 |
+| Noir | its own zero-indexer registry, which reaches installs through Noir's registry service | 5; [noir-wallet#305](https://github.com/NoirWallet/noir-wallet/pull/305) (open) raises it to 120 |
