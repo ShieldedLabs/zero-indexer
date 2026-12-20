@@ -768,22 +768,14 @@ async fn handle(
             _ => Ok(text(StatusCode::METHOD_NOT_ALLOWED, "POST only")),
         },
         path if options.http_submit && path.starts_with(QUERY_PATH_PREFIX) => match method {
-            Method::POST => match queries.try_acquire_owned() {
-                Ok(_permit) => {
-                    let name = path[QUERY_PATH_PREFIX.len()..].to_owned();
-                    address_query(req, hub, &name).await
+            Method::POST => {
+                let name = path[QUERY_PATH_PREFIX.len()..].to_owned();
+                if AddressQuery::knows(&name) {
+                    address_query(req, hub, &name, &queries).await
+                } else {
+                    Ok(text(StatusCode::NOT_FOUND, "unknown path"))
                 }
-                Err(_) => {
-                    tracing::warn!(
-                        limit = MAX_CONCURRENT_HTTP_QUERIES,
-                        "address query refused: every query slot is held"
-                    );
-                    Ok(text(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "too many address queries in flight",
-                    ))
-                }
-            },
+            }
             _ => Ok(text(StatusCode::METHOD_NOT_ALLOWED, "POST only")),
         },
         NYM_ADDRESS_PATH => match method {
@@ -881,10 +873,14 @@ fn found(tx_bytes: &[u8], height: u64) -> Response<Full<Bytes>> {
 /// knows an address that a migration paying it is held here, and the wallet
 /// that sent the migration has it already. Disposition only in the log: an
 /// indexer's error message can echo the address.
+///
+/// The query slot is taken after the body is read and decoded, so a stalled
+/// or undecodable body holds none.
 async fn address_query(
     req: Request<Incoming>,
     hub: Hub,
     method: &str,
+    queries: &tokio::sync::Semaphore,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let read = Limited::new(req.into_body(), MAX_QUERY_BYTES).collect();
     let collected = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
@@ -901,6 +897,16 @@ async fn address_query(
         Some(Ok(query)) => query,
         Some(Err(_)) => return Ok(text(StatusCode::BAD_REQUEST, "query does not decode")),
         None => return Ok(text(StatusCode::NOT_FOUND, "unknown path")),
+    };
+    let Ok(_permit) = queries.try_acquire() else {
+        tracing::warn!(
+            limit = MAX_CONCURRENT_HTTP_QUERIES,
+            "address query refused: every query slot is held"
+        );
+        return Ok(text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many address queries in flight",
+        ));
     };
 
     match hub.chain.address_query(&query).await {

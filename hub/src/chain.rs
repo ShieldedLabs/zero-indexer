@@ -200,6 +200,11 @@ impl AddressQuery {
             _ => return None,
         })
     }
+
+    /// Whether [`Self::decode`] answers `method`, before any body is read.
+    pub fn knows(method: &str) -> bool {
+        Self::decode(method, &[]).is_some()
+    }
 }
 
 /// An indexer's answer to an [`AddressQuery`].

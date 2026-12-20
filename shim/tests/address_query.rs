@@ -55,6 +55,8 @@ enum HubAnswer {
     /// `404 unknown path`: a hub with its clearnet hop closed, or one from
     /// before the query paths.
     PathNotFound,
+    /// No reply: the request is recorded and the connection held open.
+    Hang,
 }
 
 impl HubAnswer {
@@ -87,6 +89,9 @@ async fn spawn_mock_hub(answer: HubAnswer, seen: Seen) -> SocketAddr {
                                 let path = req.uri().path().to_owned();
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
                                 seen.lock().unwrap().push((path, body.to_vec()));
+                                if matches!(answer, HubAnswer::Hang) {
+                                    std::future::pending::<()>().await;
+                                }
                                 Ok::<_, Infallible>(hub_reply(&answer))
                             }
                         }),
@@ -115,6 +120,7 @@ fn hub_reply(answer: &HubAnswer) -> Response<Full<Bytes>> {
             .status(404)
             .body(Full::new(Bytes::from("unknown path")))
             .unwrap(),
+        HubAnswer::Hang => unreachable!("a hanging hub never replies"),
     }
 }
 
@@ -131,7 +137,7 @@ fn framed(messages: &[Vec<u8>]) -> Bytes {
 async fn spawn_shim(backend: SocketAddr, hub: HubTransport, broadcast_only: bool) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let diversion = Some(Arc::new(Diversion { hub }));
+    let diversion = Some(Arc::new(Diversion::new(hub)));
     tokio::spawn(async move {
         let _ = zero_indexer_shim::serve_with_shutdown(
             listener,
@@ -483,6 +489,38 @@ async fn over_the_mixnet_the_six_fail_closed_and_dial_no_one() {
         assert_eq!(reply.status, 14, "{method}");
     }
     assert!(req_rx.try_recv().is_err(), "nothing went to the mixnet");
+    assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn queries_past_the_in_flight_bound_fail_closed_without_reaching_the_hub() {
+    let seen: Seen = Arc::default();
+    let hub = spawn_mock_hub(HubAnswer::Hang, seen.clone()).await;
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let shim = spawn_shim(backend, HubClient::new(hub, None).into(), false).await;
+    let (method, body, ..) = cases().remove(0);
+
+    for _ in 0..8 {
+        let body = body.clone();
+        tokio::spawn(async move { call(shim, method, body).await });
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.lock().unwrap().len() < 8 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("eight queries reach the hub");
+
+    let reply = call(shim, method, body).await;
+
+    assert_eq!(reply.status, 14);
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        8,
+        "the ninth never reached the hub"
+    );
     assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
 }
 

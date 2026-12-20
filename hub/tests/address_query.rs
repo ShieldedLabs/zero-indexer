@@ -415,6 +415,36 @@ async fn the_query_paths_are_closed_with_the_clearnet_hop() {
 }
 
 #[tokio::test]
+async fn stalled_bodies_and_unknown_methods_hold_no_query_slot() {
+    use tokio::io::AsyncWriteExt;
+
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let indexer = spawn_indexer(Answer::ok(Vec::new()), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+
+    // More stalled bodies than there are query slots: headers sent, body never.
+    let mut stalled = Vec::new();
+    for _ in 0..9 {
+        let mut stream = tokio::net::TcpStream::connect(&hub).await.unwrap();
+        stream
+            .write_all(
+                b"POST /query/GetTaddressTxids HTTP/1.1\r\nhost: hub\r\ncontent-length: 64\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        stalled.push(stream);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+    let reply = query(&hub, "GetNothing", Vec::new()).await;
+    assert_eq!(reply.status, StatusCode::NOT_FOUND);
+    let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.grpc_status, Some(0));
+    drop(stalled);
+}
+
+#[tokio::test]
 async fn queries_past_the_bound_are_refused_without_a_dial() {
     let accepted = Arc::new(AtomicUsize::new(0));
     let indexer = spawn_hanging_indexer_counting(accepted.clone()).await;

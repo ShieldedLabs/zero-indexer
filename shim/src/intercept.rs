@@ -76,7 +76,25 @@ use crate::BoxError;
 /// `GetTransaction` goes to the hub regardless.
 pub struct Diversion {
     pub hub: HubTransport,
+    /// [`MAX_ADDRESS_QUERIES_IN_FLIGHT`]: held from the hub call until the reply
+    /// is charged to the body budget.
+    address_queries: Semaphore,
 }
+
+impl Diversion {
+    pub fn new(hub: HubTransport) -> Self {
+        Self {
+            hub,
+            address_queries: Semaphore::new(MAX_ADDRESS_QUERIES_IN_FLIGHT),
+        }
+    }
+}
+
+/// How many address queries may wait on the hub at once. A reply is buffered
+/// whole, up to 4 MiB, before it is charged to the body budget, so this bounds
+/// the buffers outside it. The hub answers 8 queries at once and refuses the
+/// rest, so a ninth would be refused there anyway.
+const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 8;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -879,6 +897,12 @@ pub(crate) async fn address_query(
         }
     };
 
+    let Ok(_in_flight) = diversion.address_queries.try_acquire() else {
+        return Ok(grpc_error(
+            GRPC_UNAVAILABLE,
+            &format!("zero-indexer-shim: {name}: too many address queries in flight"),
+        ));
+    };
     match diversion
         .hub
         .address_query(hub_method.name(), &request)
