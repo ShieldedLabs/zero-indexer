@@ -31,6 +31,16 @@ const PROGRESS: Duration = Duration::from_secs(30);
 /// Failed reads in a row at a chunk of 1 block before the run stops.
 const MAX_FAILS_AT_ONE: u32 = 5;
 
+/// Halve the chunk after a failed read, or double it after one that succeeded,
+/// within `1..=SYNC_CHUNK_BLOCKS`. The hub's `Scan::adapt_chunk` does the same.
+fn next_chunk(chunk: u32, read_ok: bool) -> u32 {
+    if read_ok {
+        chunk.saturating_mul(2).min(SYNC_CHUNK_BLOCKS)
+    } else {
+        (chunk / 2).max(1)
+    }
+}
+
 #[derive(Parser)]
 struct Args {
     /// The indexer, as a literal `ip:port`.
@@ -89,6 +99,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                 }
                 start = end + 1;
                 fails_at_one = 0;
+                chunk = next_chunk(chunk, true);
             }
             Err(err) => {
                 if chunk == 1 {
@@ -97,7 +108,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         return Err(format!("read of block {start} failed: {err}").into());
                     }
                 }
-                chunk = (chunk / 2).max(1);
+                chunk = next_chunk(chunk, false);
                 eprintln!("read {start}..={end} failed ({err}); next chunk {chunk}");
             }
         }
@@ -105,7 +116,7 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             reported = Instant::now();
             eprintln!(
                 "height {} of {to}, {} nullifiers, {:?}",
-                start - 1,
+                start.saturating_sub(1),
                 nullifiers.len(),
                 started.elapsed()
             );
@@ -130,4 +141,22 @@ async fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
         println!("TEST RANGE: this partial file is for a test only");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chunk_returns_to_full_size_after_failed_reads() {
+        let mut chunk = SYNC_CHUNK_BLOCKS;
+        for _ in 0..32 {
+            chunk = next_chunk(chunk, false);
+        }
+        assert_eq!(chunk, 1);
+        for _ in 0..32 {
+            chunk = next_chunk(chunk, true);
+        }
+        assert_eq!(chunk, SYNC_CHUNK_BLOCKS);
+    }
 }

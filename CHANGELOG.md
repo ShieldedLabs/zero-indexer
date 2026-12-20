@@ -10,6 +10,9 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
+  file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
+  build.
 - **Breaking for shim operators.** A shim with no hub transport refuses to
   start. `--require-diversion` (`ZIS_REQUIRE_DIVERSION`) defaults to `true`,
   where it was `false`, and the startup error names the missing flags:
@@ -28,6 +31,7 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
+- The `sapling_nullifiers` example grows its chunk again after a good read.
 - A clearnet shim (`--hub`) reports `diversion_configured: true` on
   `/nym-status`. It reported `false`, which read exactly like a forward-only
   shim, although it was diverting. Only the Nym driver set the field.
