@@ -287,6 +287,34 @@ Nobody has run `quint verify` on this specification. `tlc.sh` runs TLC directly,
 
 CI (`.github/workflows/zero-indexer-guards.yml`) runs on every push and pull request, on 8-vCPU runners. The `spec-protocol` job runs tiers 1 to 3b. The `spec-protocol-tlc` job splits tier 4 into four shards. All tiers take about 10 minutes on a 16-core machine. On the CI runners (measured 2026-11-30), tiers 1 to 3b take about 2.5 minutes, and each tier 4 shard takes 1.5 to 3.5 minutes.
 
+### Model-based test of the shim
+
+`shim/tests/mbt_shim.rs` replays traces of `protocol.qnt` against the real shim, with quint-connect. Each trace comes from `quint run --mbt`. A gRPC client plays the wallet, the driver plays the hub on the channel ends of the mixnet transport, and a stub plays the operator's indexer and records what it receives. The driver runs the shim's steps: `walletSend`, `walletGet`, `shimReceive` and `shimLookupTimeoutOldest`. The hub, chain and observer steps stay the model's, and their replies reach the shim through `shimReceive`. After every step, the test compares these values between the model and the code:
+
+- the lookups waiting for an answer;
+- the transport's count of waiters;
+- the number of frames sent to the hub;
+- the payloads diverted and forwarded;
+- the wallet's answers, in order.
+
+G1, G3, G9 and G10 are predicates over these values, so the test binds them to the code.
+
+The traces come from two step relations: `shimMbtStep`, and `quietStep`, which has no faults and so answers more lookups. `shimMbtStep` is `step` with timeouts in the code's order. The code gives every lookup the same timeout, so lookups time out oldest first. Each configuration runs under each relation. Each model payload is a fixture from `shim/tests/fixtures` with the model's class. `autoShield` has no fixture with a transparent input; an Ironwood-only one stands in, and the shim routes the two alike.
+
+```sh
+MBT_TRACES=25 MBT_STEPS=40 cargo test --test mbt_shim -- --ignored --nocapture   # in shim/, with quint on PATH
+```
+
+The `spec-mbt-shim` CI job runs it with a fresh seed. The seed is printed first, and again on a failure with the command that reproduces it. Two mutation runs (2026-12-20) each made the test fail: diverting only transactions over 600 bytes, and serving a lookup reply without checking its txid.
+
+Divergences between the model and the code:
+
+| # | Model | Code | Verdict |
+|---|---|---|---|
+| 1 | Bytes that do not parse are diverted (`treatAsMigration(Unparseable)`) | Refused with `SendResponse` -1, "the transaction bytes do not parse", since #72. Neither the hub nor the operator sees them | Model bug: the model predates #72. The test checks the refusal, then follows the model; `MBT_STRICT=1` fails instead. Fixing the model affects `wUnparseableMissed` (tier 3b) |
+| 2 | Any waiting lookup may time out first | Lookups time out oldest first | The model over-approximates. Not a bug; the test replays `shimMbtStep` |
+| 3 | An oversize transparent-only spend gets `SendTooLarge` | It is forwarded: `divertible_transparent` requires that it fit the hub frame | Model gap, found by reading the code. No configuration has an oversize payload, so the test does not reach it. The forward is a documented residual (`shim/src/classify.rs`) and breaks G9 for such a spend |
+
 ### Configurations
 
 A configuration is a value in the state, selected by a named init. The guard of the init is the assumptions of the configuration. A false guard gives no initial state, and the gate fails.

@@ -173,6 +173,14 @@ h2 = "0.4"
 # tree through rustls-acme.
 rcgen = { version = "0.13", default-features = false, features = ["aws_lc_rs"] }
 rustls = { version = "0.23", default-features = false, features = ["tls12"] }
+# Model-based testing for tests/mbt_shim.rs: quint-connect generates traces of
+# spec/quint/protocol.qnt with `quint run --mbt` and replays them against the
+# shim; itf decodes the traces' Option values, and its `switch!` macro expands
+# to `anyhow::bail!`. Pinned exactly: 0.1.x, and the test calls its doc-hidden
+# runner to take the seed at run time. anyhow is already in the tree.
+quint-connect = "=0.1.2"
+itf = "0.4"
+anyhow = "1"
 
 # Substitute the vendored slim copy of nym-upgrade-mode-check (see
 # vendor/nym-upgrade-mode-check/Cargo.toml). The real crate's jwt-simple subtree
