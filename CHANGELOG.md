@@ -10,6 +10,9 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- A hub with three or more indexers adopts the lower median of the tips that
+  pass the guard, and needs answers from a majority of them. With one or two,
+  it adopts the highest, as before.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.

@@ -35,7 +35,7 @@ const HEALTHZ: &[u8] = b"GET /healthz HTTP/1.1\r\nhost: hub\r\n\r\n";
 async fn spawn_hub() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     tokio::spawn(server::serve(
         listener,

@@ -495,7 +495,7 @@ async fn cmd_e2e(network: &Path) -> Result<()> {
     let hub_addr = *hub_client.nym_address();
     let hub_sender = hub_client.split_sender();
     let queue = Arc::new(Queue::new());
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     // Unreachable on purpose: assertion 2 must be answered by the queue alone,
     // and assertion 3 must fail closed.
@@ -732,7 +732,7 @@ async fn cmd_e2e_driver(network: &Path) -> Result<()> {
     // builds its own client from the localnet topology and reports its address.
     println!("[hub] starting shipped driver...");
     let queue = Arc::new(Queue::new());
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     // Unreachable on purpose: assertion 2 is answered by the queue alone, and
     // assertion 3 must fail closed.
@@ -998,7 +998,7 @@ async fn cmd_hub_address_across_rebuild(network: &Path, expect_same: bool) -> Re
     use zero_indexer_hub::queue::Queue;
     use zero_indexer_hub::server::Hub;
 
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     let hub = Hub::new(
         Arc::new(Queue::new()),

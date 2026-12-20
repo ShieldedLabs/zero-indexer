@@ -41,7 +41,7 @@ HdjEPfnu2u5DV3jbZqZ6NJEhr1U5u9r41Gt8qncoByHx@tUiLPjz5nkPn5ZJT5ZXLPGDcZ3caQsfkMAp
 async fn spawn_with_indexer(options: ServeOptions, indexer: std::net::SocketAddr) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     tokio::spawn(server::serve(
         listener,
@@ -72,7 +72,7 @@ async fn hanging_indexer() -> std::net::SocketAddr {
 
 /// Start a hub with the given options and return its address.
 async fn spawn(options: ServeOptions) -> String {
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     spawn_with_tip(options, tip).await
 }
@@ -149,7 +149,7 @@ async fn nym_address_is_published_once_the_driver_has_one() {
 /// operator would plausibly alert on saw it.
 #[tokio::test]
 async fn healthz_is_503_until_the_hub_trusts_a_tip() {
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     let addr = spawn_with_tip(ServeOptions::default(), tip.clone()).await;
 
     assert!(tip.is_stale(), "precondition: admission would refuse");

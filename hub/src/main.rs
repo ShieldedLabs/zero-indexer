@@ -96,7 +96,7 @@ async fn main() -> Result<(), BoxError> {
             .closing_sapling_from(queue::nu8_activation(config.network)),
     );
     queue.set_schedule(params.flush_budget, params.hold_span());
-    let tip = Arc::new(TipTracker::new(guard));
+    let tip = Arc::new(TipTracker::new(guard, chain.endpoint_count()));
 
     tracing::info!(
         network = ?config.network,

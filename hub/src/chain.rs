@@ -273,11 +273,10 @@ impl ChainClient {
     /// Every endpoint's best-chain height, one per endpoint that answered. An
     /// error only when none did.
     ///
-    /// All of them, for the tracker to take the MAX of those it trusts
-    /// (`TipTracker::observe`). The MAX means an adversary must slow down every
-    /// endpoint to slow the flush clock. It favours whoever reports HIGHEST,
-    /// though, so the tracker judges each answer before the MAX, and an honest
-    /// answer survives beside a dropped one.
+    /// All of them, for the tracker to combine those it trusts
+    /// (`TipTracker::observe`): the MAX with one or two endpoints, the lower
+    /// median of a majority with three or more. It judges each answer first, so
+    /// an honest answer survives beside a dropped one.
     pub async fn tip_heights(&self) -> Result<Vec<u32>, BoxError> {
         let queries = self.endpoints.iter().map(|addr| async move {
             let info: LightdInfo = self.unary(*addr, GET_LIGHTD_INFO, Empty {}).await?;

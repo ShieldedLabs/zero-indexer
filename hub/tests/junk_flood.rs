@@ -81,7 +81,7 @@ fn a_free_burst_of_junk_fills_its_lane_and_leaves_migrations_open() {
 async fn one_flush_ends_the_burst(indexer: SocketAddr, seen: Arc<Mutex<Vec<Vec<u8>>>>) {
     let queue = Arc::new(Queue::new());
     let chain = Arc::new(ChainClient::new(vec![indexer], None).unwrap());
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[TIP]);
     fill_with_junk(&queue);
 

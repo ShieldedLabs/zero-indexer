@@ -61,7 +61,7 @@ async fn the_listener_logs_counts_and_reasons_but_never_a_txid_tag_or_nonce() {
         .expect("this test process owns the global subscriber");
 
     let queue = Arc::new(Queue::new());
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     tip.observe(&[100]);
     let chain = Arc::new(ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap());
     let hub = Hub::new(queue, tip, BatchParams::default(), chain);

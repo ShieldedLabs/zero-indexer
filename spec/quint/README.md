@@ -123,7 +123,7 @@ The deployment targets the server-side and network-metadata adversaries of Taylo
 | T8 | The wallet sees the status of its transaction go backwards | Network reordering; resubmission; the flush window (after a flush empties the queue, before the indexer has the batch) | Not prevented |
 | T9 | An acknowledged migration is lost to a crash, a failed final flush, or a requeue drop | None necessary | Not prevented |
 | T10 | An observer that knows a txid learns that it is queued | Unauthenticated observer | Accepted. A Nym hub answers on the mixnet only. A clearnet hub with `--http-submit` also answers on `POST /transaction` |
-| T11 | A lying indexer makes the hub flush early, which shrinks the batch, or stop admitting | Byzantine indexer; one endpoint is sufficient | Bounded on mainnet by the tip guard (finding 11). Possible inside the bound, and recorded |
+| T11 | A lying indexer makes the hub flush early, which shrinks the batch, or stop admitting | Byzantine indexer; one endpoint is sufficient | Bounded on mainnet by the tip guard (finding 11). With three or more indexers the hub adopts the lower median of a majority, so it takes a majority to move the tip. Possible inside the bound, and recorded |
 | T13 | The hub acknowledges a migration that it never queued | Byzantine hub | Not modelled: nothing reads an ack |
 | T14 | Linking a wallet to its migration by source IP | Observer; operator | Not modelled, except through a forwarded transaction (T19). See `THREAT-MODEL.md` |
 | T15 | Linking by submission size and arrival time | Operator | Not modelled. `THREAT-MODEL.md` lists it as not protected |

@@ -45,7 +45,7 @@ fn unreachable_indexer() -> SocketAddr {
 
 fn test_hub_with_indexer(observed_tip: Option<u32>, indexer: SocketAddr) -> Hub {
     let queue = Arc::new(Queue::new());
-    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+    let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
     if let Some(height) = observed_tip {
         tip.observe(&[height]);
     }

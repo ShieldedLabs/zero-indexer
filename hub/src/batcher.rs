@@ -19,11 +19,13 @@
 //! acceptable because simultaneity, not surprise, is what hides intra-batch
 //! ordering.
 //!
-//! **Tip acquisition is adversarial too.** The height is taken as the MAX over
-//! all nodes that answer, so one lagging or stalled node cannot slow the flush
-//! clock. The MAX protects that direction only: the highest answer wins, so one
-//! node that LEADS would flush on demand with a single answer, or saturate
-//! admission for the life of the process. On mainnet the tracker therefore
+//! **Tip acquisition is adversarial too.** With one or two indexers configured,
+//! the height is the MAX over those that answer, so one lagging or stalled node
+//! cannot slow the flush clock. With three or more, it is the lower median of a
+//! majority of the configured count, so a minority that lags or LEADS does not
+//! move it. Under the MAX, one node that leads would flush on demand with a
+//! single answer, or saturate admission for the life of the process. On mainnet
+//! the tracker therefore also
 //! drops any answer outside the band a compiled anchor and the clock allow, and
 //! any new high faster than the chain can climb over every window it remembers
 //! ([`crate::tip_guard`]). Liveness counts only new highs, so an oscillating tip
@@ -34,19 +36,19 @@
 //! fire about 170 times a day and 12 about once in 47 days. A stall holds the
 //! cadence back that long, so it has to stay inside a flush interval.
 //!
-//! **What is left inside the bounds.** One operator answering for every
-//! endpoint can still (a) shift flush timing within the plausible rate, about
-//! twice the flush rate in a burst and 9% faster over a day; (b) hold a steady
-//! lead of about 16 blocks, which refuses tight expiries for as long as it is
-//! held; (c) hold the tip still, or keep it jumping through the warm-up, which
-//! closes admission; (d) drip low answers slowly enough to keep liveness while
-//! the chain runs ahead, which can expire what is queued; and (e) pick any
-//! in-band height at boot, which sticks until the chain catches up. Indexers
-//! from several operators close (c) and (d),
-//! because the MAX follows the honest ones. (a), (b) and (e) need only the
-//! highest answer, so closing them takes a majority rule across independent
-//! operators. In Nym mode a refusal reaches neither shim nor wallet, so (b) and
-//! (c) are silent losses.
+//! **What is left inside the bounds.** Whoever controls the adopted height (one
+//! indexer of one or two, a majority of three or more) can still (a) shift
+//! flush timing within the plausible rate, about twice the flush rate in a
+//! burst and 9% faster over a day; (b) hold a steady lead of about 16 blocks,
+//! which refuses tight expiries for as long as it is held; (c) hold the tip
+//! still, or keep it jumping through the warm-up, which closes admission;
+//! (d) drip low answers slowly enough to keep liveness while the chain runs
+//! ahead, which can expire what is queued; and (e) pick any in-band height at
+//! boot, which sticks until the chain catches up. Three or more indexers from
+//! separate operators close all five against a minority. With fewer, separate
+//! operators close (c) and (d) only, because the MAX follows the honest one. In
+//! Nym mode a refusal reaches neither shim nor wallet, so (b) and (c) are
+//! silent losses.
 
 // See queue.rs: a panic here is a fleet-wide privacy event, not a crash.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -281,15 +283,20 @@ impl TipState {
 /// The hub's view of the chain tip, and whether it can still be trusted.
 pub struct TipTracker {
     guard: TipGuard,
+    /// The configured indexer count, which sets how answers are combined.
+    endpoints: usize,
     inner: RwLock<TipState>,
     /// The queue whose holdoff starts when this tracker becomes ready.
     queue: OnceLock<Arc<Queue>>,
 }
 
 impl TipTracker {
-    pub fn new(guard: TipGuard) -> Self {
+    /// `endpoints` is the number of configured indexers, not the number that
+    /// answer a given poll.
+    pub fn new(guard: TipGuard, endpoints: usize) -> Self {
         Self {
             guard,
+            endpoints,
             inner: RwLock::new(TipState {
                 height: 0,
                 best: 0,
@@ -334,9 +341,11 @@ impl TipTracker {
 
     /// Record one poll's answers, one per endpoint that answered.
     ///
-    /// The MAX of the answers that pass the guard is adopted. A dropped answer
-    /// counts as that endpoint not answering, so an honest answer in the same
-    /// poll still wins over a liar's.
+    /// The guard judges each answer first, and a dropped answer counts as that
+    /// endpoint not answering. With one or two endpoints configured, the MAX of
+    /// the rest is adopted. With `c >= 3`, at least `c / 2 + 1` answers must
+    /// pass, and their lower median is adopted; with fewer, the tip does not
+    /// advance.
     pub fn observe(&self, answers: &[u32]) {
         self.observe_at(answers, Instant::now(), tip_guard::unix_now());
     }
@@ -356,7 +365,7 @@ impl TipTracker {
         };
         let rate_checked = self.guard == TipGuard::Mainnet && !state.warming();
 
-        let mut adopted = None;
+        let mut passed = Vec::with_capacity(answers.len());
         for &height in answers {
             let dropped = if height < low || height > high {
                 Some("outside the mainnet band")
@@ -368,10 +377,16 @@ impl TipTracker {
             match dropped {
                 // Heights are public chain data, unlike anything about a batch.
                 Some(reason) => tracing::warn!(height, reason, "dropping a tip answer"),
-                None => adopted = adopted.max(Some(height)),
+                None => passed.push(height),
             }
         }
-        if let Some(height) = adopted {
+        passed.sort_unstable();
+        let adopted = match self.endpoints {
+            0..=2 => passed.last(),
+            c if passed.len() < c / 2 + 1 => None,
+            _ => passed.get((passed.len() - 1) / 2),
+        };
+        if let Some(&height) = adopted {
             self.adopt(&mut state, height, now);
         }
     }
@@ -979,9 +994,37 @@ mod tests {
         assert!(brave.validate().is_err());
     }
 
+    /// The height a fresh tracker for `c` indexers adopts from one poll.
+    fn adopted(c: usize, answers: &[u32]) -> u32 {
+        let tip = TipTracker::new(TipGuard::Unguarded, c);
+        tip.observe(answers);
+        tip.observed_height()
+    }
+
+    #[test]
+    fn one_or_two_endpoints_adopt_the_max() {
+        assert_eq!(adopted(1, &[1000]), 1000);
+        assert_eq!(adopted(2, &[1000, 1016]), 1016);
+        assert_eq!(adopted(2, &[1000]), 1000);
+    }
+
+    #[test]
+    fn three_endpoints_adopt_the_lower_median_of_a_majority() {
+        assert_eq!(adopted(3, &[1000, 1000, 1016]), 1000);
+        assert_eq!(adopted(3, &[990, 1000, 1000]), 1000);
+        assert_eq!(adopted(3, &[1016, 1000]), 1000);
+        assert_eq!(adopted(3, &[1000]), 0);
+    }
+
+    #[test]
+    fn five_endpoints_need_three_answers() {
+        assert_eq!(adopted(5, &[1016, 1016]), 0);
+        assert_eq!(adopted(5, &[1000, 1016, 1000, 1016, 1000]), 1000);
+    }
+
     #[test]
     fn a_fresh_tracker_admits_nothing_because_it_knows_no_height() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         assert!(!tip.is_ready());
         assert!(
             tip.is_stale(),
@@ -991,7 +1034,7 @@ mod tests {
 
     #[test]
     fn the_tip_follows_advances() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         assert_eq!(tip.observed_height(), 1000);
         tip.observe(&[1001]);
@@ -1001,7 +1044,7 @@ mod tests {
 
     #[test]
     fn a_small_regression_is_followed_as_a_reorg() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.observe(&[995]);
         assert_eq!(tip.observed_height(), 995, "a real reorg must be followed");
@@ -1012,7 +1055,7 @@ mod tests {
         // An oscillating tip inside the reorg allowance used to refresh
         // `last_advance` on every backward step, so a chain that was not
         // advancing at all looked live forever and the flush cadence froze.
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
         assert!(
@@ -1039,7 +1082,7 @@ mod tests {
         // The sequence the fix above names: the climb back to a height already
         // seen must not count as progress either, or the oscillation still looks
         // live and the cadence never flushes.
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
         for height in [999, 1000, 999, 1000] {
@@ -1057,7 +1100,7 @@ mod tests {
         // A stall freezes the cadence until the tip goes stale, and every block
         // mined meanwhile comes out of a queued expiry. The stale window is 12
         // blocks (5 minutes at 25 s), well inside the 60-block flush interval.
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.age_last_advance_for_test(Duration::from_secs(11 * NOMINAL_BLOCK_SECS));
         assert!(!tip.is_stale(), "an 11-block gap is not a stall");
@@ -1073,7 +1116,7 @@ mod tests {
 
     #[test]
     fn a_reorg_cannot_be_walked_down_one_allowance_at_a_time() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.observe(&[1000 - REORG_ALLOWANCE]);
         assert_eq!(tip.observed_height(), 1000 - REORG_ALLOWANCE);
@@ -1098,7 +1141,7 @@ mod tests {
     /// at ON_SCHEDULE once the minimum warm-up has passed. Returns the instant
     /// it warmed; `at(warm, s)` is `s` seconds after that.
     fn warm_mainnet() -> (TipTracker, Instant) {
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         let start = Instant::now();
         tip.observe_at(&[ON_SCHEDULE - 1], start, Some(UNIX));
         let warm = start + WARMUP;
@@ -1114,7 +1157,7 @@ mod tests {
 
     #[test]
     fn an_answer_outside_the_mainnet_band_is_dropped_at_boot() {
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         let now = Instant::now();
         // The report's brick, a wrapped-looking value, and a height below the
         // anchor.
@@ -1212,7 +1255,7 @@ mod tests {
         // the minimum warm-up. That catch-up is faster than the chain climbs
         // from the boot anchor, so it re-anchors instead of being dropped, and
         // the next plausible block ends the warm-up.
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         let start = Instant::now();
         tip.observe_at(&[ON_SCHEDULE - 200], start, Some(UNIX));
 
@@ -1241,7 +1284,7 @@ mod tests {
         // The floor is the anchor, so an indexer still syncing far behind is in
         // the band. Thousands of blocks a poll is never plausible, so every
         // poll re-anchors until it reaches the tip.
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         let start = Instant::now();
         let mut height = tip_guard::ANCHOR_HEIGHT + 10;
         let mut secs = 0;
@@ -1272,7 +1315,7 @@ mod tests {
 
     #[test]
     fn a_clock_before_the_anchor_judges_nothing() {
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         tip.observe_at(
             &[ON_SCHEDULE],
             Instant::now(),
@@ -1285,7 +1328,7 @@ mod tests {
     #[test]
     fn an_unguarded_tracker_takes_any_height() {
         // Testnet and regtest: the same jump a mainnet tracker drops.
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[100]);
         tip.observe(&[100_000]);
         assert_eq!(tip.observed_height(), 100_000);
@@ -1296,7 +1339,7 @@ mod tests {
     fn a_large_regression_is_ignored_rather_than_followed() {
         // Otherwise one lagging or hostile node winning the max would be a lever
         // on the flush clock.
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         tip.observe(&[500]);
         assert_eq!(tip.observed_height(), 1000);
@@ -1304,14 +1347,14 @@ mod tests {
 
     #[test]
     fn the_cadence_height_equals_the_observed_height_while_fresh() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.observe(&[1000]);
         assert_eq!(tip.cadence_height(), 1000);
     }
 
     #[test]
     fn the_admission_tip_is_the_observed_tip_while_fresh() {
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         assert_eq!(tip.admission_tip(), None, "no tip observed yet");
         tip.observe(&[995]);
         assert_eq!(tip.admission_tip(), Some(995));
@@ -1328,7 +1371,7 @@ mod tests {
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
         assert_eq!(tip.admission_tip(), None, "the tip is stale");
 
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         tip.observe_at(&[ON_SCHEDULE], Instant::now(), Some(UNIX));
         assert_eq!(tip.observed_height(), ON_SCHEDULE);
         assert_eq!(tip.admission_tip(), None, "the tip is warming up");
@@ -1355,7 +1398,7 @@ mod tests {
     fn an_honest_indexer_replayed_over_real_post_nu7_blocks_is_followed() {
         let blocks = tip_guard::tests::mainnet_nu7_blocks();
         let (first, last) = (blocks[0].1, blocks[blocks.len() - 1].1);
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         let start = Instant::now();
 
         let mut mined = 0;
@@ -1417,7 +1460,7 @@ mod tests {
     /// admits against. `flush` needs one because the requeue is bounded by the
     /// same expiry test admission uses.
     fn test_tip() -> Arc<TipTracker> {
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         tip.observe(&[TIP]);
         tip
     }
@@ -1955,7 +1998,7 @@ mod tests {
     async fn an_anchor_that_expires_logs_the_anchor_give_up() {
         let tx = fixture_expiring_at(TIP + N + MARGIN);
         let queue = Arc::new(Queue::new());
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         tip.observe(&[TIP]);
         assert!(matches!(
             queue.admit(&tx, TIP, N, MARGIN),
@@ -2058,7 +2101,7 @@ mod tests {
         .await;
         let chain = client(mock.addr);
         let queue = queue_holding(&[junk(1)]);
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
 
         let signal = mock.on_send.clone();
         let height = mock.height.clone();
@@ -2140,7 +2183,7 @@ mod tests {
     async fn the_hub_refuses_an_expiry_counting_on_a_boundary_adopted_before_a_tip_regression() {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         let queue = Arc::new(Queue::new());
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
@@ -2247,7 +2290,7 @@ mod tests {
         );
         assert_eq!(seeded.held, 1, "precondition: the entry is in the queue");
 
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         tip.bind(queue.clone());
         let cadence = tokio::spawn(run_with_poll_interval(
@@ -2325,7 +2368,7 @@ mod tests {
     #[test]
     fn the_first_ready_tip_starts_the_holdoff() {
         let queue = Arc::new(Queue::new());
-        let tip = TipTracker::new(TipGuard::Unguarded);
+        let tip = TipTracker::new(TipGuard::Unguarded, 1);
         tip.bind(queue.clone());
         tip.observe(&[TIP]);
         assert_eq!(queue.hold_from(), Some(TIP));
@@ -2336,7 +2379,7 @@ mod tests {
     #[test]
     fn the_warm_up_end_starts_the_holdoff() {
         let queue = Arc::new(Queue::new());
-        let tip = TipTracker::new(TipGuard::Mainnet);
+        let tip = TipTracker::new(TipGuard::Mainnet, 1);
         tip.bind(queue.clone());
         let start = Instant::now();
         tip.observe_at(&[ON_SCHEDULE - 1], start, Some(UNIX));
@@ -2412,7 +2455,7 @@ mod tests {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         mock.height.store(1070, Ordering::SeqCst);
         let queue = queue_holding(&[junk(1)]);
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
         wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
 
@@ -2445,7 +2488,7 @@ mod tests {
     async fn the_final_flush_waits_for_the_holdoff() {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         let queue = queue_holding(&[junk(1)]);
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, mut cadence) = start_cadence(&queue, &mock, &tip);
         wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
 
@@ -2482,7 +2525,7 @@ mod tests {
             queue.admit(&fixture_expiring_at(1050), TIP - 10, N, MARGIN),
             crate::queue::Admission::Admitted { .. }
         ));
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
         wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
 
@@ -2501,7 +2544,7 @@ mod tests {
     async fn an_empty_queue_exits_without_the_holdoff() {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         let queue = Arc::new(Queue::new());
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
         wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
 

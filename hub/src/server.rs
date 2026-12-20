@@ -958,7 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn http_slots_run_out_without_refusing_the_mixnet_path() {
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         tip.observe(&[100]);
         let chain = match ChainClient::new(vec!["127.0.0.1:1".parse().expect("addr")], None) {
             Ok(chain) => Arc::new(chain),
@@ -999,7 +999,7 @@ mod tests {
         }
         // The tracker stays unbound, so the queue has no holdoff.
         let queue = Arc::new(Queue::watching(revealed));
-        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded, 1));
         tip.observe(&[100]);
         tip.record_flush_boundary(120);
         queue.note_boundary(120);
