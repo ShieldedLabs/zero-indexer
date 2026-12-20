@@ -28,6 +28,7 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
+- The `sapling_nullifiers` example grows its chunk again after a good read.
 - A clearnet shim (`--hub`) reports `diversion_configured: true` on
   `/nym-status`. It reported `false`, which read exactly like a forward-only
   shim, although it was diverting. Only the Nym driver set the field.
