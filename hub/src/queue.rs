@@ -275,6 +275,43 @@ pub enum Admission {
     Refused(Refusal),
 }
 
+/// How many blocks after a flush its entries are looked up on chain.
+const CONFIRM_BLOCKS: u32 = crate::batcher::MINING_MARGIN + crate::batcher::REORG_ALLOWANCE;
+
+/// What one flush placed and the chain has yet to be asked about. Nullifier
+/// prefixes only: no bytes and no txid.
+struct Watch {
+    flushed_at: u32,
+    entries: Vec<Vec<[u8; 16]>>,
+}
+
+/// What the chain showed for one flush. Aggregates only.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    /// Too few indexer views were current to judge.
+    Unknown { entries: usize },
+    Counted {
+        confirmed: usize,
+        /// Distinct blocks the confirmed entries were mined in.
+        blocks: usize,
+        unconfirmed: usize,
+    },
+}
+
+/// The nullifier prefixes to watch `entry` by, or `None` outside the proven
+/// lane, which carries no nullifier to look for.
+pub(crate) fn watch_prefixes(entry: &Entry) -> Option<Vec<[u8; 16]>> {
+    if entry.lane != Lane::Proven || entry.nullifiers.is_empty() {
+        return None;
+    }
+    let prefix = |nullifier: &[u8; 32]| {
+        let mut prefix = [0; 16];
+        prefix.copy_from_slice(&nullifier[..16]);
+        prefix
+    };
+    Some(entry.nullifiers.iter().map(prefix).collect())
+}
+
 /// One queued migration.
 ///
 /// Note what is absent: any identifier of who submitted it. See the module docs.
@@ -800,6 +837,8 @@ pub struct Queue {
     /// The nullifiers the chain has revealed. A queue built by `new` holds no
     /// views, so its check is off.
     revealed: Arc<ChainNullifiers>,
+    /// Flushes waiting for their confirmation window to close.
+    watches: Mutex<Vec<Watch>>,
     /// NU8's activation height on the hub's network, from which ZIP 219
     /// closes the Sapling pool to new value. `None`, as in a queue built by
     /// `new`, turns that check off.
@@ -832,6 +871,51 @@ impl Queue {
         }
     }
 
+    fn watches(&self) -> std::sync::MutexGuard<'_, Vec<Watch>> {
+        match self.watches.lock() {
+            Ok(watches) => watches,
+            Err(poison) => poison.into_inner(),
+        }
+    }
+
+    /// Remember what a flush at `flushed_at` placed, to look for it later.
+    pub(crate) fn watch(&self, flushed_at: u32, entries: Vec<Vec<[u8; 16]>>) {
+        if !entries.is_empty() {
+            self.watches().push(Watch {
+                flushed_at,
+                entries,
+            });
+        }
+    }
+
+    /// Judge, once each, the flushes whose window has closed at `tip`.
+    pub(crate) fn confirmations(&self, tip: u32) -> Vec<Confirmation> {
+        let due: Vec<Watch> = {
+            let mut watches = self.watches();
+            let (due, waiting) = std::mem::take(&mut *watches)
+                .into_iter()
+                .partition(|w| tip >= w.flushed_at.saturating_add(CONFIRM_BLOCKS));
+            *watches = waiting;
+            due
+        };
+        due.into_iter()
+            .map(|watch| match self.revealed.mined_at(&watch.entries, tip) {
+                None => Confirmation::Unknown {
+                    entries: watch.entries.len(),
+                },
+                Some(found) => {
+                    let confirmed = found.iter().flatten().count();
+                    let blocks: HashSet<u32> = found.iter().flatten().flatten().copied().collect();
+                    Confirmation::Counted {
+                        confirmed,
+                        blocks: blocks.len(),
+                        unconfirmed: found.len() - confirmed,
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub fn with_capacity(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -855,6 +939,7 @@ impl Queue {
             #[cfg(test)]
             after_verify: None,
             revealed: Arc::new(ChainNullifiers::new(0)),
+            watches: Mutex::new(Vec::new()),
             sapling_closed_from: None,
         }
     }
@@ -1908,6 +1993,49 @@ mod tests {
     const SAPLING_TO_IRONWOOD: &[u8] = admission::tests::SAPLING_TO_IRONWOOD;
     /// The bundle of [`SAPLING_TO_IRONWOOD`] with new signatures.
     const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] = admission::tests::SAPLING_TO_IRONWOOD_RESIGNED;
+
+    #[test]
+    fn a_flush_is_counted_once_when_its_window_closes() {
+        let (mined, dropped) = ([7u8; 32], [8u8; 32]);
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(
+            100,
+            vec![
+                vec![[7; 16]],
+                vec![[7; 16]],
+                vec![dropped[..16].try_into().unwrap()],
+            ],
+        );
+        for endpoint in 0..2 {
+            revealed.record(
+                endpoint,
+                1,
+                100 + CONFIRM_BLOCKS,
+                vec![(105, HeightNullifiers::shielded(vec![mined]))],
+            );
+        }
+        assert!(q.confirmations(100 + CONFIRM_BLOCKS - 1).is_empty());
+        assert_eq!(
+            q.confirmations(100 + CONFIRM_BLOCKS),
+            [Confirmation::Counted {
+                confirmed: 2,
+                blocks: 1,
+                unconfirmed: 1
+            }]
+        );
+        assert!(q.confirmations(100 + CONFIRM_BLOCKS).is_empty());
+    }
+
+    #[test]
+    fn a_flush_without_current_views_is_counted_unknown() {
+        let q = Queue::watching(Arc::new(ChainNullifiers::new(2)));
+        q.watch(100, vec![vec![[7; 16]]]);
+        assert_eq!(
+            q.confirmations(100 + CONFIRM_BLOCKS),
+            [Confirmation::Unknown { entries: 1 }]
+        );
+    }
 
     /// Live views at 100 for `endpoints` indexers.
     fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {

@@ -8,6 +8,11 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Added
+
+- The hub logs, 22 blocks after each flush, how many of its proven entries
+  were mined and in how many blocks, and logs an error when some were not.
+
 ### Changed
 
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier

@@ -72,6 +72,12 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 /// count as current.
 pub const RESYNC_DEPTH: u32 = crate::batcher::REORG_ALLOWANCE;
 
+/// How far below its tip a view keeps each block's height, so that
+/// [`ChainNullifiers::mined_at`] can say which block mined a flushed entry: the
+/// window it is asked after, plus [`RESYNC_DEPTH`] for a late question.
+const HEIGHT_DEPTH: u32 =
+    crate::batcher::MINING_MARGIN + crate::batcher::REORG_ALLOWANCE + RESYNC_DEPTH;
+
 /// How often an indexer's task looks for the tracked tip before its first read.
 const FIRST_TIP_POLL: Duration = Duration::from_secs(1);
 
@@ -282,6 +288,16 @@ impl View {
         self.live.nullifiers.contains(nullifier)
     }
 
+    /// The kept height whose block holds `nullifier`, in either set.
+    fn height_of(&self, nullifier: Held) -> Option<u32> {
+        self.by_height
+            .iter()
+            .find(|(_, block)| {
+                block.shielded.contains(&nullifier) || block.ironwood.contains(&nullifier)
+            })
+            .map(|(height, _)| *height)
+    }
+
     /// Whether the view holds `nullifier` in the Ironwood set.
     fn holds_ironwood(&self, nullifier: &Held) -> bool {
         self.live.ironwood.contains(nullifier)
@@ -341,7 +357,7 @@ impl View {
         // A later read starts no lower than `end - RESYNC_DEPTH + 1`.
         self.by_height = self
             .by_height
-            .split_off(&end.saturating_sub(RESYNC_DEPTH).saturating_add(1));
+            .split_off(&end.saturating_sub(HEIGHT_DEPTH).saturating_add(1));
         self.full() && !was_full
     }
 }
@@ -479,6 +495,43 @@ impl ChainNullifiers {
         } else {
             NullifierCheck::Quorum
         }
+    }
+
+    /// Where the views saw each of `entries`, each one the nullifier prefixes
+    /// of one transaction. The quorum is that of [`Self::any_revealed`]: one
+    /// prefix that every current view holds. `None` when too few views are
+    /// current to judge. Otherwise one item per entry: `None` if the chain has
+    /// not been seen to hold it, else the height that mined it, if still kept.
+    pub(crate) fn mined_at(
+        &self,
+        entries: &[Vec<[u8; 16]>],
+        tip: u32,
+    ) -> Option<Vec<Option<Option<u32>>>> {
+        if self.views.is_empty() {
+            return None;
+        }
+        let views = self.locked();
+        let voting: Vec<&View> = views
+            .iter()
+            .map(|view| &**view)
+            .filter(|view| view.is_current(tip))
+            .collect();
+        if voting.len() < voters_required(views.len()) {
+            return None;
+        }
+        Some(
+            entries
+                .iter()
+                .map(|prefixes| {
+                    let seen = prefixes.iter().map(|p| Held::from_le_bytes(*p)).find(|p| {
+                        voting
+                            .iter()
+                            .all(|view| view.holds(p) || view.holds_ironwood(p))
+                    })?;
+                    Some(voting.iter().find_map(|view| view.height_of(seen)))
+                })
+                .collect(),
+        )
     }
 
     /// How many views are current at `tip`: within [`RESYNC_DEPTH`] of it,

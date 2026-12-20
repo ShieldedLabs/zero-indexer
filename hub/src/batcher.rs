@@ -57,7 +57,7 @@ use std::time::{Duration, Instant};
 
 use crate::admission::Lane;
 use crate::chain::{ChainClient, Publish, SPLIT_VERDICT};
-use crate::queue::Queue;
+use crate::queue::{self, Confirmation, Queue};
 use crate::tip_guard;
 use zero_indexer_wire::lane::{
     BLOCK_SHIELDED_BUDGET, FLUSH_BUDGET, RESERVE, UNVERIFIED_FLUSH_BUDGET,
@@ -578,6 +578,7 @@ async fn run_with_poll_interval(
         }
 
         poll_tip(&chain, &tip).await;
+        report_confirmations(&queue, tip.observed_height());
 
         if tip.is_ready() {
             // The boundary of the epoch the cadence height is in. Rounding a
@@ -653,6 +654,34 @@ async fn run_with_poll_interval(
     }
 }
 
+/// Log what the chain shows for each flush whose window has closed. Aggregates
+/// only, as for the flush itself.
+fn report_confirmations(queue: &Queue, tip: u32) {
+    for confirmation in queue.confirmations(tip) {
+        match confirmation {
+            Confirmation::Unknown { entries } => tracing::warn!(
+                entries,
+                "flush confirmation unknown: too few indexer views are current"
+            ),
+            Confirmation::Counted {
+                confirmed,
+                blocks,
+                unconfirmed: 0,
+            } => tracing::info!(confirmed, blocks, unconfirmed = 0, "flush confirmed"),
+            Confirmation::Counted {
+                confirmed,
+                blocks,
+                unconfirmed,
+            } => tracing::error!(
+                confirmed,
+                blocks,
+                unconfirmed,
+                "flushed entries were not seen mined; an indexer may have dropped them"
+            ),
+        }
+    }
+}
+
 /// Ask every node for its tip and record the answers. The only caller of
 /// [`TipTracker::observe`] in the cadence; [`flush`] never calls it.
 async fn poll_tip(chain: &ChainClient, tip: &TipTracker) {
@@ -724,6 +753,9 @@ pub async fn flush(
     let mut judged = Vec::new();
     let mut anchor_burns = Vec::new();
     let mut anchors = Vec::new();
+    // What an indexer took into its mempool, to be looked for on chain. An
+    // already-mined entry is left out: the chain had it before this flush.
+    let mut watched = Vec::new();
     // The verdict is judged against the height the hub held when it asked.
     // That is the conservative choice.
     let marked_at = tip.observed_height();
@@ -735,7 +767,10 @@ pub async fn flush(
         .fold(0u32, |sum, e| sum.saturating_add(e.shielded_cost));
     for (i, entry) in batch.into_iter().enumerate() {
         match outcomes.get(i) {
-            Some(Publish::Accepted { .. }) | Some(Publish::AlreadyKnown) => achieved += 1,
+            Some(Publish::Accepted { .. }) | Some(Publish::AlreadyKnown) => {
+                achieved += 1;
+                watched.extend(queue::watch_prefixes(&entry));
+            }
             Some(Publish::AlreadyMined) => {
                 achieved += 1;
                 judged.push(entry);
@@ -764,6 +799,7 @@ pub async fn flush(
             None => unplaced.push(entry),
         }
     }
+    queue.watch(hold_at, watched);
     queue.burn(&judged);
     queue.burn_anchor(&anchor_burns);
     // Before requeue: a resend already resident makes requeue drop the
