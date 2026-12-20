@@ -87,8 +87,9 @@ const INDEXER_RECEIVE_SLOTS: usize = 32;
 /// nullifier sync, which makes one call per indexer at a time.
 const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
 
-/// How far an endpoint's tip may trail the highest one and still answer an
-/// address query: one poll's worth of blocks arriving at different moments.
+/// How far an endpoint's tip may sit from the tip the hub accepted, either
+/// side, and still answer an address query: one poll's worth of blocks
+/// arriving at different moments.
 const FRESHNESS_MARGIN: u32 = 2;
 
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
@@ -434,23 +435,26 @@ impl ChainClient {
 
     /// The endpoints, in configured order, fit to answer an address query: those
     /// whose tip in the last [`Self::tip_heights`] round is within
-    /// [`FRESHNESS_MARGIN`] of the highest, so a lagging indexer cannot hand a
-    /// wallet stale balances or UTXOs. An endpoint that did not answer that
-    /// round is left out. Every endpoint before the first round.
-    fn fresh_endpoints(&self) -> Vec<SocketAddr> {
+    /// [`FRESHNESS_MARGIN`] of `accepted`, the tip the hub's `TipTracker`
+    /// accepted. A lagging indexer cannot hand a wallet stale balances or UTXOs,
+    /// and one whose tip the tracker refused, far ahead, cannot push the honest
+    /// ones out. An endpoint that did not answer that round is left out, and
+    /// none is fit while the accepted tip is stale (`None`). Every endpoint
+    /// before the first round.
+    fn fresh_endpoints(&self, accepted: Option<u32>) -> Vec<SocketAddr> {
         let last = self.last_tips.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tips) = last.as_ref() else {
             return self.endpoints.clone();
         };
-        let Some(highest) = tips.iter().flatten().max().copied() else {
+        let Some(accepted) = accepted else {
             return Vec::new();
         };
+        let near =
+            accepted.saturating_sub(FRESHNESS_MARGIN)..=accepted.saturating_add(FRESHNESS_MARGIN);
         self.endpoints
             .iter()
             .zip(tips)
-            .filter(|(_, tip)| {
-                tip.is_some_and(|tip| tip.saturating_add(FRESHNESS_MARGIN) >= highest)
-            })
+            .filter(|(_, tip)| tip.is_some_and(|tip| near.contains(&tip)))
             .map(|(addr, _)| *addr)
             .collect()
     }
@@ -668,8 +672,12 @@ impl ChainClient {
     /// One endpoint at a time, unlike [`Self::get_transaction`]: wallets send
     /// these queries on every sync, and each call holds one of the indexer's
     /// receive slots, which the flush's publishes also use.
-    pub async fn address_query(&self, query: &AddressQuery) -> Result<AddressAnswer, BoxError> {
-        let fresh = self.fresh_endpoints();
+    pub async fn address_query(
+        &self,
+        query: &AddressQuery,
+        accepted_tip: Option<u32>,
+    ) -> Result<AddressAnswer, BoxError> {
+        let fresh = self.fresh_endpoints(accepted_tip);
         if fresh.is_empty() {
             return Err("no indexer has a current tip".into());
         }
@@ -2085,24 +2093,31 @@ mod tests {
     }
 
     #[test]
-    fn only_endpoints_near_the_highest_tip_answer_address_queries() {
+    fn only_endpoints_near_the_accepted_tip_answer_address_queries() {
         let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
         let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
         let c: SocketAddr = "127.0.0.1:3".parse().unwrap();
         let chain = ChainClient::new(vec![a, b, c], None).unwrap();
         assert_eq!(
-            chain.fresh_endpoints(),
+            chain.fresh_endpoints(Some(100)),
             vec![a, b, c],
             "before the first round"
         );
 
         let set = |tips: Vec<Option<u32>>| *chain.last_tips.lock().unwrap() = Some(tips);
         set(vec![Some(100), Some(98), Some(97)]);
-        assert_eq!(chain.fresh_endpoints(), vec![a, b]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![a, b]);
         set(vec![Some(90), None, Some(100)]);
-        assert_eq!(chain.fresh_endpoints(), vec![c]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![c]);
+        // A tip the tracker refused does not push the honest endpoints out.
+        set(vec![Some(u32::MAX), Some(100), Some(99)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![b, c]);
+        assert!(
+            chain.fresh_endpoints(None).is_empty(),
+            "a stale accepted tip"
+        );
         set(vec![None, None, None]);
-        assert!(chain.fresh_endpoints().is_empty());
+        assert!(chain.fresh_endpoints(Some(100)).is_empty());
     }
 
     #[tokio::test]
@@ -2112,7 +2127,7 @@ mod tests {
         let query = AddressQuery::decode("GetTaddressBalance", &[])
             .unwrap()
             .unwrap();
-        let err = chain.address_query(&query).await.unwrap_err();
+        let err = chain.address_query(&query, Some(100)).await.unwrap_err();
         assert!(err.to_string().contains("current tip"), "{err}");
     }
 

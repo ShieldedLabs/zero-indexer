@@ -987,7 +987,11 @@ async fn address_query(
     };
     *held = Some(permit);
 
-    match hub.chain.address_query(&query).await {
+    match hub
+        .chain
+        .address_query(&query, hub.tip.admission_tip())
+        .await
+    {
         Ok(AddressAnswer::Messages(body)) => {
             tracing::debug!(source = "indexer", "address query answered");
             Ok(address_answer(0, body))
