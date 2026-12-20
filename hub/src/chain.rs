@@ -87,6 +87,10 @@ const INDEXER_RECEIVE_SLOTS: usize = 32;
 /// nullifier sync, which makes one call per indexer at a time.
 const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
 
+/// How far an endpoint's tip may trail the highest one and still answer an
+/// address query: one poll's worth of blocks arriving at different moments.
+const FRESHNESS_MARGIN: u32 = 2;
+
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
 const GRPC_PREFIX_LEN: usize = 5;
 
@@ -353,6 +357,10 @@ pub struct ChainClient {
     /// [`MAX_LOOKUP_AND_QUERY_CALLS`]: one permit per lookup or address query,
     /// held through its indexer calls.
     lookup_and_query_slots: tokio::sync::Semaphore,
+    /// Each endpoint's tip from the last [`Self::tip_heights`] round, in
+    /// configured order: `None` for one that did not answer. `None` as a whole
+    /// before the first round.
+    last_tips: std::sync::Mutex<Option<Vec<Option<u32>>>>,
 }
 
 impl ChainClient {
@@ -374,6 +382,7 @@ impl ChainClient {
             endpoints,
             tls: tls.map(Arc::new),
             lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
+            last_tips: std::sync::Mutex::new(None),
         })
     }
 
@@ -404,8 +413,10 @@ impl ChainClient {
             })
         });
 
-        let heights: Vec<u32> = join_all(queries)
-            .await
+        let results = join_all(queries).await;
+        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(results.iter().map(|r| r.as_ref().ok().copied()).collect());
+        let heights: Vec<u32> = results
             .into_iter()
             .filter_map(|result| match result {
                 Ok(height) => Some(height),
@@ -419,6 +430,29 @@ impl ChainClient {
             return Err("no indexer answered a tip query".into());
         }
         Ok(heights)
+    }
+
+    /// The endpoints, in configured order, fit to answer an address query: those
+    /// whose tip in the last [`Self::tip_heights`] round is within
+    /// [`FRESHNESS_MARGIN`] of the highest, so a lagging indexer cannot hand a
+    /// wallet stale balances or UTXOs. An endpoint that did not answer that
+    /// round is left out. Every endpoint before the first round.
+    fn fresh_endpoints(&self) -> Vec<SocketAddr> {
+        let last = self.last_tips.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tips) = last.as_ref() else {
+            return self.endpoints.clone();
+        };
+        let Some(highest) = tips.iter().flatten().max().copied() else {
+            return Vec::new();
+        };
+        self.endpoints
+            .iter()
+            .zip(tips)
+            .filter(|(_, tip)| {
+                tip.is_some_and(|tip| tip.saturating_add(FRESHNESS_MARGIN) >= highest)
+            })
+            .map(|(addr, _)| *addr)
+            .collect()
     }
 
     /// The configured endpoints, in order, for a caller that reads each one on
@@ -635,10 +669,14 @@ impl ChainClient {
     /// these queries on every sync, and each call holds one of the indexer's
     /// receive slots, which the flush's publishes also use.
     pub async fn address_query(&self, query: &AddressQuery) -> Result<AddressAnswer, BoxError> {
+        let fresh = self.fresh_endpoints();
+        if fresh.is_empty() {
+            return Err("no indexer has a current tip".into());
+        }
         let tries = async {
             let _slot = self.lookup_or_query_slot().await?;
             let mut last_error: Option<BoxError> = None;
-            for addr in &self.endpoints {
+            for addr in &fresh {
                 let reply = match query {
                     AddressQuery::TaddressTxids(filter) => self
                         .call_streaming(*addr, GET_TADDRESS_TXIDS, filter.clone())
@@ -2044,6 +2082,38 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_endpoints_near_the_highest_tip_answer_address_queries() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let c: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        let chain = ChainClient::new(vec![a, b, c], None).unwrap();
+        assert_eq!(
+            chain.fresh_endpoints(),
+            vec![a, b, c],
+            "before the first round"
+        );
+
+        let set = |tips: Vec<Option<u32>>| *chain.last_tips.lock().unwrap() = Some(tips);
+        set(vec![Some(100), Some(98), Some(97)]);
+        assert_eq!(chain.fresh_endpoints(), vec![a, b]);
+        set(vec![Some(90), None, Some(100)]);
+        assert_eq!(chain.fresh_endpoints(), vec![c]);
+        set(vec![None, None, None]);
+        assert!(chain.fresh_endpoints().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_address_query_with_no_current_tip_fails_closed() {
+        let chain = ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap();
+        *chain.last_tips.lock().unwrap() = Some(vec![None]);
+        let query = AddressQuery::decode("GetTaddressBalance", &[])
+            .unwrap()
+            .unwrap();
+        let err = chain.address_query(&query).await.unwrap_err();
+        assert!(err.to_string().contains("current tip"), "{err}");
     }
 
     #[test]
