@@ -2,7 +2,8 @@
 //!
 //! `GetLightdInfo` gives the height that drives flush scheduling and expiry
 //! admission, `SendTransaction` publishes each member of a flushed batch,
-//! `GetTransaction` answers a lookup that missed the queue, and
+//! `GetTransaction` answers a lookup that missed the queue, the five methods of
+//! [`AddressQuery`] answer a shim's transparent-address queries, and
 //! `GetBlockRangeNullifiers` feeds the sets of Orchard, Ironwood, and Sapling nullifiers the chain has
 //! revealed ([`crate::spent`]). The hub deliberately does NOT run a validator
 //! in-enclave: mainnet state is hundreds of gigabytes and an enclave is
@@ -23,7 +24,7 @@
 //! is one outage away from never being mined.
 //!
 //! gRPC is spoken directly over hyper rather than through tonic. The surface is
-//! three unary calls and one server-streaming read, and the enclave constraint (dial a literal address, verify a
+//! a few unary and server-streaming calls with no client stream, and the enclave constraint (dial a literal address, verify a
 //! DNS NAME, resolve nothing) is awkward to express through a tonic channel but
 //! trivial here.
 
@@ -43,7 +44,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use zero_indexer_proto::compact_formats::CompactBlock;
 use zero_indexer_proto::service::{
-    BlockId, BlockRange, Empty, LightdInfo, PoolType, RawTransaction, SendResponse, TxFilter,
+    AddressList, Balance, BlockId, BlockRange, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, LightdInfo, PoolType, RawTransaction, SendResponse,
+    TransparentAddressBlockFilter, TxFilter,
 };
 
 use crate::tls::IndexerTls;
@@ -83,6 +86,18 @@ const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLight
 const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 const GET_BLOCK_RANGE_NULLIFIERS: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers";
+const GET_TADDRESS_TXIDS: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids";
+const GET_TADDRESS_TRANSACTIONS: &str =
+    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions";
+const GET_TADDRESS_BALANCE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalance";
+const GET_ADDRESS_UTXOS: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos";
+const GET_ADDRESS_UTXOS_STREAM: &str =
+    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream";
+
+/// Ceiling on answering one [`AddressQuery`], over every endpoint it tries. It
+/// stays under the shim's 15 s query timeout, so the shim reads the hub's
+/// answer rather than its own timeout.
+const ADDRESS_QUERY_BUDGET: Duration = Duration::from_secs(12);
 
 /// Orchard actions one block can hold: a 2 MB block over the ~820 bytes of one
 /// action description is about 2 500, an upper bound that leaves out each
@@ -111,9 +126,10 @@ const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
 const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 
-/// The same window for the two calls with a large honest reply:
-/// `GetBlockRangeNullifiers`, and `GetTransaction` for a mined transaction of
-/// up to 2 MB.
+/// The same window for the calls with a large honest reply:
+/// `GetBlockRangeNullifiers`, `GetTransaction` for a mined transaction of
+/// up to 2 MB, and the two transparent-history calls, which stream such
+/// transactions.
 ///
 /// For `GetBlockRangeNullifiers`, an indexer sends one DATA frame per block,
 /// about 84 bytes for a block with no shielded spend. h2 charges each unread
@@ -143,6 +159,79 @@ pub enum TxLookup {
     Found { data: Vec<u8>, height: u64 },
     NotFound,
 }
+
+/// A transparent-address query that the hub answers for a shim, so that the
+/// operator's indexer does not see the address. `GetTaddressBalanceStream` has
+/// no variant: the shim sends its addresses as one `GetTaddressBalance`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AddressQuery {
+    TaddressTxids(TransparentAddressBlockFilter),
+    TaddressTransactions(TransparentAddressBlockFilter),
+    TaddressBalance(AddressList),
+    AddressUtxos(GetAddressUtxosArg),
+    AddressUtxosStream(GetAddressUtxosArg),
+}
+
+impl AddressQuery {
+    /// Decode the request of `method`, a method name such as
+    /// `GetTaddressTxids`. `None` for a method that the hub does not answer.
+    pub fn decode(method: &str, request: &[u8]) -> Option<Result<Self, prost::DecodeError>> {
+        Some(match method {
+            "GetTaddressTxids" => {
+                TransparentAddressBlockFilter::decode(request).map(Self::TaddressTxids)
+            }
+            "GetTaddressTransactions" => {
+                TransparentAddressBlockFilter::decode(request).map(Self::TaddressTransactions)
+            }
+            "GetTaddressBalance" => AddressList::decode(request).map(Self::TaddressBalance),
+            "GetAddressUtxos" => GetAddressUtxosArg::decode(request).map(Self::AddressUtxos),
+            "GetAddressUtxosStream" => {
+                GetAddressUtxosArg::decode(request).map(Self::AddressUtxosStream)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// An indexer's answer to an [`AddressQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressAnswer {
+    /// The reply messages in order, each with its gRPC length prefix. A unary
+    /// method has exactly one.
+    Messages(Bytes),
+    /// A non-zero gRPC status that is an answer to the request rather than a
+    /// failure to reach one. See [`ChainClient::address_query`].
+    Status(u16),
+}
+
+/// gRPC RESOURCE_EXHAUSTED: the answer to an address query whose reply is over
+/// [`MAX_INDEXER_RESPONSE_BYTES`].
+const GRPC_RESOURCE_EXHAUSTED: u16 = 8;
+
+/// The gRPC statuses that describe the request, and so answer an
+/// [`AddressQuery`] for every endpoint: INVALID_ARGUMENT, NOT_FOUND,
+/// FAILED_PRECONDITION and OUT_OF_RANGE. A bad address or block range gets one
+/// of these.
+fn request_status(code: &str) -> Option<u16> {
+    match code {
+        "3" | "5" | "9" | "11" => code.parse().ok(),
+        _ => None,
+    }
+}
+
+/// An indexer reply over [`MAX_INDEXER_RESPONSE_BYTES`]. Typed so that an
+/// address query can answer RESOURCE_EXHAUSTED rather than try the next
+/// endpoint.
+#[derive(Debug)]
+struct ResponseTooLarge;
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("indexer response exceeded the size limit")
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
 
 /// A non-zero gRPC status from an endpoint, carried as a typed error so a caller
 /// can tell a real answer (NOT_FOUND on a lookup, INVALID_ARGUMENT on a publish)
@@ -504,6 +593,67 @@ impl ChainClient {
         }
     }
 
+    /// Answer `query` from the first endpoint, in configured order, that
+    /// answers it, within [`ADDRESS_QUERY_BUDGET`].
+    ///
+    /// An answer is a reply whose messages decode as the method's reply type
+    /// (exactly one for a unary method), a status from [`request_status`], or a
+    /// reply over [`MAX_INDEXER_RESPONSE_BYTES`] as RESOURCE_EXHAUSTED. Any
+    /// other failure moves on to the next endpoint, and the result is an error
+    /// only if no endpoint answered.
+    ///
+    /// One endpoint at a time, unlike [`Self::get_transaction`]: wallets send
+    /// these queries on every sync, and each call holds one of the indexer's
+    /// receive slots, which the flush's publishes also use.
+    pub async fn address_query(&self, query: &AddressQuery) -> Result<AddressAnswer, BoxError> {
+        let tries = async {
+            let mut last_error: Option<BoxError> = None;
+            for addr in &self.endpoints {
+                let reply = match query {
+                    AddressQuery::TaddressTxids(filter) => self
+                        .call(*addr, GET_TADDRESS_TXIDS, filter.clone())
+                        .await
+                        .and_then(checked::<RawTransaction>(false)),
+                    AddressQuery::TaddressTransactions(filter) => self
+                        .call(*addr, GET_TADDRESS_TRANSACTIONS, filter.clone())
+                        .await
+                        .and_then(checked::<RawTransaction>(false)),
+                    AddressQuery::TaddressBalance(list) => self
+                        .call(*addr, GET_TADDRESS_BALANCE, list.clone())
+                        .await
+                        .and_then(checked::<Balance>(true)),
+                    AddressQuery::AddressUtxos(arg) => self
+                        .call(*addr, GET_ADDRESS_UTXOS, arg.clone())
+                        .await
+                        .and_then(checked::<GetAddressUtxosReplyList>(true)),
+                    AddressQuery::AddressUtxosStream(arg) => self
+                        .call(*addr, GET_ADDRESS_UTXOS_STREAM, arg.clone())
+                        .await
+                        .and_then(checked::<GetAddressUtxosReply>(false)),
+                };
+                match reply {
+                    Ok(body) => return Ok(AddressAnswer::Messages(body)),
+                    Err(err) if err.is::<ResponseTooLarge>() => {
+                        return Ok(AddressAnswer::Status(GRPC_RESOURCE_EXHAUSTED))
+                    }
+                    Err(err) => {
+                        let answer = err
+                            .downcast_ref::<GrpcStatusError>()
+                            .and_then(|status| request_status(&status.code));
+                        if let Some(code) = answer {
+                            return Ok(AddressAnswer::Status(code));
+                        }
+                        last_error = Some(err);
+                    }
+                }
+            }
+            Err(last_error.unwrap_or_else(|| "no indexer answered the address query".into()))
+        };
+        tokio::time::timeout(ADDRESS_QUERY_BUDGET, tries)
+            .await
+            .map_err(|_| -> BoxError { "address query exceeded its budget".into() })?
+    }
+
     /// One unary gRPC call: dial, optionally wrap in TLS, frame, send, unframe.
     async fn unary<Req, Resp>(
         &self,
@@ -565,7 +715,10 @@ impl ChainClient {
         };
 
         let window = match path {
-            GET_BLOCK_RANGE_NULLIFIERS | GET_TRANSACTION => LARGE_REPLY_RECEIVE_WINDOW,
+            GET_BLOCK_RANGE_NULLIFIERS
+            | GET_TRANSACTION
+            | GET_TADDRESS_TXIDS
+            | GET_TADDRESS_TRANSACTIONS => LARGE_REPLY_RECEIVE_WINDOW,
             _ => INDEXER_RECEIVE_WINDOW,
         };
 
@@ -635,7 +788,7 @@ where
             Ok(data) => {
                 let needed = buffer.len().saturating_add(data.len());
                 if needed > MAX_INDEXER_RESPONSE_BYTES {
-                    return Err("indexer response exceeded the size limit".into());
+                    return Err(Box::new(ResponseTooLarge));
                 }
                 // Double the buffer, but never past the limit.
                 if needed > buffer.capacity() {
@@ -707,6 +860,18 @@ fn unframe<M: Message + Default>(body: &[u8]) -> Result<M, BoxError> {
         .and_then(|end| body.get(GRPC_PREFIX_LEN..end))
         .ok_or_else(|| -> BoxError { "gRPC frame length overruns the body".into() })?;
     Ok(M::decode(message)?)
+}
+
+/// A check that a reply body holds messages of type `M`, exactly one when
+/// `unary`, and that passes the body on unchanged.
+fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<Bytes, BoxError> {
+    move |body| {
+        let count = unframe_all::<M>(&body)?.len();
+        if unary && count != 1 {
+            return Err(format!("a unary reply carried {count} messages").into());
+        }
+        Ok(body)
+    }
 }
 
 /// Every message of a server-streaming response body, in order.

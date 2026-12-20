@@ -41,7 +41,7 @@ use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 use crate::batcher::{BatchParams, TipTracker};
-use crate::chain::{ChainClient, TxLookup};
+use crate::chain::{AddressAnswer, AddressQuery, ChainClient, TxLookup};
 use crate::queue::{Admission, Queue, Refusal, MAX_TX_BYTES};
 use crate::BoxError;
 
@@ -85,6 +85,28 @@ const TRANSACTION_PATH: &str = "/transaction";
 /// same question with the same machinery behind them, and a reader comparing
 /// them should not have to wonder why the numbers differ.
 const MAX_CONCURRENT_HTTP_LOOKUPS: usize = 64;
+
+/// The address-query paths: `POST /query/<method>`, where `<method>` is one of
+/// [`AddressQuery`]'s methods and the body is its request message, without
+/// the gRPC length prefix. Gated with [`SUBMIT_PATH`] on
+/// [`ServeOptions::http_submit`]. A shim sends every transparent-address query
+/// here, so that the operator's indexer does not see the address.
+const QUERY_PATH_PREFIX: &str = "/query/";
+
+/// Ceiling on an address-query body. A wallet's address list is a few dozen
+/// addresses of about 36 bytes each; 64 KiB holds more than 1 800.
+const MAX_QUERY_BYTES: usize = 64 * 1024;
+
+/// How many clearnet address queries may be in flight at once. Each holds one
+/// of the indexer's receive slots during its call. Zinder receives 32 calls at
+/// once and evicts an older client past that, and the flush takes up to 24
+/// (`chain::MAX_PUBLISHES_IN_FLIGHT`), so the queries get at most the other 8,
+/// which lookups share. Past the bound a query is refused, as a lookup is.
+const MAX_CONCURRENT_HTTP_QUERIES: usize = 8;
+
+/// Header carrying the gRPC status on a `200` address-query reply: `0` with
+/// the indexer's reply messages in the body, or a non-zero status with no body.
+const GRPC_STATUS_HEADER: &str = "x-grpc-status";
 
 /// The hub's current Nym address: `GET /nym-address`.
 ///
@@ -324,8 +346,9 @@ impl NymAddress {
 pub struct ServeOptions {
     /// The hub's Nym address, published at [`NYM_ADDRESS_PATH`].
     pub nym_address: NymAddress,
-    /// Serve the clearnet hop: submissions at [`SUBMIT_PATH`] and lookups at
-    /// [`TRANSACTION_PATH`]. **Off by default**: the mixnet is the submit path
+    /// Serve the clearnet hop: submissions at [`SUBMIT_PATH`], lookups at
+    /// [`TRANSACTION_PATH`] and address queries under [`QUERY_PATH_PREFIX`].
+    /// **Off by default**: the mixnet is the submit path
     /// now, and an open unauthenticated `POST /` on a `0.0.0.0/0` ingress is
     /// attack surface with no legitimate user. Turn it on only for a
     /// transitional clearnet shim, a local demo, or a test.
@@ -574,6 +597,7 @@ const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100
 /// a 1024 soft limit: each endpoint takes up to `MAX_PUBLISHES_IN_FLIGHT` (24)
 /// publish dials, and each in-flight lookup, HTTP or mixnet, dials every
 /// endpoint, so three endpoints need about 3 x (24 + 64 + 64) = 456 descriptors.
+/// The `MAX_CONCURRENT_HTTP_QUERIES` (8) address queries dial one endpoint each.
 ///
 /// A connection over the limit is closed at once. Parking it would rebuild the
 /// same pile one layer up, and a refused shim retries. The mixnet listener sits
@@ -609,6 +633,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
     // bound without having to know it exists. There is no configuration for it:
     // an operator who could raise it could re-open the hole.
     let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_LOOKUPS));
+    let queries = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_QUERIES));
     let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CONNECTIONS));
     tracing::info!(
         local = ?listener.local_addr().ok(),
@@ -653,6 +678,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
         let hub = hub.clone();
         let options = options.clone();
         let lookups = lookups.clone();
+        let queries = queries.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
@@ -666,7 +692,13 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
                 .serve_connection(
                     io,
                     service_fn(move |req| {
-                        handle(req, hub.clone(), options.clone(), lookups.clone())
+                        handle(
+                            req,
+                            hub.clone(),
+                            options.clone(),
+                            lookups.clone(),
+                            queries.clone(),
+                        )
                     }),
                 )
                 .await
@@ -691,7 +723,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
 /// old hub treated EVERY POST as a submission, so a path typo (or a shim posting
 /// a lookup to the wrong URL) silently queued garbage.
 ///
-/// `SUBMIT_PATH` and `TRANSACTION_PATH` fall through to that `404` arm unless
+/// `SUBMIT_PATH`, `TRANSACTION_PATH` and the query paths fall through to that `404` arm unless
 /// [`ServeOptions::http_submit`] is set, so a disabled clearnet hop is
 /// indistinguishable from one that never existed, and a scanner learns nothing
 /// about whether this hub could have accepted a submission or a lookup.
@@ -700,6 +732,7 @@ async fn handle(
     hub: Hub,
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
+    queries: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // Cloned up front: the handlers below consume `req`, so the method cannot
     // be borrowed from it at the same time. `Method` is cheap to clone.
@@ -729,6 +762,25 @@ async fn handle(
                     Ok(text(
                         StatusCode::SERVICE_UNAVAILABLE,
                         "too many lookups in flight",
+                    ))
+                }
+            },
+            _ => Ok(text(StatusCode::METHOD_NOT_ALLOWED, "POST only")),
+        },
+        path if options.http_submit && path.starts_with(QUERY_PATH_PREFIX) => match method {
+            Method::POST => match queries.try_acquire_owned() {
+                Ok(_permit) => {
+                    let name = path[QUERY_PATH_PREFIX.len()..].to_owned();
+                    address_query(req, hub, &name).await
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        limit = MAX_CONCURRENT_HTTP_QUERIES,
+                        "address query refused: every query slot is held"
+                    );
+                    Ok(text(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "too many address queries in flight",
                     ))
                 }
             },
@@ -818,6 +870,68 @@ fn found(tx_bytes: &[u8], height: u64) -> Response<Full<Bytes>> {
     );
     resp.headers_mut()
         .insert(TX_HEIGHT_HEADER, HeaderValue::from(height));
+    resp
+}
+
+/// Answer one address query over HTTP, from the indexer. `method` is the path
+/// after [`QUERY_PATH_PREFIX`]. The reply is a `200` with
+/// [`GRPC_STATUS_HEADER`], or `502` when no indexer answered.
+///
+/// The queue is not consulted. An answer by address would tell anyone who
+/// knows an address that a migration paying it is held here, and the wallet
+/// that sent the migration has it already. Disposition only in the log: an
+/// indexer's error message can echo the address.
+async fn address_query(
+    req: Request<Incoming>,
+    hub: Hub,
+    method: &str,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let read = Limited::new(req.into_body(), MAX_QUERY_BYTES).collect();
+    let collected = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
+        Ok(Ok(collected)) => collected,
+        Ok(Err(_)) => return Ok(text(StatusCode::PAYLOAD_TOO_LARGE, "query too large")),
+        Err(_) => {
+            return Ok(text(
+                StatusCode::REQUEST_TIMEOUT,
+                "query body read timed out",
+            ))
+        }
+    };
+    let query = match AddressQuery::decode(method, &collected.to_bytes()) {
+        Some(Ok(query)) => query,
+        Some(Err(_)) => return Ok(text(StatusCode::BAD_REQUEST, "query does not decode")),
+        None => return Ok(text(StatusCode::NOT_FOUND, "unknown path")),
+    };
+
+    match hub.chain.address_query(&query).await {
+        Ok(AddressAnswer::Messages(body)) => {
+            tracing::debug!(source = "indexer", "address query answered");
+            Ok(address_answer(0, body))
+        }
+        Ok(AddressAnswer::Status(code)) => {
+            tracing::debug!(
+                source = "indexer",
+                code,
+                "address query answered with a status"
+            );
+            Ok(address_answer(code, Bytes::new()))
+        }
+        Err(_) => {
+            tracing::debug!(source = "indexer_error", "address query failed");
+            Ok(text(StatusCode::BAD_GATEWAY, "indexer unavailable"))
+        }
+    }
+}
+
+/// A `200` address-query reply: the gRPC status and the framed reply messages.
+fn address_answer(code: u16, messages: Bytes) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(messages));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp.headers_mut()
+        .insert(GRPC_STATUS_HEADER, HeaderValue::from(code));
     resp
 }
 

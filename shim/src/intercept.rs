@@ -1,4 +1,5 @@
-//! The two intercepted methods: `SendTransaction` and `GetTransaction`.
+//! The intercepted methods: `SendTransaction`, `GetTransaction` and the six
+//! transparent-address methods.
 //!
 //! **`SendTransaction`** is buffered, the 5-byte gRPC length prefix stripped, the
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
@@ -14,6 +15,13 @@
 //! record of what it diverted, so it cannot tell a migration's txid from any
 //! other; routing every `GetTransaction` to the hub is what keeps a migration's
 //! follow-up query off the operator's indexer. With no hub it passes through.
+//!
+//! **The transparent-address methods** ([`AddressMethod`]), when a hub is
+//! configured, are answered by the hub's indexer, for the same reason: the shim
+//! cannot tell a migration's address from any other. A wallet checks each TEX
+//! address it paid within about a day, and that check, sent to the operator,
+//! ties the wallet to the TEX payment's first leg. With no hub they pass
+//! through.
 //!
 //! Fail-safe for privacy binds at every layer above the classifier. A
 //! `SendTransaction` the shim cannot read cleanly is treated as a migration and
@@ -42,10 +50,14 @@ use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use prost::Message;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zero_indexer_proto::service::{RawTransaction, SendResponse, TxFilter};
+use zero_indexer_proto::service::{
+    Address, AddressList, Balance, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, RawTransaction, SendResponse, TransparentAddressBlockFilter,
+    TxFilter,
+};
 
 use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
-use crate::hub::{HubTransport, Lookup, Submit};
+use crate::hub::{HubTransport, Lookup, QueryReply, Submit};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
     GRPC_DEADLINE_EXCEEDED, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_RESOURCE_EXHAUSTED,
@@ -596,27 +608,14 @@ pub(crate) async fn get_transaction(
     };
 
     let (parts, body) = req.into_parts();
-    let read = read_body(body, MAX_TX_FILTER_BYTES, &budget);
     // `_charge` holds this request's share of the budget until it returns.
     let Buffered {
         bytes: frame,
         charge: _charge,
         ..
-    } = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-        Ok(Ok(buffered)) => buffered,
-        Ok(Err(ReadFailure::BudgetSpent)) => return Ok(budget_spent()),
-        Ok(Err(_)) => {
-            return Ok(grpc_error(
-                GRPC_CANCELLED,
-                "zero-indexer-shim: GetTransaction body could not be read",
-            ))
-        }
-        Err(_) => {
-            return Ok(grpc_error(
-                GRPC_DEADLINE_EXCEEDED,
-                "zero-indexer-shim: GetTransaction body read timed out",
-            ))
-        }
+    } = match buffer_request(body, MAX_TX_FILTER_BYTES, &budget, "GetTransaction").await {
+        Ok(buffered) => buffered,
+        Err(refusal) => return Ok(refusal),
     };
 
     let filter = match decode_tx_filter(&parts.headers, &frame) {
@@ -626,7 +625,7 @@ pub(crate) async fn get_transaction(
         Err(reason) => {
             return Ok(grpc_error(
                 GRPC_INVALID_ARGUMENT,
-                &format!("zero-indexer-shim: {reason}"),
+                &format!("zero-indexer-shim: GetTransaction: {reason}"),
             ))
         }
     };
@@ -723,26 +722,268 @@ pub(crate) async fn get_transaction(
     }
 }
 
+/// Buffer a request body of at most `cap` bytes for `method`, or answer with
+/// the refusal for a body that cannot be read.
+async fn buffer_request(
+    body: InboundBody,
+    cap: usize,
+    budget: &BodyBudget,
+    method: &str,
+) -> Result<Buffered, Response<ProxyBody>> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(body, cap, budget)).await {
+        Ok(Ok(buffered)) => Ok(buffered),
+        Ok(Err(ReadFailure::BudgetSpent)) => Err(budget_spent()),
+        Ok(Err(_)) => Err(grpc_error(
+            GRPC_CANCELLED,
+            &format!("zero-indexer-shim: {method} body could not be read"),
+        )),
+        Err(_) => Err(grpc_error(
+            GRPC_DEADLINE_EXCEEDED,
+            &format!("zero-indexer-shim: {method} body read timed out"),
+        )),
+    }
+}
+
 /// Unwrap a single gRPC-framed `TxFilter` out of a `GetTransaction` request.
 ///
 /// Strict, like `inspect`: identity encoding only, the 5-byte length prefix must
 /// exactly account for the rest of the body, and the message must decode. A
 /// request that fails any of these is INVALID_ARGUMENT, never forwarded.
 fn decode_tx_filter(headers: &HeaderMap, frame: &[u8]) -> Result<TxFilter, &'static str> {
+    TxFilter::decode(single_message(headers, frame)?).map_err(|_| "could not decode TxFilter")
+}
+
+/// The one message of a unary or server-streaming request body. See
+/// [`request_messages`].
+fn single_message<'a>(headers: &HeaderMap, body: &'a [u8]) -> Result<&'a [u8], &'static str> {
+    match request_messages(headers, body)?[..] {
+        [message] => Ok(message),
+        _ => Err("request is not a single identity-coded frame"),
+    }
+}
+
+/// The messages of a request body, in order. Identity encoding only: a
+/// `grpc-encoding` other than `identity` or a frame with its compression flag
+/// set is refused, and so is a length prefix that overruns the body.
+fn request_messages<'a>(
+    headers: &HeaderMap,
+    mut body: &'a [u8],
+) -> Result<Vec<&'a [u8]>, &'static str> {
     if let Some(encoding) = headers.get("grpc-encoding") {
         if encoding.as_bytes() != b"identity" {
-            return Err("GetTransaction: a compressed request is not supported");
+            return Err("a compressed request is not supported");
         }
     }
-    if frame.len() < GRPC_PREFIX_LEN || frame[0] != 0 {
-        return Err("GetTransaction: request is not a single identity-coded frame");
+    let mut messages = Vec::new();
+    while !body.is_empty() {
+        if body.len() < GRPC_PREFIX_LEN || body[0] != 0 {
+            return Err("request is not a single identity-coded frame");
+        }
+        let declared = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        let end = GRPC_PREFIX_LEN
+            .checked_add(declared)
+            .filter(|end| *end <= body.len())
+            .ok_or("request frame length does not match its body")?;
+        messages.push(&body[GRPC_PREFIX_LEN..end]);
+        body = &body[end..];
     }
-    let declared = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if GRPC_PREFIX_LEN.checked_add(declared) != Some(frame.len()) {
-        return Err("GetTransaction: request frame length does not match its body");
+    Ok(messages)
+}
+
+/// The six transparent-address methods. With a hub configured, each is
+/// answered by the hub's indexer and never reaches the operator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressMethod {
+    TaddressTxids,
+    TaddressTransactions,
+    TaddressBalance,
+    TaddressBalanceStream,
+    AddressUtxos,
+    AddressUtxosStream,
+}
+
+/// The gRPC service of every method this shim decodes, as a path prefix.
+const SERVICE_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
+
+impl AddressMethod {
+    pub const ALL: [Self; 6] = [
+        Self::TaddressTxids,
+        Self::TaddressTransactions,
+        Self::TaddressBalance,
+        Self::TaddressBalanceStream,
+        Self::AddressUtxos,
+        Self::AddressUtxosStream,
+    ];
+
+    /// The gRPC method name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TaddressTxids => "GetTaddressTxids",
+            Self::TaddressTransactions => "GetTaddressTransactions",
+            Self::TaddressBalance => "GetTaddressBalance",
+            Self::TaddressBalanceStream => "GetTaddressBalanceStream",
+            Self::AddressUtxos => "GetAddressUtxos",
+            Self::AddressUtxosStream => "GetAddressUtxosStream",
+        }
     }
-    TxFilter::decode(&frame[GRPC_PREFIX_LEN..])
-        .map_err(|_| "GetTransaction: could not decode TxFilter")
+
+    /// The method whose gRPC path is exactly `path`.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let name = path.strip_prefix(SERVICE_PATH)?;
+        Self::ALL.into_iter().find(|method| method.name() == name)
+    }
+}
+
+/// Cap on a buffered transparent-address request: the hub's own cap. A
+/// wallet's address list is a few dozen addresses of about 36 bytes each.
+const MAX_ADDRESS_QUERY_BYTES: usize = 64 * 1024;
+
+/// Handle a transparent-address method.
+///
+/// With a hub configured, the request is decoded, encoded again, and sent to
+/// the hub, which answers it from its own indexer. The operator's indexer gets
+/// no connection. `GetTaddressBalanceStream` goes to the hub as one
+/// `GetTaddressBalance` for the same addresses, which has the same answer. The
+/// hub's reply messages must decode as the method's reply type, or the shim
+/// fails closed. Forward-only mode (no hub) passes through.
+pub(crate) async fn address_query(
+    req: Request<InboundBody>,
+    pool: Arc<UpstreamPool>,
+    diversion: Option<Arc<Diversion>>,
+    budget: BodyBudget,
+    method: AddressMethod,
+) -> Result<Response<ProxyBody>, BoxError> {
+    let Some(diversion) = diversion else {
+        return pass_through(req, pool).await;
+    };
+    let name = method.name();
+
+    let (parts, body) = req.into_parts();
+    // `_charge` holds this request's share of the budget until it returns.
+    let Buffered {
+        bytes: frame,
+        charge: _charge,
+        ..
+    } = match buffer_request(body, MAX_ADDRESS_QUERY_BYTES, &budget, name).await {
+        Ok(buffered) => buffered,
+        Err(refusal) => return Ok(refusal),
+    };
+
+    let (hub_method, request) = match hub_request(method, &parts.headers, &frame) {
+        Ok(request) => request,
+        Err(reason) => {
+            return Ok(grpc_error(
+                GRPC_INVALID_ARGUMENT,
+                &format!("zero-indexer-shim: {name}: {reason}"),
+            ))
+        }
+    };
+
+    match diversion
+        .hub
+        .address_query(hub_method.name(), &request)
+        .await
+    {
+        Ok(QueryReply {
+            status: 0,
+            messages,
+        }) => match check_reply(method, &messages) {
+            Ok(()) => Ok(grpc_messages(messages)),
+            Err(reason) => {
+                tracing::warn!(
+                    target: "zis::classify",
+                    method = name,
+                    reason,
+                    "the hub's address-query reply does not fit the method; refusing it"
+                );
+                Ok(grpc_error(
+                    GRPC_UNAVAILABLE,
+                    "zero-indexer-shim: the hub's reply could not be used",
+                ))
+            }
+        },
+        Ok(QueryReply { status, .. }) if status <= 16 => Ok(grpc_error(
+            status,
+            &format!(
+                "zero-indexer-shim: {name}: the hub's indexer answered with gRPC status {status}"
+            ),
+        )),
+        Ok(QueryReply { status, .. }) => {
+            tracing::warn!(target: "zis::classify", method = name, status, "the hub answered an address query with an unknown gRPC status; failing closed");
+            Ok(grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: the hub's reply could not be used",
+            ))
+        }
+        Err(err) => {
+            // Fail closed. Never fall back to the operator's indexer.
+            tracing::warn!(target: "zis::classify", method = name, %err, "hub address query failed; failing closed");
+            Ok(grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: hub unreachable",
+            ))
+        }
+    }
+}
+
+/// The method to ask the hub and its request message, encoded from the
+/// decoded request, so that only fields this build knows reach the hub.
+fn hub_request(
+    method: AddressMethod,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(AddressMethod, Vec<u8>), &'static str> {
+    const UNDECODABLE: &str = "could not decode the request";
+    let request = match method {
+        AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => {
+            TransparentAddressBlockFilter::decode(single_message(headers, body)?)
+                .map_err(|_| UNDECODABLE)?
+                .encode_to_vec()
+        }
+        AddressMethod::TaddressBalance => AddressList::decode(single_message(headers, body)?)
+            .map_err(|_| UNDECODABLE)?
+            .encode_to_vec(),
+        AddressMethod::TaddressBalanceStream => {
+            let addresses = request_messages(headers, body)?
+                .into_iter()
+                .map(|message| Address::decode(message).map(|address| address.address))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|_| UNDECODABLE)?;
+            let list = AddressList { addresses }.encode_to_vec();
+            return Ok((AddressMethod::TaddressBalance, list));
+        }
+        AddressMethod::AddressUtxos | AddressMethod::AddressUtxosStream => {
+            GetAddressUtxosArg::decode(single_message(headers, body)?)
+                .map_err(|_| UNDECODABLE)?
+                .encode_to_vec()
+        }
+    };
+    Ok((method, request))
+}
+
+/// Whether the hub's reply `messages` fit `method`: each decodes as the
+/// method's reply type, and a unary method has exactly one.
+fn check_reply(method: AddressMethod, messages: &[u8]) -> Result<(), &'static str> {
+    let messages = request_messages(&HeaderMap::new(), messages)?;
+    let decodes = match method {
+        AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => messages
+            .iter()
+            .all(|message| RawTransaction::decode(*message).is_ok()),
+        AddressMethod::TaddressBalance | AddressMethod::TaddressBalanceStream => {
+            messages.len() == 1 && Balance::decode(messages[0]).is_ok()
+        }
+        AddressMethod::AddressUtxos => {
+            messages.len() == 1 && GetAddressUtxosReplyList::decode(messages[0]).is_ok()
+        }
+        AddressMethod::AddressUtxosStream => messages
+            .iter()
+            .all(|message| GetAddressUtxosReply::decode(*message).is_ok()),
+    };
+    if decodes {
+        Ok(())
+    } else {
+        Err("the messages do not decode as the method's reply")
+    }
 }
 
 /// Whether the transaction the hub returned is actually the one that was queried
@@ -798,12 +1039,16 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     framed.push(0);
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
     framed.extend_from_slice(message);
+    grpc_messages(Bytes::from(framed))
+}
 
+/// A gRPC response of messages that are already framed, with a
+/// `grpc-status: 0` trailer.
+fn grpc_messages(framed: Bytes) -> Response<ProxyBody> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static("0"));
 
-    let body =
-        ReplayBody::new(Bytes::from(framed), Some(trailers), Charge::default()).boxed_unsync();
+    let body = ReplayBody::new(framed, Some(trailers), Charge::default()).boxed_unsync();
     let mut resp = Response::new(body);
     resp.headers_mut().insert(
         http::header::CONTENT_TYPE,
