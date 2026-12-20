@@ -31,9 +31,9 @@ concurrency:
 # The Quint that spec/quint/check.sh pins, and the evaluator it runs; see the
 # `Quint toolchain` steps. check.sh fails if the installed Quint differs.
 env:
-  QUINT_VERSION: 0.33.0
-  QUINT_EVALUATOR_VERSION: v0.7.0
-  QUINT_EVALUATOR_SHA256: 869adb8762a518483eb39f67fde622253a58527494e15afe77d610a0b6dab7d2
+  QUINT_VERSION: 0.33.1
+  QUINT_EVALUATOR_VERSION: v0.7.1
+  QUINT_EVALUATOR_SHA256: ce0502bdef65dc26c242a9e56379a9bb26de6f3db38f0e3989339d46a542f5eb
 
 jobs:
   # Runs on its own and on the cheap runner: a failure here is a document making

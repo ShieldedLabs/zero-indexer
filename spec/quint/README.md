@@ -279,7 +279,7 @@ Nobody has run `quint verify` on this specification. `tlc.sh` runs TLC directly,
 | 3b | `quint run`, witnesses | every listed state is reached at least once, and no invariant is violated on the way |
 | 4 | `tlc.sh`, one row per invariant and configuration | "holds" rows hold over every reachable state. "violated" rows are violated by a counterexample no longer than the recorded one |
 
-`check.sh` pins Quint 0.33.0. By default it runs `npx --yes @informalsystems/quint@0.33.0`. Set `QUINT=quint` to use an installed Quint. Tier 0 fails if `QUINT` reports another version. Tier 4 must have Java and Apalache 0.62.1, whose jar contains TLC. Without either, the tier fails; it never skips.
+`check.sh` pins Quint 0.33.1. By default it runs `npx --yes @informalsystems/quint@0.33.1`. Set `QUINT=quint` to use an installed Quint. Tier 0 fails if `QUINT` reports another version. Tier 4 must have Java 21 or later and Apalache 0.62.4, whose jar contains TLC. Without either, the tier fails; it never skips.
 
 - `CHECK_TIERS=simulation` runs tiers 1 to 3b.
 - `CHECK_TIERS=tlc` runs tiers 1 and 4.
