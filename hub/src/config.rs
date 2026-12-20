@@ -26,13 +26,17 @@ pub struct Config {
     #[arg(long, env = "ZIH_LISTEN", default_value = "0.0.0.0:8090")]
     pub listen: SocketAddr,
 
-    /// An indexer's `CompactTxStreamer` address, `IPv4:port`. Repeatable, and at
+    /// An indexer's `CompactTxStreamer`, `IPv4:port=name`. Repeatable, and at
     /// least one is required.
     ///
-    /// A LITERAL address: the hub resolves no names, so a hostname does not
-    /// degrade, it fails to parse and the enclave never starts. The certificate
-    /// is verified against `--indexer-tls` instead, so a hijacked address cannot
-    /// present a valid certificate for the name.
+    /// The address is LITERAL: the hub resolves no names, so a hostname there
+    /// does not degrade, it fails to parse and the enclave never starts. `name`
+    /// is the DNS name that indexer's certificate must carry, so a hijacked
+    /// address cannot present a valid certificate for it, and indexers run by
+    /// different parties each keep their own.
+    ///
+    /// An entry with no `=name` is PLAINTEXT h2c, which is correct only for a
+    /// test or a trusted local path and needs `--allow-plaintext-indexer`.
     ///
     /// Every batch member is published to EVERY endpoint: a migration that only
     /// ever entered one mempool is one outage away from never being mined.
@@ -42,15 +46,7 @@ pub struct Config {
         value_delimiter = ',',
         required = true
     )]
-    pub indexers: Vec<SocketAddr>,
-
-    /// The DNS name the indexer's certificate must carry.
-    ///
-    /// Unset means PLAINTEXT h2c, which is correct only for a test or a trusted
-    /// local path. A deployed enclave must set this: without it the enclave's
-    /// parent host reads every batch in the clear moments before it is public.
-    #[arg(long = "indexer-tls", env = "ZIH_INDEXER_TLS")]
-    pub indexer_tls: Option<String>,
+    pub indexers: Vec<IndexerEntry>,
 
     /// The Zcash network the indexers serve.
     ///
@@ -66,7 +62,7 @@ pub struct Config {
     /// Run with an UNAUTHENTICATED hop to the indexer. Off by default, and it
     /// must stay that way in any real deployment.
     ///
-    /// Without `--indexer-tls` the hub speaks cleartext h2c to the indexer, so
+    /// An indexer with no name gets cleartext h2c, so
     /// the enclave's parent host reads every flushed batch moments before it is
     /// public -- which is the whole exposure the hub exists to remove. That case
     /// used to fail OPEN behind a `warn!` the operator of an attested enclave
@@ -95,7 +91,7 @@ pub struct Config {
     /// feature; set on a binary without it, it is a startup error.
     ///
     /// Takes an explicit `true`/`false` rather than being a bare flag, for the
-    /// same reason `--indexer-tls`-adjacent booleans do: it is usually set from
+    /// same reason `--allow-plaintext-indexer` does: it is usually set from
     /// the environment, where a bare flag would read as set whenever the
     /// variable merely exists.
     #[arg(long, env = "ZIH_NYM", action = clap::ArgAction::Set, default_value_t = false)]
@@ -144,16 +140,52 @@ pub enum Network {
     Regtest,
 }
 
-impl Config {
-    /// The TLS verifier for indexer connections, if one is configured.
-    pub fn indexer_tls(&self) -> Result<Option<IndexerTls>, BoxError> {
-        match &self.indexer_tls {
-            Some(name) => Ok(Some(IndexerTls::new(name)?)),
-            None => Ok(None),
+/// One `--indexer` entry: the address to dial and, for TLS, the name to verify.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexerEntry {
+    pub addr: SocketAddr,
+    /// `None` means plaintext h2c.
+    pub name: Option<String>,
+}
+
+impl std::str::FromStr for IndexerEntry {
+    type Err = String;
+
+    /// `IPv4:port` or `IPv4:port=name`. An `=` with no name is refused, not
+    /// read as plaintext: a deploy script whose name variable came out empty
+    /// must not switch TLS off.
+    fn from_str(entry: &str) -> Result<Self, Self::Err> {
+        let (addr, name) = match entry.split_once('=') {
+            Some((addr, name)) => (addr, Some(name.trim())),
+            None => (entry, None),
+        };
+        let addr = addr
+            .trim()
+            .parse()
+            .map_err(|_| format!("{entry:?}: the address must be a literal IP:port"))?;
+        if let Some(name) = name {
+            IndexerTls::new(name).map_err(|err| format!("{entry:?}: {err}"))?;
         }
+        Ok(Self {
+            addr,
+            name: name.map(str::to_owned),
+        })
+    }
+}
+
+impl Config {
+    /// Each indexer's address with the TLS verifier for its name, if it has one.
+    pub fn indexer_endpoints(&self) -> Result<Vec<(SocketAddr, Option<IndexerTls>)>, BoxError> {
+        self.indexers
+            .iter()
+            .map(|entry| {
+                let tls = entry.name.as_deref().map(IndexerTls::new).transpose()?;
+                Ok((entry.addr, tls))
+            })
+            .collect()
     }
 
-    /// Refuse to start with an unauthenticated hop to the indexer unless it was
+    /// Refuse to start with an unauthenticated hop to any indexer unless it was
     /// asked for by name.
     ///
     /// This used to be a `warn!`, which fails OPEN twice over: the deployment
@@ -161,33 +193,25 @@ impl Config {
     /// cannot read, because attestation is what closes the console. So the one
     /// signal that every flushed batch was readable by the parent host reached
     /// nobody (Hornby review, 2026-08-19).
-    ///
-    /// Whitespace counts as unset. `ZIH_INDEXER_TLS=` templated in by a deploy
-    /// script is the shape this is most likely to arrive in, and treating it as
-    /// "configured" would reintroduce exactly the silence being removed.
     pub fn check_indexer_tls(&self) -> Result<(), BoxError> {
-        let configured = self
-            .indexer_tls
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|name| !name.is_empty());
-
-        match (configured, self.allow_plaintext_indexer) {
-            (true, _) => Ok(()),
-            (false, true) => {
-                tracing::warn!(
-                    "--allow-plaintext-indexer: the hop to the indexer is PLAINTEXT and the \
-                     parent host can read every batch before it is public. Never deploy this."
-                );
-                Ok(())
-            }
-            (false, false) => Err("refusing to start: no --indexer-tls, so the hop to the \
-                 indexer would be plaintext h2c and the enclave's parent host would read \
-                 every flushed batch minutes before it is public. Set --indexer-tls to the \
-                 name the indexer's certificate carries, or pass --allow-plaintext-indexer \
-                 to say you meant it."
-                .into()),
+        let Some(bare) = self.indexers.iter().find(|entry| entry.name.is_none()) else {
+            return Ok(());
+        };
+        if self.allow_plaintext_indexer {
+            tracing::warn!(
+                "--allow-plaintext-indexer: the hop to an indexer is PLAINTEXT and the \
+                 parent host can read every batch before it is public. Never deploy this."
+            );
+            return Ok(());
         }
+        Err(format!(
+            "refusing to start: indexer {} has no TLS name, so the hop to it would be \
+             plaintext h2c and the enclave's parent host would read every flushed batch \
+             minutes before it is public. Write it as {}=<name on its certificate>, or \
+             pass --allow-plaintext-indexer to say you meant it.",
+            bare.addr, bare.addr
+        )
+        .into())
     }
 }
 
@@ -196,43 +220,60 @@ mod tests {
     use super::*;
 
     /// Build a config with only the fields these tests care about.
-    fn cfg(indexer_tls: Option<&str>, allow_plaintext: bool) -> Config {
+    fn cfg(indexers: &str, allow_plaintext: bool) -> Config {
         let mut c = Config::parse_from([
             "zero-indexer-hub",
             "--network",
             "regtest",
             "--indexer",
-            "127.0.0.1:1",
+            indexers,
         ]);
-        c.indexer_tls = indexer_tls.map(str::to_owned);
         c.allow_plaintext_indexer = allow_plaintext;
         c
     }
 
     #[test]
-    fn an_unset_indexer_tls_refuses_to_start() {
+    fn a_bare_indexer_refuses_to_start() {
         // It used to warn and continue, into a console attestation has closed,
         // so nobody learned the parent host could read every batch.
-        assert!(cfg(None, false).check_indexer_tls().is_err());
+        assert!(cfg("127.0.0.1:1", false).check_indexer_tls().is_err());
     }
 
     #[test]
-    fn an_empty_or_whitespace_indexer_tls_counts_as_unset() {
-        // `ZIH_INDEXER_TLS=` templated in by a deploy script is the shape this
-        // arrives in most often. Treating it as configured would reintroduce
-        // exactly the silence being removed.
-        assert!(cfg(Some(""), false).check_indexer_tls().is_err());
-        assert!(cfg(Some("   "), false).check_indexer_tls().is_err());
+    fn named_indexers_start_and_keep_their_own_names() {
+        let c = cfg(
+            "1.2.3.4:443=na.zec.rocks,5.6.7.8:443=lwd.example.net",
+            false,
+        );
+        assert!(c.check_indexer_tls().is_ok());
+        let authorities: Vec<_> = c
+            .indexer_endpoints()
+            .expect("valid names")
+            .into_iter()
+            .map(|(_, tls)| tls.expect("named").authority().to_owned())
+            .collect();
+        assert_eq!(authorities, ["na.zec.rocks", "lwd.example.net"]);
     }
 
     #[test]
-    fn a_configured_indexer_tls_starts() {
-        assert!(cfg(Some("na.zec.rocks"), false).check_indexer_tls().is_ok());
+    fn one_bare_indexer_in_a_named_list_refuses_to_start() {
+        let list = "1.2.3.4:443=na.zec.rocks,5.6.7.8:443";
+        assert!(cfg(list, false).check_indexer_tls().is_err());
+        assert!(cfg(list, true).check_indexer_tls().is_ok());
+    }
+
+    #[test]
+    fn an_empty_or_bad_name_fails_to_parse() {
+        // An empty name is what a deploy script templates in when its variable
+        // is unset. Reading it as plaintext would switch TLS off in silence.
+        for entry in ["1.2.3.4:443=", "1.2.3.4:443=   ", "1.2.3.4:443=not a name"] {
+            assert!(entry.parse::<IndexerEntry>().is_err(), "{entry:?}");
+        }
     }
 
     #[test]
     fn plaintext_is_allowed_only_when_asked_for_by_name() {
-        assert!(cfg(None, true).check_indexer_tls().is_ok());
+        assert!(cfg("127.0.0.1:1", true).check_indexer_tls().is_ok());
     }
 
     #[test]
@@ -286,39 +327,5 @@ mod tests {
             "example.net:443"
         ])
         .is_err());
-    }
-
-    #[test]
-    fn tls_is_optional_but_a_bad_name_is_refused() {
-        let cfg = Config::parse_from([
-            "zero-indexer-hub",
-            "--network",
-            "regtest",
-            "--indexer",
-            "1.2.3.4:443",
-        ]);
-        assert!(cfg.indexer_tls().expect("no tls configured").is_none());
-
-        let cfg = Config::parse_from([
-            "zero-indexer-hub",
-            "--network",
-            "regtest",
-            "--indexer",
-            "1.2.3.4:443",
-            "--indexer-tls",
-            "lwd.shieldedinfra.net",
-        ]);
-        assert!(cfg.indexer_tls().expect("a valid name").is_some());
-
-        let cfg = Config::parse_from([
-            "zero-indexer-hub",
-            "--network",
-            "regtest",
-            "--indexer",
-            "1.2.3.4:443",
-            "--indexer-tls",
-            "not a name",
-        ]);
-        assert!(cfg.indexer_tls().is_err());
     }
 }

@@ -10,6 +10,11 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- **Breaking for hub operators.** Each `--indexer` (`ZIH_INDEXERS`) entry
+  carries its own certificate name, `IPv4:port=name`, so indexers that
+  different parties run can be used together. `--indexer-tls`
+  (`ZIH_INDEXER_TLS`) is removed, and `deploy.env` no longer takes
+  `INDEXER_TLS`.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.

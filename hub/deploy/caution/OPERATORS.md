@@ -138,8 +138,7 @@ Then select the mode.
 ```bash
 sh hub/deploy/caution/assemble-caution.sh \
   --name        <enclave-name> \
-  --indexers    <ipv4>:<port>[,<ipv4>:<port>...] \
-  --indexer-tls <name-on-indexer-cert> \
+  --indexers    <ipv4>:<port>=<name>[,<ipv4>:<port>=<name>...] \
   --network     mainnet \
   --tls-domain  <hub-domain> \
   --app-source  https://github.com/ShieldedLabs/zero-hub \
@@ -157,8 +156,7 @@ supports it):
 ```bash
 sh hub/deploy/caution/assemble-caution.sh \
   --name        <enclave-name> \
-  --indexers    <ipv4>:<port>[,<ipv4>:<port>...] \
-  --indexer-tls <name-on-indexer-cert> \
+  --indexers    <ipv4>:<port>=<name>[,<ipv4>:<port>=<name>...] \
   --network     mainnet \
   --tls-domain  <hub-domain> \
   --app-source  https://github.com/ShieldedLabs/zero-hub \
@@ -184,7 +182,8 @@ Notes for both modes:
   indexers. A hub that uses a shim's own backend thus gives that backend each
   such txid. Compare operators: one operator can serve two addresses under two
   names.
-- **`--indexer-tls` is mandatory.** The assembler refuses to run without it.
+- **Every `--indexers` entry needs its `=<name>`**, the name on that
+  indexer's certificate. The assembler refuses an entry without one.
   Without TLS, the enclave's parent host reads each batch just before it is
   public.
 - The two `443` rules in Nym mode are two of the three nym-api endpoints in the
@@ -304,7 +303,7 @@ nothing, and `/healthz` follows the chain tip only. An attested hub has answered
 | `consecutive_rebuild_failures` | growing: the client is down and does not recover. At 60 failed rebuilds, or 5 short-lived clients in a row, the hub takes a NEW identity, and every shim must get the new address |
 | `driver_running` | `false`: no task tries to reconnect the client. Restart the hub |
 | `address_generation` | above `1`: the address changed, and every shim with the old address is wrong |
-| `indexer_tls_probe_group` | `"X25519MLKEM768"`: every indexer probe in the latest round completed with the hybrid group. `"classical"`: one or more completed handshakes chose a classical group. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: a probe handshake failed in the latest round, and none completed classical. `"plaintext"`: the hop has no TLS (`ZIH_INDEXER_TLS` unset), so no probe runs |
+| `indexer_tls_probe_group` | `"X25519MLKEM768"`: every indexer probe in the latest round completed with the hybrid group. `"classical"`: one or more completed handshakes chose a classical group. The log line names the address. Fix the peer. The value recovers at the next round, within 190 s. A restart clears nothing and costs one certificate of the weekly 5. `null`: a probe handshake failed in the latest round, and none completed classical. `"plaintext"`: an indexer has no TLS name in `ZIH_INDEXERS`, so no probe runs |
 
 Poll `mixnet_connected`: it shows if the system carries migrations. Poll
 `/healthz` with it, because a hub with a stale tip refuses every migration.
@@ -566,8 +565,7 @@ this exists, keep hub restarts rare.
 | env var | meaning | you point it at |
 |---|---|---|
 | `ZIH_LISTEN` | listen address inside the enclave (default `0.0.0.0:8090`) | `0.0.0.0:8083` (the port Caution's proxy forwards to) |
-| `ZIH_INDEXERS` | comma-separated literal `IPv4:port` list to broadcast and look up through | indexers whose operator differs from each diverting shim's backend operator; every batch member goes to all of them. Before you add an address, run `openssl s_client -tls1_3 -groups X25519MLKEM768 -connect <addr> -servername <ZIH_INDEXER_TLS>` with OpenSSL 3.5 or later. Older OpenSSL and LibreSSL reject the group name before they connect. Success prints `Negotiated TLS1.3 group: X25519MLKEM768`. A TLS 1.2-only address fails every handshake. |
-| `ZIH_INDEXER_TLS` | DNS name the indexer certificates must carry | **mandatory**: without it the hub refuses to start, unless `ZIH_ALLOW_PLAINTEXT_INDEXER=true` |
+| `ZIH_INDEXERS` | comma-separated literal `IPv4:port=name` list to broadcast and look up through. `name` is the DNS name that indexer's certificate must carry; **mandatory**: the hub refuses to start on an entry without one, unless `ZIH_ALLOW_PLAINTEXT_INDEXER=true` | indexers whose operator differs from each diverting shim's backend operator; every batch member goes to all of them. Before you add an address, run `openssl s_client -tls1_3 -groups X25519MLKEM768 -connect <addr> -servername <name>` with OpenSSL 3.5 or later. Older OpenSSL and LibreSSL reject the group name before they connect. Success prints `Negotiated TLS1.3 group: X25519MLKEM768`. A TLS 1.2-only address fails every handshake. |
 | `ZIH_ALLOW_PLAINTEXT_INDEXER` | start with a plaintext hop to the indexers | leave off (default `false`); local tests only |
 | `ZIH_NETWORK` | the network the indexers serve: `mainnet`, `testnet` or `regtest` | **mandatory**; `mainnet` bounds every tip the indexers report (see "Tip guard") |
 | `ZIH_NYM` | receive submissions over the mixnet | `true` in Nym mode |

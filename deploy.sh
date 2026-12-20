@@ -134,9 +134,9 @@ if [ "$COMPONENT" = shim ]; then
     die "FORWARD_ONLY=1 with HUB or HUB_NYM set. Pick one: a hub, or no hub"
   fi
 elif [ "$COMPONENT" = hub ]; then
-  : "${INDEXERS:?set INDEXERS for a hub}"; : "${INDEXER_TLS:?set INDEXER_TLS for a hub}"
+  : "${INDEXERS:?set INDEXERS for a hub}"
   : "${NETWORK:?set NETWORK (mainnet, testnet or regtest) for a hub}"
-  set -- "$@" --indexers "$INDEXERS" --indexer-tls "$INDEXER_TLS" --network "$NETWORK"
+  set -- "$@" --indexers "$INDEXERS" --network "$NETWORK"
   [ "${NYM:-0}" = 1 ] && set -- "$@" --nym
   # The clearnet submit path, which the hub keeps CLOSED unless asked. A hub
   # deployed without this answers 404 to every clearnet submission, so a

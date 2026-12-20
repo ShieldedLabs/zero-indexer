@@ -88,7 +88,7 @@ __APP_SOURCE__
     #
     # The DNS relay is for Caddy. The hub itself resolves no names:
     # ZIH_INDEXERS stays a list of literal addresses, so the hub dials IPs,
-    # while ZIH_INDEXER_TLS names what the certificate must say. A poisoned DNS
+    # and each entry names what that certificate must say. A poisoned DNS
     # answer has nothing to poison, and a hijacked address cannot present a
     # valid certificate for the name.
     egress {
@@ -161,16 +161,12 @@ __APP_SOURCE__
       ZIH_LISTEN = "0.0.0.0:8083"
 
       # The indexers to broadcast through, as a comma-separated list of literal
-      # IPv4 host:port. Every batch member goes to EVERY endpoint: a migration
+      # IPv4 host:port=name, where name is what that indexer's certificate must
+      # carry. WITHOUT A NAME THE HOP IS PLAINTEXT and the enclave's parent host
+      # reads every batch in the clear moments before it is public. Every batch member goes to EVERY endpoint: a migration
       # that only ever entered one mempool is one outage away from never being
       # mined. The egress blocks above must name exactly these IPs and ports.
       ZIH_INDEXERS = "__INDEXERS__"
-
-      # The name each indexer's certificate must carry. WITHOUT THIS THE HOP IS
-      # PLAINTEXT and the enclave's parent host reads every batch in the clear
-      # moments before it is public, which would undo most of the reason this
-      # runs in an enclave at all.
-      ZIH_INDEXER_TLS = "__INDEXER_TLS__"
 
       # The network the indexers serve. On mainnet the hub bounds every tip they
       # report against a compiled anchor and the chain's real block rate, so

@@ -305,7 +305,7 @@ wait for it. `THREAT-MODEL.md` states what the hub host sees.
 
 - Speak TLS to the full nodes. Without it, the parent host reads the whole
   batch before publication. **Status:** the hub speaks gRPC to indexers over
-  TLS. It does not start without `--indexer-tls`, unless
+  TLS. It does not start with an unnamed `--indexer` entry, unless
   `--allow-plaintext-indexer` is set.
 
 - Never log a txid, a transaction body or a per-entry identifier at any

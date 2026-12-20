@@ -27,6 +27,7 @@
 //! DNS NAME, resolve nothing) is awkward to express through a tonic channel but
 //! trivial here.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -244,9 +245,10 @@ const ZAINO_REJECTED: &str = "rejected by validator:";
 /// A client over one or more indexer endpoints.
 pub struct ChainClient {
     endpoints: Vec<SocketAddr>,
-    /// `None` means plaintext h2c, which is correct only for a test or a
-    /// trusted local path. A deployed enclave always sets this.
-    tls: Option<Arc<IndexerTls>>,
+    /// The TLS client of each endpoint that has one. An endpoint absent here
+    /// speaks plaintext h2c, which is correct only for a test or a trusted
+    /// local path. A deployed enclave names every endpoint.
+    tls: HashMap<SocketAddr, Arc<IndexerTls>>,
 }
 
 impl ChainClient {
@@ -258,16 +260,50 @@ impl ChainClient {
         self.endpoints.len()
     }
 
+    /// Every endpoint verified against the one name in `tls`, or every one
+    /// plaintext.
     pub fn new(endpoints: Vec<SocketAddr>, tls: Option<IndexerTls>) -> Result<Self, BoxError> {
+        let tls = tls.map(Arc::new);
+        Self::build(endpoints.into_iter().map(|addr| (addr, tls.clone())))
+    }
+
+    /// Each endpoint with its own TLS client, or plaintext without one.
+    pub fn with_endpoints(
+        endpoints: Vec<(SocketAddr, Option<IndexerTls>)>,
+    ) -> Result<Self, BoxError> {
+        Self::build(
+            endpoints
+                .into_iter()
+                .map(|(addr, tls)| (addr, tls.map(Arc::new))),
+        )
+    }
+
+    fn build(
+        entries: impl Iterator<Item = (SocketAddr, Option<Arc<IndexerTls>>)>,
+    ) -> Result<Self, BoxError> {
+        let mut endpoints = Vec::new();
+        let mut tls: HashMap<SocketAddr, Arc<IndexerTls>> = HashMap::new();
+        for (addr, client) in entries {
+            // One address under two names (or with and without one) would leave
+            // it to the map which of them a call verifies.
+            if endpoints.contains(&addr)
+                && tls.get(&addr).map(|t| t.authority()) != client.as_ref().map(|t| t.authority())
+            {
+                return Err(
+                    format!("indexer {addr} is listed with two different TLS names").into(),
+                );
+            }
+            endpoints.push(addr);
+            if let Some(client) = client {
+                tls.insert(addr, client);
+            }
+        }
         if endpoints.is_empty() {
             // Refused at construction rather than at the first flush, when the
             // failure would coincide with transactions being at risk of expiry.
             return Err("at least one indexer endpoint is required".into());
         }
-        Ok(Self {
-            endpoints,
-            tls: tls.map(Arc::new),
-        })
+        Ok(Self { endpoints, tls })
     }
 
     /// Every endpoint's best-chain height, one per endpoint that answered. An
@@ -310,10 +346,16 @@ impl ChainClient {
         &self.endpoints
     }
 
-    /// The TLS client every call uses, for the TLS probe task. `None` on a
-    /// plaintext chain.
-    pub fn tls(&self) -> Option<&Arc<IndexerTls>> {
-        self.tls.as_ref()
+    /// The TLS client for calls to `addr`. `None` on a plaintext endpoint.
+    pub fn tls_for(&self, addr: SocketAddr) -> Option<&Arc<IndexerTls>> {
+        self.tls.get(&addr)
+    }
+
+    /// Whether every endpoint is verified over TLS.
+    pub fn all_tls(&self) -> bool {
+        self.endpoints
+            .iter()
+            .all(|addr| self.tls.contains_key(addr))
     }
 
     /// One endpoint's best-chain height.
@@ -559,7 +601,8 @@ impl ChainClient {
         // The :authority is the VERIFIED NAME, not the dialled address. Any
         // ingress in front of the indexer routes on it, so an address here
         // matches no host rule and answers 404 over a healthy connection.
-        let authority = match &self.tls {
+        let tls = self.tls_for(addr);
+        let authority = match tls {
             Some(tls) => tls.authority().to_owned(),
             None => addr.to_string(),
         };
@@ -576,7 +619,7 @@ impl ChainClient {
             .header("te", "trailers")
             .body(Full::new(frame(&message)))?;
 
-        match &self.tls {
+        match tls {
             Some(tls) => {
                 let stream = tls.connect(addr, stream).await?;
                 round_trip(stream, request, window).await
@@ -1189,6 +1232,27 @@ mod tests {
     #[test]
     fn empty_endpoint_list_is_refused_at_construction() {
         assert!(ChainClient::new(vec![], None).is_err());
+    }
+
+    #[test]
+    fn each_endpoint_keeps_its_own_tls_name() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let tls = |name| Some(IndexerTls::new(name).unwrap());
+        let chain = ChainClient::with_endpoints(vec![(a, tls("a.example")), (b, tls("b.example"))])
+            .unwrap();
+        assert_eq!(chain.tls_for(a).unwrap().authority(), "a.example");
+        assert_eq!(chain.tls_for(b).unwrap().authority(), "b.example");
+        assert!(chain.all_tls());
+
+        let mixed = ChainClient::with_endpoints(vec![(a, tls("a.example")), (b, None)]).unwrap();
+        assert!(mixed.tls_for(b).is_none());
+        assert!(!mixed.all_tls());
+
+        assert!(
+            ChainClient::with_endpoints(vec![(a, tls("a.example")), (a, tls("b.example"))])
+                .is_err()
+        );
     }
 
     #[test]

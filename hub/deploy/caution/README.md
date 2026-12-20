@@ -25,17 +25,17 @@ published.
 ## What differs from the shim deploy
 
 - **Egress goes to a set of indexer endpoints.** `--indexers` takes a
-  comma-separated list of literal `IPv4:port`. The assembler emits one `/32`
+  comma-separated list of literal `IPv4:port=name`. The assembler emits one `/32`
   egress block per endpoint. The hub publishes each batch member to each
   endpoint.
-- **The assembler refuses to run without `--indexer-tls`.** It names the certificate that each
-  endpoint must present. Without TLS, the enclave's parent host reads each
+- **The assembler refuses an entry without a name.** The name is what that
+  endpoint's certificate must carry. Without TLS, the enclave's parent host reads each
   batch in the clear just before it is public.
 - **Inbound is HTTP/1.1.** The shim sends a plain `POST` of the frame, so the
   manifest sets no `upstream_protocol`. Caddy's default HTTP/1.1 is correct.
   The hub's outbound hop to the indexers is gRPC.
 - **The hub resolves no names.** It dials each endpoint by literal IP and
-  verifies the certificate against `--indexer-tls`. Thus a poisoned DNS answer
+  verifies the certificate against the name in its entry. Thus a poisoned DNS answer
   has nothing to poison, and a hijacked address cannot present a valid
   certificate. The manifest opens egress to the parent DNS relay and to TCP
   443 at any address, because the in-enclave Caddy needs them for its
@@ -50,8 +50,7 @@ published.
 ```sh
 sh hub/deploy/caution/assemble-caution.sh \
   --name zero-indexer-hub-1 \
-  --indexers 203.0.113.10:443 \
-  --indexer-tls indexer.example.org \
+  --indexers 203.0.113.10:443=indexer.example.org \
   --network mainnet \
   --tls-domain hub.example.org \
   --app-source <public git URL of the assembled tree> \

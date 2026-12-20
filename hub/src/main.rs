@@ -41,8 +41,7 @@ async fn main() -> Result<(), BoxError> {
     // escape for a local run; the flag is measured into PCR0/PCR1, so a
     // deployment cannot use it quietly.
     config.check_indexer_tls()?;
-    let tls = config.indexer_tls()?;
-    let chain = Arc::new(ChainClient::new(config.indexers.clone(), tls)?);
+    let chain = Arc::new(ChainClient::with_endpoints(config.indexer_endpoints()?)?);
 
     // The expiry budget is asserted at startup, not trusted. A parameter change
     // that overspends it must fail here rather than be discovered in production
@@ -134,7 +133,8 @@ async fn main() -> Result<(), BoxError> {
     // one.
     let nym_address = server::NymAddress::unknown();
 
-    if chain.tls().is_some() {
+    // One plaintext hop is enough for the whole indexer leg to read as plaintext.
+    if chain.all_tls() {
         tokio::spawn(probe_indexer_tls(chain.clone(), nym_address.clone()));
     } else {
         nym_address.set_indexer_tls_plaintext();
@@ -253,16 +253,19 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
     use futures_util::future::join_all;
     use rand::Rng;
 
-    let Some(indexer_tls) = chain.tls() else {
-        return;
-    };
     // `None` until the first round, so the first round always logs. Holds each
     // address with its group, or `None` for a failed handshake; error text varies
     // between rounds, so it stays out of the comparison.
     let mut stored: Option<Vec<(std::net::SocketAddr, Option<rustls::NamedGroup>)>> = None;
     loop {
         let endpoints = chain.endpoints();
-        let results = join_all(endpoints.iter().map(|addr| indexer_tls.probe(*addr))).await;
+        // Only spawned when every endpoint has TLS, so none is skipped.
+        let results = join_all(
+            endpoints
+                .iter()
+                .filter_map(|addr| Some(chain.tls_for(*addr)?.probe(*addr))),
+        )
+        .await;
         let state = tls::pq_state(
             results
                 .iter()
@@ -285,29 +288,28 @@ async fn probe_indexer_tls(chain: Arc<ChainClient>, nym_address: server::NymAddr
             let dials = endpoints
                 .iter()
                 .zip(&results)
-                .map(|(addr, result)| match result {
-                    Ok(group) => format!("{addr} {group:?}"),
-                    Err(err) => format!("{addr} error: {err}"),
+                .map(|(addr, result)| {
+                    let name = chain.tls_for(*addr).map_or("", |tls| tls.authority());
+                    match result {
+                        Ok(group) => format!("{addr} ({name}) {group:?}"),
+                        Err(err) => format!("{addr} ({name}) error: {err}"),
+                    }
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
-            let server_name = indexer_tls.authority();
             match state {
                 Some(true) => tracing::info!(
                     hop = "hub to indexers",
-                    server_name,
                     dials,
                     "indexer TLS probe: every handshake used X25519MLKEM768"
                 ),
                 Some(false) => tracing::warn!(
                     hop = "hub to indexers",
-                    server_name,
                     dials,
                     "indexer TLS probe: an indexer chose a CLASSICAL key exchange group"
                 ),
                 None => tracing::warn!(
                     hop = "hub to indexers",
-                    server_name,
                     dials,
                     "indexer TLS probe: a handshake failed, so the group is unknown"
                 ),

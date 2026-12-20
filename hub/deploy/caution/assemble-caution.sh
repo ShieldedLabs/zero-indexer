@@ -16,7 +16,7 @@
 #
 # Usage:
 #   sh .../assemble-caution.sh --name <enclave> \
-#       --indexers <ip:port[,ip:port...]> --indexer-tls <indexer-cert-name> \
+#       --indexers <ip:port=cert-name[,ip:port=cert-name...]> \
 #       --network <mainnet|testnet|regtest> \
 #       --tls-domain <hub-domain> \
 #       [--app-source <public-git-url>] \
@@ -60,9 +60,10 @@
 #
 # Unlike the shim (one enclave fronts one indexer), the hub broadcasts through a
 # SET of endpoints, so --indexers takes a comma-separated list and one egress /32
-# is emitted per endpoint. All four arguments are required: a hub with the wrong
+# is emitted per endpoint. Each entry names the certificate its indexer must
+# present. All three arguments are required: a hub with the wrong
 # indexers broadcasts nowhere useful, a hub with no domain has no certificate for
-# the shim to verify, and a hub without --indexer-tls sends every batch in the
+# the shim to verify, and an indexer without a name gets every batch in the
 # clear past its own enclave boundary.
 
 set -eu
@@ -71,7 +72,6 @@ umask 022
 
 NAME=""
 INDEXERS=""
-INDEXER_TLS=""
 NETWORK=""
 TLS_DOMAIN=""
 APP_SOURCE=""
@@ -87,7 +87,6 @@ while [ $# -gt 0 ]; do
 	case "$1" in
 		--name)          NAME=$2; shift 2 ;;
 		--indexers)      INDEXERS=$2; shift 2 ;;
-		--indexer-tls)   INDEXER_TLS=$2; shift 2 ;;
 		--network)       NETWORK=$2; shift 2 ;;
 		--tls-domain)    TLS_DOMAIN=$2; shift 2 ;;
 		# The public git URL where this assembled repository is published.
@@ -124,7 +123,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$NAME" ] || { echo "error: --name is required (e.g. zero-indexer-hub-1)" >&2; exit 2; }
-[ -n "$INDEXERS" ] || { echo "error: --indexers is required (e.g. 1.2.3.4:8232,5.6.7.8:8232)" >&2; exit 2; }
+[ -n "$INDEXERS" ] || { echo "error: --indexers is required (e.g. 1.2.3.4:443=a.example.org,5.6.7.8:443=b.example.org)" >&2; exit 2; }
 [ -n "$TLS_DOMAIN" ] || { echo "error: --tls-domain is required (the name shims connect to)" >&2; exit 2; }
 
 # The hub refuses to start without it, inside an enclave with no console. Catch
@@ -133,15 +132,6 @@ case $NETWORK in
 	mainnet|testnet|regtest) ;;
 	*) echo "error: --network must be mainnet, testnet or regtest (the indexers' network)" >&2; exit 2 ;;
 esac
-
-# Without TLS the enclave's parent host reads every batch in the clear moments
-# before it is public, which removes most of the reason to run the hub in an
-# enclave at all. Required rather than warned about.
-[ -n "$INDEXER_TLS" ] || {
-	echo "error: --indexer-tls is required (the DNS name the indexer's cert carries)." >&2
-	echo "       Without it the hop is plaintext and the parent host reads every batch." >&2
-	exit 2
-}
 
 # Debug mode opens SSH on the parent host; without a key you hold, the console you
 # are turning on is one only someone else can read. Require the key as an explicit
@@ -227,8 +217,20 @@ IFS=,
 first=1
 for endpoint in $INDEXERS; do
 	IFS=$OLDIFS
-	NODE_IP=${endpoint%:*}
-	NODE_PORT=${endpoint##*:}
+	NODE_ADDR=${endpoint%%=*}
+	NODE_IP=${NODE_ADDR%:*}
+	NODE_PORT=${NODE_ADDR##*:}
+	# Without TLS the enclave's parent host reads every batch in the clear
+	# moments before it is public, so every entry needs a name. Checked here
+	# because the hub's own refusal happens inside an enclave with no console.
+	case $endpoint in
+		*=*) NODE_NAME=${endpoint#*=} ;;
+		*) NODE_NAME="" ;;
+	esac
+	echo "$NODE_NAME" | grep -qE '^[A-Za-z0-9.-]+$' || {
+		echo "error: --indexers entry '$endpoint' needs the name on its certificate: ip:port=name" >&2
+		exit 2
+	}
 	echo "$NODE_IP" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' || {
 		echo "error: --indexers entry '$endpoint' is not a literal IPv4 address and port." >&2
 		echo "       The hub dials IPs and resolves no names; a hostname will not resolve." >&2
@@ -351,7 +353,7 @@ if [ "$NYM" = true ]; then
 	fi
 
 	# WHAT STILL NEEDS DNS, and what does not. The indexers do not: ZIH_INDEXERS is
-	# a list of literal addresses and ZIH_INDEXER_TLS names what each certificate
+	# a list of literal addresses, each naming what its certificate
 	# must say, so the enclave dials IPs and authenticates a name. Nor do the shims,
 	# which reach this hub THROUGH its gateway over the mixnet and never by address.
 	# Two things do, and both are inside nym-sdk: the nym-api endpoints above are
@@ -500,7 +502,6 @@ awk -v egress="$EGRESS" -v nymenv="$NYM_ENV_FILE" -v sshkeys="$SSH_BLOCK" -v app
 sed \
 	-e "s|__ENCLAVE_NAME__|$NAME|g" \
 	-e "s|__INDEXERS__|$INDEXERS_ENV|g" \
-	-e "s|__INDEXER_TLS__|$INDEXER_TLS|g" \
 	-e "s|__NETWORK__|$NETWORK|g" \
 	-e "s|__HTTP_SUBMIT__|$HTTP_SUBMIT|g" \
 	-e "s|__TLS_DOMAIN__|$TLS_DOMAIN|g" \
@@ -533,7 +534,7 @@ cat > "$DEST/PROVENANCE" <<EOF
 zero-indexer-hub Caution enclave ('$NAME')
 source repo:     github.com/ShieldedLabs/zero-indexer
 serves:          $TLS_DOMAIN (TLS terminated in-enclave, ACME production)
-broadcasts via:  $INDEXERS_ENV verified as $INDEXER_TLS
+broadcasts via:  $INDEXERS_ENV
 network:         $NETWORK
 mixnet:          $([ "$NYM" = true ] && echo "ON (ZIH_NYM; egress:$NYM_EGRESS)" || echo "OFF (clearnet HTTP submit only)")
 app source:      $([ -n "$APP_SOURCE" ] && echo "$APP_SOURCE" || echo "none (not independently verifiable)")

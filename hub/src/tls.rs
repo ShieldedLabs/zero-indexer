@@ -10,8 +10,8 @@
 //! **Dial an address, verify a NAME.** Exactly the split the shim's `BackendTls`
 //! uses, and for the same reason: the hub resolves no names (the enclave's DNS
 //! relay rule is for Caddy's certificate). `ZIH_INDEXERS`
-//! therefore carries literal `IPv4:port` addresses, while `ZIH_INDEXER_TLS`
-//! names what the certificate must say. That combination is stronger than either half alone: a
+//! therefore carries literal `IPv4:port=name` entries: the address to dial and
+//! what its certificate must say. That combination is stronger than either half alone: a
 //! poisoned DNS answer has nothing to poison because no lookup happens, and a
 //! hijacked address cannot present a valid certificate for the name.
 //!
@@ -90,11 +90,9 @@ pub struct IndexerTls {
 }
 
 impl IndexerTls {
-    /// Verify every indexer against `sni_name` using the compiled-in WebPKI
-    /// roots.
-    ///
-    /// One name for all endpoints, because they are expected to sit behind one
-    /// ingress. If they ever need distinct names this becomes per-endpoint.
+    /// Verify an indexer against `sni_name` using the compiled-in WebPKI roots.
+    /// Each endpoint has its own, because indexers that different parties run
+    /// carry different names.
     pub fn new(sni_name: &str) -> Result<Self, BoxError> {
         let roots = RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),

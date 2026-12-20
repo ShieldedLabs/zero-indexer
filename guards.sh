@@ -290,7 +290,7 @@ done
 # procedure in AUDITING.md covers it. The first version compared the two IPs in
 # deploy.env.example only, while its two names matched and the deploy guides
 # taught one host for both (external report, @ouicate).
-env_val() { grep -E "^$1=" deploy.env.example | cut -d= -f2 | awk '{print $1}'; }
+env_val() { grep -E "^$1=" deploy.env.example | cut -d= -f2- | awk '{print $1}'; }
 # Every literal value that follows the flag in the docs. `<placeholder>` values
 # are dropped, and a flag named in prose is followed by a backtick, not a value.
 doc_vals() {
@@ -298,11 +298,11 @@ doc_vals() {
 		-not -path '*/node_modules/*' -exec cat {} + \
 		| grep -oE -- "$1[[:space:]]+[^[:space:]\`\\\\]+" | awk '{print $2}' | grep -v '<' || true
 }
-hosts() { tr ',' '\n' | sed 's/:[0-9]*$//' | tr '[:upper:]' '[:lower:]'; }
+hosts() { tr ',=' '\n\n' | sed 's/:[0-9]*$//' | tr '[:upper:]' '[:lower:]'; }
 backends=$( { env_val BACKEND; doc_vals --backend; env_val BACKEND_TLS; doc_vals --backend-tls; } \
 	| hosts | sort -u)
 shared=""
-for v in $( { env_val INDEXERS; doc_vals --indexers; env_val INDEXER_TLS; doc_vals --indexer-tls; } \
+for v in $( { env_val INDEXERS; doc_vals --indexers; } \
 	| hosts | sort -u); do
 	printf '%s\n' "$backends" | grep -qxF "$v" && shared="$shared $v"
 done

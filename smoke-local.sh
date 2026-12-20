@@ -100,7 +100,7 @@ wait_warm() {
 }
 
 echo "smoke-local: starting hub on 127.0.0.1:$HUB_PORT (logs in $LOG_DIR)"
-ZIH_LISTEN=127.0.0.1:$HUB_PORT ZIH_INDEXERS=$INDEXER ZIH_INDEXER_TLS=$INDEXER_TLS ZIH_NETWORK=$NETWORK ZIH_NYM=true \
+ZIH_LISTEN=127.0.0.1:$HUB_PORT ZIH_INDEXERS=$INDEXER=$INDEXER_TLS ZIH_NETWORK=$NETWORK ZIH_NYM=true \
 RUST_LOG="${RUST_LOG:-warn},zero_indexer_hub::batcher=info" "$HUB_BIN" >"$LOG_DIR/hub.log" 2>&1 &
 hub_pid=$!
 wait_connected "http://127.0.0.1:$HUB_PORT" hub || exit 1
