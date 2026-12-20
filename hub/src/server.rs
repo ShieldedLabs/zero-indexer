@@ -733,6 +733,64 @@ async fn handle(
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
     queries: std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<Response<Reply>, Infallible> {
+    let mut held = None;
+    let response = route(req, hub, options, lookups, queries, &mut held).await?;
+    let (parts, body) = response.into_parts();
+    let rest = match body.collect().await {
+        Ok(collected) => collected.to_bytes(),
+        Err(never) => match never {},
+    };
+    Ok(Response::from_parts(parts, Reply { rest, held }))
+}
+
+/// How much of a reply hyper takes at a time. Hyper asks for the next chunk
+/// only when its write buffer has room, so a slow reader holds at most about
+/// this much past the slot a reply releases.
+const REPLY_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A reply body, sent in [`REPLY_CHUNK_BYTES`] chunks, and the address-query
+/// slot it holds until hyper has taken its last chunk or dropped it.
+pub struct Reply {
+    rest: Bytes,
+    held: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+impl hyper::body::Body for Reply {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        if this.rest.is_empty() {
+            this.held = None;
+            return std::task::Poll::Ready(None);
+        }
+        let chunk = this.rest.split_to(this.rest.len().min(REPLY_CHUNK_BYTES));
+        std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.rest.is_empty()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.rest.len() as u64)
+    }
+}
+
+/// [`handle`]'s routing. An address query puts its slot in `held`, for the
+/// reply body to keep.
+async fn route(
+    req: Request<Incoming>,
+    hub: Hub,
+    options: ServeOptions,
+    lookups: std::sync::Arc<tokio::sync::Semaphore>,
+    queries: std::sync::Arc<tokio::sync::Semaphore>,
+    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // Cloned up front: the handlers below consume `req`, so the method cannot
     // be borrowed from it at the same time. `Method` is cheap to clone.
@@ -771,7 +829,7 @@ async fn handle(
             Method::POST => {
                 let name = path[QUERY_PATH_PREFIX.len()..].to_owned();
                 if AddressQuery::knows(&name) {
-                    address_query(req, hub, &name, &queries).await
+                    address_query(req, hub, &name, &queries, held).await
                 } else {
                     Ok(text(StatusCode::NOT_FOUND, "unknown path"))
                 }
@@ -875,12 +933,14 @@ fn found(tx_bytes: &[u8], height: u64) -> Response<Full<Bytes>> {
 /// indexer's error message can echo the address.
 ///
 /// The query slot is taken after the body is read and decoded, so a stalled
-/// or undecodable body holds none.
+/// or undecodable body holds none, and goes into `held` for the reply body to
+/// keep until it is sent.
 async fn address_query(
     req: Request<Incoming>,
     hub: Hub,
     method: &str,
-    queries: &tokio::sync::Semaphore,
+    queries: &Arc<tokio::sync::Semaphore>,
+    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let read = Limited::new(req.into_body(), MAX_QUERY_BYTES).collect();
     let collected = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
@@ -898,7 +958,7 @@ async fn address_query(
         Some(Err(_)) => return Ok(text(StatusCode::BAD_REQUEST, "query does not decode")),
         None => return Ok(text(StatusCode::NOT_FOUND, "unknown path")),
     };
-    let Ok(_permit) = queries.try_acquire() else {
+    let Ok(permit) = queries.clone().try_acquire_owned() else {
         tracing::warn!(
             limit = MAX_CONCURRENT_HTTP_QUERIES,
             "address query refused: every query slot is held"
@@ -908,6 +968,7 @@ async fn address_query(
             "too many address queries in flight",
         ));
     };
+    *held = Some(permit);
 
     match hub.chain.address_query(&query).await {
         Ok(AddressAnswer::Messages(body)) => {
@@ -1053,6 +1114,22 @@ mod tests {
     use crate::batcher::TipGuard;
     use crate::chain::HeightNullifiers;
     use crate::spent::ChainNullifiers;
+
+    #[tokio::test]
+    async fn a_reply_holds_its_slot_until_its_last_chunk_is_taken() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let mut reply = Reply {
+            rest: Bytes::from(vec![0u8; 3 * REPLY_CHUNK_BYTES]),
+            held: Some(slots.clone().try_acquire_owned().unwrap()),
+        };
+        for _ in 0..3 {
+            let frame = reply.frame().await.unwrap().unwrap();
+            assert_eq!(frame.into_data().unwrap().len(), REPLY_CHUNK_BYTES);
+            assert_eq!(slots.available_permits(), 0);
+        }
+        assert!(reply.frame().await.is_none());
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[test]
     fn the_indexer_tls_probe_group_holds_the_latest_round() {
