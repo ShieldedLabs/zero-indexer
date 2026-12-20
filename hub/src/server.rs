@@ -584,6 +584,26 @@ impl Hub {
 /// the condition to clear -- that happens when connections close.
 const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// The longest an inbound connection stays open: a body read
+/// ([`BODY_READ_TIMEOUT`], 30 s), an address query's indexer budget (12 s), and
+/// about 48 s to send a 4 MiB reply. Past it the connection is dropped, which
+/// closes the socket and frees its reply and the query slot the reply holds, so
+/// a client that stops reading cannot keep a slot. It also ends a keep-alive
+/// connection that would re-arm `header_read_timeout` forever.
+const CONNECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Serve one connection until it ends or `deadline` passes.
+async fn serve_until<E: std::fmt::Display>(
+    deadline: std::time::Duration,
+    conn: impl std::future::Future<Output = Result<(), E>>,
+) {
+    match tokio::time::timeout(deadline, conn).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => tracing::debug!(%err, "connection closed with error"),
+        Err(_) => tracing::debug!("connection closed at its deadline"),
+    }
+}
+
 /// How many inbound connections may be open at once.
 ///
 /// Each connection holds a task and a descriptor for its whole life, and
@@ -687,7 +707,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
             // error) when no timer is installed, so without this line a client
             // that opens a connection and never sends headers holds a task and a
             // descriptor forever, and enough of them reach the EMFILE arm above.
-            if let Err(err) = http1::Builder::new()
+            let conn = http1::Builder::new()
                 .timer(TokioTimer::new())
                 .serve_connection(
                     io,
@@ -700,11 +720,8 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
                             queries.clone(),
                         )
                     }),
-                )
-                .await
-            {
-                tracing::debug!(%err, "connection closed with error");
-            }
+                );
+            serve_until(CONNECTION_DEADLINE, conn).await;
         });
     }
 }
@@ -1114,6 +1131,18 @@ mod tests {
     use crate::batcher::TipGuard;
     use crate::chain::HeightNullifiers;
     use crate::spent::ChainNullifiers;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_that_never_ends_frees_its_slot_at_the_deadline() {
+        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = slots.clone().try_acquire_owned().unwrap();
+        let stalled = async move {
+            let _held = permit;
+            std::future::pending::<Result<(), std::io::Error>>().await
+        };
+        serve_until(CONNECTION_DEADLINE, stalled).await;
+        assert_eq!(slots.available_permits(), 1);
+    }
 
     #[tokio::test]
     async fn a_reply_holds_its_slot_until_its_last_chunk_is_taken() {
