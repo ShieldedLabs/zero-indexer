@@ -641,11 +641,11 @@ impl ChainClient {
             for addr in &self.endpoints {
                 let reply = match query {
                     AddressQuery::TaddressTxids(filter) => self
-                        .call(*addr, GET_TADDRESS_TXIDS, filter.clone())
+                        .call_streaming(*addr, GET_TADDRESS_TXIDS, filter.clone())
                         .await
                         .and_then(checked::<RawTransaction>(false)),
                     AddressQuery::TaddressTransactions(filter) => self
-                        .call(*addr, GET_TADDRESS_TRANSACTIONS, filter.clone())
+                        .call_streaming(*addr, GET_TADDRESS_TRANSACTIONS, filter.clone())
                         .await
                         .and_then(checked::<RawTransaction>(false)),
                     AddressQuery::TaddressBalance(list) => self
@@ -657,7 +657,7 @@ impl ChainClient {
                         .await
                         .and_then(checked::<GetAddressUtxosReplyList>(true)),
                     AddressQuery::AddressUtxosStream(arg) => self
-                        .call(*addr, GET_ADDRESS_UTXOS_STREAM, arg.clone())
+                        .call_streaming(*addr, GET_ADDRESS_UTXOS_STREAM, arg.clone())
                         .await
                         .and_then(checked::<GetAddressUtxosReply>(false)),
                 };
@@ -698,13 +698,34 @@ impl ChainClient {
         unframe(&self.call(addr, path, message).await?)
     }
 
-    /// One gRPC call, unary or server-streaming, returning the response body
-    /// with its frames still on.
+    /// One gRPC call, returning the response body with its frames still on. A
+    /// reply with no `grpc-status` counts as OK.
     async fn call<Req: Message>(
         &self,
         addr: SocketAddr,
         path: &str,
         message: Req,
+    ) -> Result<Bytes, BoxError> {
+        self.call_with(addr, path, message, false).await
+    }
+
+    /// One server-streaming call. Its reply must end with a `grpc-status`:
+    /// without one, a stream cut short would read as a complete answer.
+    async fn call_streaming<Req: Message>(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        message: Req,
+    ) -> Result<Bytes, BoxError> {
+        self.call_with(addr, path, message, true).await
+    }
+
+    async fn call_with<Req: Message>(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        message: Req,
+        require_status: bool,
     ) -> Result<Bytes, BoxError> {
         // ONE deadline over the whole call -- connect, TLS handshake, h2
         // handshake, request, and body -- not a timer on the connect alone.
@@ -718,11 +739,14 @@ impl ChainClient {
         // requeue-on-transport-failure change: a hung flush never returns, so
         // nothing requeues either. The whole call now fails closed inside the
         // budget, which is what "per-call budget" was always meant to mean.
-        tokio::time::timeout(RPC_TIMEOUT, self.call_inner(addr, path, message))
-            .await
-            .map_err(|_| -> BoxError {
-                format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into()
-            })?
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.call_inner(addr, path, message, require_status),
+        )
+        .await
+        .map_err(|_| -> BoxError {
+            format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into()
+        })?
     }
 
     /// The body of [`Self::call`], without the deadline; kept separate so the
@@ -732,6 +756,7 @@ impl ChainClient {
         addr: SocketAddr,
         path: &str,
         message: Req,
+        require_status: bool,
     ) -> Result<Bytes, BoxError> {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
@@ -762,9 +787,9 @@ impl ChainClient {
         match &self.tls {
             Some(tls) => {
                 let stream = tls.connect(addr, stream).await?;
-                round_trip(stream, request, window).await
+                round_trip(stream, request, window, require_status).await
             }
-            None => round_trip(stream, request, window).await,
+            None => round_trip(stream, request, window, require_status).await,
         }
     }
 }
@@ -777,6 +802,7 @@ async fn round_trip<IO>(
     stream: IO,
     request: hyper::Request<Full<Bytes>>,
     window: u32,
+    require_status: bool,
 ) -> Result<Bytes, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -853,6 +879,7 @@ where
         .map(|value| percent_decode_str(&value).decode_utf8_lossy().into_owned());
 
     match status.as_deref() {
+        None if require_status => Err("a streaming reply ended without a grpc-status".into()),
         // Absent is tolerated: some servers omit it on a successful unary reply.
         None | Some("0") => Ok(body),
         // Typed so a lookup can distinguish NOT_FOUND from a transport fault. The

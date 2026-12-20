@@ -772,27 +772,34 @@ fn decode_tx_filter(headers: &HeaderMap, frame: &[u8]) -> Result<TxFilter, &'sta
 }
 
 /// The one message of a unary or server-streaming request body. See
-/// [`request_messages`].
+/// [`for_each_message`].
 fn single_message<'a>(headers: &HeaderMap, body: &'a [u8]) -> Result<&'a [u8], &'static str> {
-    match request_messages(headers, body)?[..] {
-        [message] => Ok(message),
+    let mut first = None;
+    let count = for_each_message(headers, body, |message| {
+        first.get_or_insert(message);
+        Ok(())
+    })?;
+    match (count, first) {
+        (1, Some(message)) => Ok(message),
         _ => Err("request is not a single identity-coded frame"),
     }
 }
 
-/// The messages of a request body, in order. Identity encoding only: a
-/// `grpc-encoding` other than `identity` or a frame with its compression flag
-/// set is refused, and so is a length prefix that overruns the body.
-fn request_messages<'a>(
+/// Hand each message of a gRPC body to `each`, in order, and return how many
+/// there were. Identity encoding only: a `grpc-encoding` other than `identity`
+/// or a frame with its compression flag set is refused, and so is a length
+/// prefix that overruns the body.
+fn for_each_message<'a>(
     headers: &HeaderMap,
     mut body: &'a [u8],
-) -> Result<Vec<&'a [u8]>, &'static str> {
+    mut each: impl FnMut(&'a [u8]) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
     if let Some(encoding) = headers.get("grpc-encoding") {
         if encoding.as_bytes() != b"identity" {
             return Err("a compressed request is not supported");
         }
     }
-    let mut messages = Vec::new();
+    let mut count = 0;
     while !body.is_empty() {
         if body.len() < GRPC_PREFIX_LEN || body[0] != 0 {
             return Err("request is not a single identity-coded frame");
@@ -802,10 +809,11 @@ fn request_messages<'a>(
             .checked_add(declared)
             .filter(|end| *end <= body.len())
             .ok_or("request frame length does not match its body")?;
-        messages.push(&body[GRPC_PREFIX_LEN..end]);
+        each(&body[GRPC_PREFIX_LEN..end])?;
+        count += 1;
         body = &body[end..];
     }
-    Ok(messages)
+    Ok(count)
 }
 
 /// The six transparent-address methods. With a hub configured, each is
@@ -968,11 +976,12 @@ fn hub_request(
             .map_err(|_| UNDECODABLE)?
             .encode_to_vec(),
         AddressMethod::TaddressBalanceStream => {
-            let addresses = request_messages(headers, body)?
-                .into_iter()
-                .map(|message| Address::decode(message).map(|address| address.address))
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|_| UNDECODABLE)?;
+            let mut addresses = Vec::new();
+            for_each_message(headers, body, |message| {
+                let address = Address::decode(message).map_err(|_| UNDECODABLE)?;
+                addresses.push(address.address);
+                Ok(())
+            })?;
             let list = AddressList { addresses }.encode_to_vec();
             return Ok((AddressMethod::TaddressBalance, list));
         }
@@ -986,28 +995,39 @@ fn hub_request(
 }
 
 /// Whether the hub's reply `messages` fit `method`: each decodes as the
-/// method's reply type, and a unary method has exactly one.
+/// method's reply type, and a unary method has exactly one. Each message is
+/// decoded and dropped in turn, so a reply of many small frames holds one.
 fn check_reply(method: AddressMethod, messages: &[u8]) -> Result<(), &'static str> {
-    let messages = request_messages(&HeaderMap::new(), messages)?;
-    let decodes = match method {
-        AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => messages
-            .iter()
-            .all(|message| RawTransaction::decode(*message).is_ok()),
-        AddressMethod::TaddressBalance | AddressMethod::TaddressBalanceStream => {
-            messages.len() == 1 && Balance::decode(messages[0]).is_ok()
+    const NOT_THE_REPLY: &str = "the messages do not decode as the method's reply";
+    let unary = matches!(
+        method,
+        AddressMethod::TaddressBalance
+            | AddressMethod::TaddressBalanceStream
+            | AddressMethod::AddressUtxos
+    );
+    let mut seen = 0;
+    let count = for_each_message(&HeaderMap::new(), messages, |message| {
+        seen += 1;
+        let decodes = match method {
+            AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => {
+                RawTransaction::decode(message).is_ok()
+            }
+            AddressMethod::TaddressBalance | AddressMethod::TaddressBalanceStream => {
+                Balance::decode(message).is_ok()
+            }
+            AddressMethod::AddressUtxos => GetAddressUtxosReplyList::decode(message).is_ok(),
+            AddressMethod::AddressUtxosStream => GetAddressUtxosReply::decode(message).is_ok(),
+        };
+        if decodes && !(unary && seen > 1) {
+            Ok(())
+        } else {
+            Err(NOT_THE_REPLY)
         }
-        AddressMethod::AddressUtxos => {
-            messages.len() == 1 && GetAddressUtxosReplyList::decode(messages[0]).is_ok()
-        }
-        AddressMethod::AddressUtxosStream => messages
-            .iter()
-            .all(|message| GetAddressUtxosReply::decode(*message).is_ok()),
-    };
-    if decodes {
-        Ok(())
-    } else {
-        Err("the messages do not decode as the method's reply")
+    })?;
+    if unary && count != 1 {
+        return Err(NOT_THE_REPLY);
     }
+    Ok(())
 }
 
 /// Whether the transaction the hub returned is actually the one that was queried
@@ -1582,6 +1602,15 @@ mod tests {
         let (inspection, _) = inspect(&HeaderMap::new(), &trailing);
         assert!(matches!(inspection, Inspection::Failsafe { .. }));
         assert!(inspection.treat_as_migration());
+    }
+
+    #[test]
+    fn a_reply_of_many_empty_frames_is_checked_one_frame_at_a_time() {
+        let empty_frame = [0u8; GRPC_PREFIX_LEN];
+        let many = empty_frame.repeat(100_000);
+        assert!(check_reply(AddressMethod::AddressUtxosStream, &many).is_ok());
+        assert!(check_reply(AddressMethod::TaddressBalance, &empty_frame).is_ok());
+        assert!(check_reply(AddressMethod::TaddressBalance, &empty_frame.repeat(2)).is_err());
     }
 
     #[test]

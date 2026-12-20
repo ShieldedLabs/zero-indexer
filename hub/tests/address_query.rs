@@ -61,6 +61,14 @@ impl Answer {
             status,
         }
     }
+
+    /// These messages and no `grpc-status` at all.
+    fn no_status(messages: Vec<Vec<u8>>) -> Self {
+        Self {
+            messages,
+            status: "",
+        }
+    }
 }
 
 /// Every request the mock received: its gRPC path and its message, unframed.
@@ -110,7 +118,9 @@ fn framed(messages: &[Vec<u8>]) -> Vec<u8> {
 
 fn grpc_reply(answer: &Answer) -> Response<BoxBody<Bytes, Infallible>> {
     let mut trailers = HeaderMap::new();
-    trailers.insert("grpc-status", answer.status.parse().unwrap());
+    if !answer.status.is_empty() {
+        trailers.insert("grpc-status", answer.status.parse().unwrap());
+    }
     Response::builder()
         .status(200)
         .header("content-type", "application/grpc")
@@ -412,6 +422,26 @@ async fn the_query_paths_are_closed_with_the_clearnet_hop() {
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stream_without_a_grpc_status_is_502_and_a_unary_reply_is_not() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let indexer = spawn_indexer(Answer::no_status(vec![raw_tx(1, 7)]), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+    let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+
+    let balance = Balance { value_zat: 5 }.encode_to_vec();
+    let indexer = spawn_indexer(Answer::no_status(vec![balance]), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+    let list = AddressList {
+        addresses: vec![ADDRESS.to_owned()],
+    }
+    .encode_to_vec();
+    let reply = query(&hub, "GetTaddressBalance", list).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.grpc_status, Some(0));
 }
 
 #[tokio::test]
