@@ -126,6 +126,44 @@ jobs:
           TLC_HEAP: 4g
           TLC_TIMEOUT: '900'
 
+  # The shim against the protocol specification: quint-connect replays traces
+  # of spec/quint/protocol.qnt against the real shim (shim/tests/mbt_shim.rs).
+  # A fresh seed each run, printed first; a failure prints the trace and the
+  # command that reproduces it. 25 traces of 40 steps for each of the eight
+  # configuration and step-relation pairs. About 20 s once the test is built.
+  spec-mbt-shim:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 30
+    # Same reasoning as `spec-protocol`: it runs code fetched at run time.
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As in `spec-protocol`.
+      - name: Quint toolchain
+        run: |
+          npm install --prefix "$HOME/.quint-cli" --no-save --ignore-scripts --no-audit --no-fund \
+            "@informalsystems/quint@$QUINT_VERSION"
+          dir=$HOME/.quint/rust-evaluator-$QUINT_EVALUATOR_VERSION
+          mkdir -p "$dir"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/evaluator.tar.gz" \
+            "https://github.com/quint-co/quint/releases/download/evaluator/$QUINT_EVALUATOR_VERSION/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+          echo "$QUINT_EVALUATOR_SHA256  $RUNNER_TEMP/evaluator.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/evaluator.tar.gz" -C "$dir"
+          echo "$HOME/.quint-cli/node_modules/.bin" >> "$GITHUB_PATH"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: shim
+      - name: Shim model-based test
+        working-directory: shim
+        run: cargo test --locked --test mbt_shim -- --ignored --nocapture
+        env:
+          MBT_TRACES: '25'
+          MBT_STEPS: '40'
+
   # Formatting drift, on the cheap runner and without waiting for a compile.
   # `hub`, `shim` and `wire` are separate workspaces, so each gets its own step.
   fmt:
