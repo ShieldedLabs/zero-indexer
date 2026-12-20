@@ -216,9 +216,12 @@ fn balance() -> Vec<u8> {
     Balance { value_zat: 50_000 }.encode_to_vec()
 }
 
-/// One case per method: the wallet's framed body, the hub method and body the
-/// shim must send, and the hub's reply messages.
-fn cases() -> Vec<(&'static str, Bytes, &'static str, Vec<u8>, Vec<Vec<u8>>)> {
+/// The wallet's method and framed body, the hub method and body the shim must
+/// send, and the hub's reply messages.
+type Case = (&'static str, Bytes, &'static str, Vec<u8>, Vec<Vec<u8>>);
+
+/// One case per method.
+fn cases() -> Vec<Case> {
     let streamed_addresses = framed(&[
         Address {
             address: ADDRESS.to_owned(),

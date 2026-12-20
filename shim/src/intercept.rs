@@ -615,7 +615,7 @@ pub(crate) async fn get_transaction(
         ..
     } = match buffer_request(body, MAX_TX_FILTER_BYTES, &budget, "GetTransaction").await {
         Ok(buffered) => buffered,
-        Err(refusal) => return Ok(refusal),
+        Err(refusal) => return Ok(*refusal),
     };
 
     let filter = match decode_tx_filter(&parts.headers, &frame) {
@@ -729,18 +729,18 @@ async fn buffer_request(
     cap: usize,
     budget: &BodyBudget,
     method: &str,
-) -> Result<Buffered, Response<ProxyBody>> {
+) -> Result<Buffered, Box<Response<ProxyBody>>> {
     match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(body, cap, budget)).await {
         Ok(Ok(buffered)) => Ok(buffered),
-        Ok(Err(ReadFailure::BudgetSpent)) => Err(budget_spent()),
-        Ok(Err(_)) => Err(grpc_error(
+        Ok(Err(ReadFailure::BudgetSpent)) => Err(Box::new(budget_spent())),
+        Ok(Err(_)) => Err(Box::new(grpc_error(
             GRPC_CANCELLED,
             &format!("zero-indexer-shim: {method} body could not be read"),
-        )),
-        Err(_) => Err(grpc_error(
+        ))),
+        Err(_) => Err(Box::new(grpc_error(
             GRPC_DEADLINE_EXCEEDED,
             &format!("zero-indexer-shim: {method} body read timed out"),
-        )),
+        ))),
     }
 }
 
@@ -866,7 +866,7 @@ pub(crate) async fn address_query(
         ..
     } = match buffer_request(body, MAX_ADDRESS_QUERY_BYTES, &budget, name).await {
         Ok(buffered) => buffered,
-        Err(refusal) => return Ok(refusal),
+        Err(refusal) => return Ok(*refusal),
     };
 
     let (hub_method, request) = match hub_request(method, &parts.headers, &frame) {
