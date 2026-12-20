@@ -349,8 +349,15 @@ jobs:
   # panic or overflow for any clock value. The saturation sweep: flush_at,
   # survives_flush_at and the hold check agree with u64 sums except at the one
   # u32::MAX input each harness states, and the nullifier views' chunk and
-  # currency checks agree with wide arithmetic. Harnesses that build a HashMap
-  # stub RandomState::new, which needs `-Z stubbing`. The wire crate's harnesses
+  # currency checks agree with wide arithmetic. The admission screen
+  # (`Inner::screen`, about 160-240 s): a held payload hash or bundle key is a
+  # duplicate, a burned key and a second spend of a held note are rejected,
+  # and every other candidate is admitted. Under Kani the queue's maps are
+  # fixed-slot stand-ins (`slots` in queue.rs). Harnesses that name the
+  # RandomState stub need `-Z stubbing`. A `[u8; 32]` comparison is CBMC's
+  # 32-step `memcmp` loop: `--unwindset memcmp.0:33` bounds that loop alone
+  # (it needs `-Z unstable-options`), so the queue harnesses keep a small
+  # bound for every other loop. The wire crate's harnesses
   # (AckV1 / LookupV1 / decode_submit / decode_lookup_reply) run in `kani-wire`
   # on a 16-vcpu runner: a single FRAME_BYTES harness peaks the solver hard
   # enough that the shared 8-vcpu job killed CBMC with "No exit code?". It runs
@@ -403,7 +410,7 @@ jobs:
 
       - name: Kani proofs
         working-directory: hub
-        run: cargo kani --lib -Z stubbing
+        run: cargo kani --lib -Z stubbing -Z unstable-options --cbmc-args --unwindset memcmp.0:33
 
       # The shim needs no LFS objects and no stubs. Wire harnesses are in
       # `kani-wire` (16-vcpu): see that job's comment.

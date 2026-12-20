@@ -177,6 +177,41 @@ pub struct Inspected {
     pending: Option<Pending>,
 }
 
+/// A candidate with no transaction behind it, for the queue's Kani harnesses
+/// (`queue::kani_proofs`). [`Inspected::needs_proof`] is `pending.is_some()`,
+/// so a `Pending` with no bundle in it sets it, and no Orchard or Sapling
+/// bundle is built. The other fields are public: a harness sets them on the
+/// value returned. No harness calls [`Inspected::verify`] on it.
+#[cfg(kani)]
+impl Inspected {
+    pub(crate) fn for_kani(lane: Lane, needs_proof: bool) -> Self {
+        Self {
+            txid: None,
+            expiry: None,
+            lane,
+            bundle_keys: Vec::new(),
+            orchard_nullifiers: Vec::new(),
+            ironwood_nullifiers: Vec::new(),
+            sapling_nullifiers: Vec::new(),
+            spends: Vec::new(),
+            transparent_outputs: 0,
+            shielded_cost: 0,
+            underpaid: false,
+            breaks_v7_rules: false,
+            pays_into_sapling: false,
+            pending: if needs_proof {
+                Some(Pending {
+                    orchard: None,
+                    ironwood: None,
+                    sapling: None,
+                })
+            } else {
+                None
+            },
+        }
+    }
+}
+
 impl Inspected {
     /// Whether [`Self::verify`] has work to do.
     pub fn needs_proof(&self) -> bool {

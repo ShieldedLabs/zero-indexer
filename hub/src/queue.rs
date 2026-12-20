@@ -76,9 +76,12 @@
 // event, not a crash.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::VecDeque;
+#[cfg(not(kani))]
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
+#[cfg(not(kani))]
 use hashlink::LinkedHashMap;
 use rand::seq::SliceRandom;
 use sha2::{Digest, Sha256};
@@ -331,15 +334,266 @@ struct InFlight {
     txid: Option<String>,
 }
 
+/// A map keyed by a payload hash, a bundle key or a nullifier. Under Kani it
+/// is [`slots::Map`]: the probe loop of `std`'s `HashMap` has no bound a
+/// harness can give it, so a lookup of a symbolic key does not finish.
+#[cfg(not(kani))]
+type KeyMap<V> = HashMap<[u8; 32], V>;
+#[cfg(kani)]
+type KeyMap<V> = slots::Map<V>;
+#[cfg(not(kani))]
+type KeySet = HashSet<[u8; 32]>;
+#[cfg(kani)]
+type KeySet = slots::Set;
+
+/// The Kani stand-ins for [`KeyMap`] and [`KeySet`]: a fixed array of
+/// [`slots::SLOTS`] slots, searched in order by steps written out, with no
+/// loop for the solver to unroll. Each method
+/// has the meaning of the `HashMap` or `HashSet` method of the same name, and
+/// an insert into a full map panics, so a harness that outgrows the slots
+/// fails. Iteration order differs from `HashMap`'s, and nothing in this
+/// module depends on that order.
+#[cfg(kani)]
+mod slots {
+    /// As many keys as any harness holds in one map. A harness that needs
+    /// more fails on the panic in `insert`.
+    pub(super) const SLOTS: usize = 4;
+
+    pub(super) struct Map<V> {
+        slots: [Option<([u8; 32], V)>; SLOTS],
+    }
+
+    impl<V> Default for Map<V> {
+        fn default() -> Self {
+            Self {
+                slots: [const { None }; SLOTS],
+            }
+        }
+    }
+
+    impl<V> Map<V> {
+        pub(super) fn new() -> Self {
+            Self::default()
+        }
+
+        // No loops: each scan is its four steps written out. A loop would
+        // count against the harness's unwind bound, and the solver does not
+        // always see where one ends.
+        fn find(&self, at: impl Fn(&Option<([u8; 32], V)>) -> bool) -> Option<usize> {
+            if at(&self.slots[0]) {
+                Some(0)
+            } else if at(&self.slots[1]) {
+                Some(1)
+            } else if at(&self.slots[2]) {
+                Some(2)
+            } else if at(&self.slots[3]) {
+                Some(3)
+            } else {
+                None
+            }
+        }
+
+        fn slot(&self, key: &[u8; 32]) -> Option<usize> {
+            self.find(|slot| matches!(slot, Some((held, _)) if same(held, key)))
+        }
+
+        pub(super) fn contains_key(&self, key: &[u8; 32]) -> bool {
+            self.slot(key).is_some()
+        }
+
+        pub(super) fn get(&self, key: &[u8; 32]) -> Option<&V> {
+            let i = self.slot(key)?;
+            self.slots[i].as_ref().map(|(_, value)| value)
+        }
+
+        pub(super) fn get_mut(&mut self, key: &[u8; 32]) -> Option<&mut V> {
+            let i = self.slot(key)?;
+            self.slots[i].as_mut().map(|(_, value)| value)
+        }
+
+        pub(super) fn insert(&mut self, key: [u8; 32], value: V) -> Option<V> {
+            if let Some(i) = self.slot(&key) {
+                return self.slots[i].replace((key, value)).map(|(_, old)| old);
+            }
+            let Some(i) = self.find(Option::is_none) else {
+                panic!("a Kani map outgrew its slots");
+            };
+            self.slots[i] = Some((key, value));
+            None
+        }
+
+        pub(super) fn remove(&mut self, key: &[u8; 32]) -> Option<V> {
+            let i = self.slot(key)?;
+            self.slots[i].take().map(|(_, value)| value)
+        }
+
+        pub(super) fn len(&self) -> usize {
+            usize::from(self.slots[0].is_some())
+                + usize::from(self.slots[1].is_some())
+                + usize::from(self.slots[2].is_some())
+                + usize::from(self.slots[3].is_some())
+        }
+
+        pub(super) fn clear(&mut self) {
+            self.slots = [const { None }; SLOTS];
+        }
+
+        pub(super) fn iter(&self) -> Iter<'_, V> {
+            Iter { map: self, next: 0 }
+        }
+
+        pub(super) fn values(&self) -> Values<'_, V> {
+            Values(self.iter())
+        }
+
+        pub(super) fn values_mut(&mut self) -> impl Iterator<Item = &mut V> {
+            self.slots
+                .iter_mut()
+                .filter_map(|slot| slot.as_mut().map(|(_, value)| value))
+        }
+
+        /// Remove the first occupied slot. The `LinkedHashMap` this stands
+        /// in for removes the oldest key; no harness reaches the cap that
+        /// calls this.
+        pub(super) fn pop_front(&mut self) -> Option<([u8; 32], V)> {
+            let i = self.find(Option::is_some)?;
+            self.slots[i].take()
+        }
+
+        pub(super) fn drain(&mut self) -> Drain<V> {
+            Drain {
+                slots: std::mem::replace(&mut self.slots, [const { None }; SLOTS]),
+                next: 0,
+            }
+        }
+    }
+
+    // The scans above are written for four slots.
+    const _: () = assert!(SLOTS == 4);
+
+    /// `a == b`, byte by byte at constant indexes. `==` on `[u8; 32]` is
+    /// CBMC's `memcmp`, which reads through a byte pointer, and the solver
+    /// does not reduce those reads to constants for two keys it knows.
+    fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        macro_rules! each {
+            ($($i:literal)*) => { true $(& (a[$i] == b[$i]))* };
+        }
+        each!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+    }
+
+    /// The occupied slots in slot order. A named type with no drop glue, as
+    /// `HashMap`'s iterators have none: `Queue::contains_txid` returns a
+    /// `values()` call that borrows from a guard dropped at the end of the
+    /// same block.
+    pub(super) struct Iter<'a, V> {
+        map: &'a Map<V>,
+        next: usize,
+    }
+
+    impl<'a, V> Iter<'a, V> {
+        /// The next slot, occupied or not.
+        fn step(&mut self) -> Option<Option<(&'a [u8; 32], &'a V)>> {
+            let slot = self.map.slots.get(self.next)?;
+            self.next += 1;
+            Some(slot.as_ref().map(|(key, value)| (key, value)))
+        }
+    }
+
+    impl<'a, V> Iterator for Iter<'a, V> {
+        type Item = (&'a [u8; 32], &'a V);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            // Four steps written out: at most four slots remain.
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            self.step()?
+        }
+    }
+
+    pub(super) struct Values<'a, V>(Iter<'a, V>);
+
+    impl<'a, V> Iterator for Values<'a, V> {
+        type Item = &'a V;
+
+        fn next(&mut self) -> Option<&'a V> {
+            self.0.next().map(|(_, value)| value)
+        }
+    }
+
+    impl<'a, V> IntoIterator for &'a Map<V> {
+        type Item = (&'a [u8; 32], &'a V);
+        type IntoIter = Iter<'a, V>;
+
+        fn into_iter(self) -> Iter<'a, V> {
+            self.iter()
+        }
+    }
+
+    /// What [`Map::drain`] took, yielded in slot order.
+    pub(super) struct Drain<V> {
+        slots: [Option<([u8; 32], V)>; SLOTS],
+        next: usize,
+    }
+
+    impl<V> Drain<V> {
+        fn step(&mut self) -> Option<Option<([u8; 32], V)>> {
+            let slot = self.slots.get_mut(self.next)?;
+            self.next += 1;
+            Some(slot.take())
+        }
+    }
+
+    impl<V> Iterator for Drain<V> {
+        type Item = ([u8; 32], V);
+
+        fn next(&mut self) -> Option<Self::Item> {
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            if let Some(found) = self.step()? {
+                return Some(found);
+            }
+            self.step()?
+        }
+    }
+
+    #[derive(Default)]
+    pub(super) struct Set(Map<()>);
+
+    impl Set {
+        pub(super) fn contains(&self, key: &[u8; 32]) -> bool {
+            self.0.contains_key(key)
+        }
+
+        pub(super) fn insert(&mut self, key: [u8; 32]) -> bool {
+            self.0.insert(key, ()).is_none()
+        }
+
+        pub(super) fn remove(&mut self, key: &[u8; 32]) -> bool {
+            self.0.remove(key).is_some()
+        }
+    }
+}
+
 struct Inner {
-    entries: HashMap<[u8; 32], Entry>,
+    entries: KeyMap<Entry>,
     bytes: usize,
     /// Held entries per lane, indexed by [`lane_index`].
     lanes: [usize; 3],
     /// Bundle key to the payload hash of the entry that holds it.
-    bundle_keys: HashMap<[u8; 32], [u8; 32]>,
+    bundle_keys: KeyMap<[u8; 32]>,
     /// Nullifier to the payload hash of the verified entry that holds it.
-    nullifiers: HashMap<[u8; 32], [u8; 32]>,
+    nullifiers: KeyMap<[u8; 32]>,
     burned: Burned,
     /// Keys seen in a unanimous `Anchor`, with the observed height of that
     /// flush. A later unanimous `Anchor` burns when the tip is fresh and the
@@ -348,7 +602,7 @@ struct Inner {
     anchored: AnchorMarks,
     /// The batch of the flush that runs now, by payload hash. Filled in
     /// [`Queue::begin_flight`] and cleared when its [`FlightGuard`] drops.
-    in_flight: HashMap<[u8; 32], InFlight>,
+    in_flight: KeyMap<InFlight>,
     /// The tip the holdoff counts from. `None` until the cadence binds the
     /// queue and the tip is ready, or a flush starts.
     hold_from: Option<u32>,
@@ -388,6 +642,25 @@ fn is_leg_of(spends: &[OutPoint], parent_txid: &str, outputs: usize) -> bool {
 }
 
 impl Inner {
+    /// An empty queue's state, with the default schedule and budgets.
+    fn new() -> Self {
+        Self {
+            entries: KeyMap::new(),
+            bytes: 0,
+            lanes: [0; 3],
+            bundle_keys: KeyMap::new(),
+            nullifiers: KeyMap::new(),
+            burned: Burned::default(),
+            anchored: AnchorMarks::default(),
+            in_flight: KeyMap::new(),
+            hold_from: None,
+            hold_span: HOLDOFF_BLOCKS,
+            spent_boundary: None,
+            proven_budget: PROVEN_FLUSH_BUDGET,
+            unverified_budget: UNVERIFIED_FLUSH_BUDGET,
+        }
+    }
+
     fn insert(&mut self, mut entry: Entry) {
         // One leg per parent, in whatever order they arrive, so `has_child`
         // is read off the legs held now, never carried: a leg held before its
@@ -720,7 +993,7 @@ impl Inner {
 /// burn stores the payload hash.
 #[derive(Default)]
 struct Burned {
-    keys: HashSet<[u8; 32]>,
+    keys: KeySet,
     order: VecDeque<[u8; 32]>,
 }
 
@@ -745,8 +1018,16 @@ impl Burned {
 /// height it was first recorded at.
 #[derive(Default)]
 struct AnchorMarks {
-    height: LinkedHashMap<[u8; 32], u32>,
+    height: AnchorHeights,
 }
+
+/// Under Kani a [`slots::Map`]: building a `LinkedHashMap` seeds foldhash,
+/// and after that seeding Kani 0.68 reports a failed dealloc for the drop of
+/// any later `Vec::new()`. No harness reaches the anchor marks.
+#[cfg(not(kani))]
+type AnchorHeights = LinkedHashMap<[u8; 32], u32>;
+#[cfg(kani)]
+type AnchorHeights = slots::Map<u32>;
 
 impl AnchorMarks {
     fn height(&self, key: &[u8; 32]) -> Option<u32> {
@@ -834,21 +1115,7 @@ impl Queue {
 
     pub fn with_capacity(max_bytes: usize) -> Self {
         Self {
-            inner: Mutex::new(Inner {
-                entries: HashMap::new(),
-                bytes: 0,
-                lanes: [0; 3],
-                bundle_keys: HashMap::new(),
-                nullifiers: HashMap::new(),
-                burned: Burned::default(),
-                anchored: AnchorMarks::default(),
-                in_flight: HashMap::new(),
-                hold_from: None,
-                hold_span: HOLDOFF_BLOCKS,
-                spent_boundary: None,
-                proven_budget: PROVEN_FLUSH_BUDGET,
-                unverified_budget: UNVERIFIED_FLUSH_BUDGET,
-            }),
+            inner: Mutex::new(Inner::new()),
             max_bytes,
             draining: std::sync::atomic::AtomicBool::new(false),
             verify_slots: tokio::sync::Semaphore::new(VERIFY_SLOTS),
@@ -3517,5 +3784,285 @@ mod kani_proofs {
     #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
     fn flush_at_at_interval_one() {
         check_flush_at(1);
+    }
+
+    // The admission screen. Under Kani the queue's maps are `slots::Map`.
+    // The state is concrete and holds each kind of key once; the candidate
+    // is symbolic, and picks each of its keys from every value the state
+    // holds or has burned, plus one fresh value. The screen compares keys for
+    // equality only, so this reaches every relation between a candidate and
+    // a state: a renaming of keys maps another state's relations onto these.
+    // The harness compares the pool indexes it drew, never keys. A
+    // `[u8; 32]` comparison in the code is CBMC's `memcmp` loop, 32 steps;
+    // CI bounds that loop alone at 33 (`--unwindset memcmp.0:33`), so these
+    // harnesses keep a bound of 4: a list here holds at most three keys, a
+    // map at most three entries.
+
+    /// Payload hashes: three resident entries (the third keyless), two in
+    /// flight (the second burned), one burned and nowhere held, one fresh.
+    const PAYLOADS: [[u8; 32]; 7] = [
+        [1; 32], [2; 32], [3; 32], [4; 32], [5; 32], [6; 32], [7; 32],
+    ];
+    /// Bundle keys: two for each verified entry, in the order of
+    /// [`PAYLOADS`], then one burned and nowhere held, then one fresh.
+    const BUNDLE_KEYS: [[u8; 32]; 10] = [
+        [0x10; 32], [0x11; 32], [0x12; 32], [0x13; 32], [0x14; 32], [0x15; 32], [0x16; 32],
+        [0x17; 32], [0x18; 32], [0x19; 32],
+    ];
+    /// Nullifiers: two for each verified entry, in the order of
+    /// [`PAYLOADS`], then one fresh.
+    const NULLIFIERS: [[u8; 32]; 9] = [
+        [0x20; 32], [0x21; 32], [0x22; 32], [0x23; 32], [0x24; 32], [0x25; 32], [0x26; 32],
+        [0x27; 32], [0x28; 32],
+    ];
+
+    /// A symbolic index into a pool of `n` keys.
+    fn draw(n: usize) -> usize {
+        let i: usize = kani::any();
+        kani::assume(i < n);
+        i
+    }
+
+    /// An entry under `key`: verified, with two bundle keys and two
+    /// nullifiers, or keyless. Admission indexes the keys of a verified entry
+    /// alone.
+    fn entry(key: [u8; 32], keys: Option<([[u8; 32]; 2], [[u8; 32]; 2])>) -> Entry {
+        let (lane, bundle_keys, nullifiers) = match keys {
+            Some((bundle_keys, nullifiers)) => {
+                (Lane::Proven, bundle_keys.to_vec(), nullifiers.to_vec())
+            }
+            None => (Lane::Unverified, Vec::new(), Vec::new()),
+        };
+        Entry {
+            key,
+            txid: None,
+            expiry: None,
+            tx_bytes: Zeroizing::new(Vec::new()),
+            attempts: 0,
+            received_height: 0,
+            lane,
+            bundle_keys,
+            nullifiers,
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+        }
+    }
+
+    /// The `n`th verified entry's keys.
+    fn keys_of(n: usize) -> ([[u8; 32]; 2], [[u8; 32]; 2]) {
+        (
+            [BUNDLE_KEYS[2 * n], BUNDLE_KEYS[2 * n + 1]],
+            [NULLIFIERS[2 * n], NULLIFIERS[2 * n + 1]],
+        )
+    }
+
+    /// An empty burn set with room for the bound. A `VecDeque` that grows
+    /// from empty gives the solver its reallocation path, which costs it
+    /// minutes; a fixed capacity does not.
+    fn burn_set() -> Burned {
+        Burned {
+            keys: KeySet::default(),
+            order: VecDeque::with_capacity(slots::SLOTS),
+        }
+    }
+
+    /// The record `Queue::begin_flight` keeps for `entry`.
+    fn flight_of(entry: &Entry) -> InFlight {
+        InFlight {
+            cost: entry.shielded_cost,
+            lane: entry.lane,
+            bytes: entry.tx_bytes.len(),
+            bundle_keys: entry.bundle_keys.clone(),
+            nullifiers: entry.nullifiers.clone(),
+            txid: entry.txid.clone(),
+        }
+    }
+
+    /// The screen state. Resident: two verified entries and a keyless one.
+    /// In flight: a verified entry, and one a burn judged, so its bundle keys
+    /// are burned and its nullifiers released. Burned besides: a payload
+    /// hash and a bundle key that nothing holds.
+    fn screen_state(q: &mut Inner) {
+        q.burned = burn_set();
+        q.insert(entry(PAYLOADS[0], Some(keys_of(0))));
+        q.insert(entry(PAYLOADS[1], Some(keys_of(1))));
+        q.insert(entry(PAYLOADS[2], None));
+        let flying = entry(PAYLOADS[3], Some(keys_of(2)));
+        q.in_flight.insert(flying.key, flight_of(&flying));
+        let judged = entry(PAYLOADS[4], Some(keys_of(3)));
+        q.in_flight.insert(judged.key, flight_of(&judged));
+        q.release_notes(&judged.key);
+        // The burn set as `remember_burn` leaves it: no resident entry holds
+        // these keys, so it removes nothing.
+        q.burned.insert(BUNDLE_KEYS[6]);
+        q.burned.insert(BUNDLE_KEYS[7]);
+        q.burned.insert(PAYLOADS[5]);
+        q.burned.insert(BUNDLE_KEYS[8]);
+        std::mem::forget((flying, judged));
+    }
+
+    /// A candidate's draws: its payload hash, two bundle keys, and an
+    /// Orchard, an Ironwood and a Sapling nullifier, as pool indexes.
+    struct Draws {
+        key: usize,
+        bundle_keys: [usize; 2],
+        notes: [usize; 3],
+    }
+
+    /// A candidate: any payload hash, two bundle keys, and one nullifier of
+    /// each pool, in any lane, with or without proofs to verify. Two equal
+    /// keys stand for one. A candidate with no bundle key takes the screen's
+    /// path of one whose keys are fresh.
+    fn any_candidate() -> (Draws, [u8; 32], Inspected) {
+        let draws = Draws {
+            key: draw(PAYLOADS.len()),
+            bundle_keys: [draw(BUNDLE_KEYS.len()), draw(BUNDLE_KEYS.len())],
+            notes: [
+                draw(NULLIFIERS.len()),
+                draw(NULLIFIERS.len()),
+                draw(NULLIFIERS.len()),
+            ],
+        };
+        let lane = if kani::any() {
+            Lane::Proven
+        } else {
+            Lane::Unverified
+        };
+        let mut inspected = Inspected::for_kani(lane, kani::any());
+        inspected.bundle_keys = vec![
+            BUNDLE_KEYS[draws.bundle_keys[0]],
+            BUNDLE_KEYS[draws.bundle_keys[1]],
+        ];
+        inspected.orchard_nullifiers = vec![NULLIFIERS[draws.notes[0]]];
+        inspected.ironwood_nullifiers = vec![NULLIFIERS[draws.notes[1]]];
+        inspected.sapling_nullifiers = vec![NULLIFIERS[draws.notes[2]]];
+        let key = PAYLOADS[draws.key];
+        (draws, key, inspected)
+    }
+
+    /// One screen of a symbolic candidate against the screen state. A flush
+    /// budget, a byte budget and an expiry far from binding, so a refusal
+    /// here is one of the ones these harnesses prove.
+    fn screened() -> (
+        Draws,
+        Inspected,
+        Result<(Lane, Option<[u8; 32]>), Admission>,
+    ) {
+        let mut inner = Inner::new();
+        let q = &mut inner;
+        screen_state(q);
+        let (draws, key, inspected) = any_candidate();
+        let screened = q.screen(
+            &key,
+            &inspected,
+            0,
+            MAX_QUEUE_BYTES,
+            100,
+            crate::batcher::FLUSH_INTERVAL_BLOCKS,
+            crate::batcher::MINING_MARGIN,
+        );
+        // The queue's drop is not what these proofs are about.
+        std::mem::forget(inner);
+        (draws, inspected, screened)
+    }
+
+    /// What the screen's refusals read off a candidate, from its draws and
+    /// the layout of the pools: its payload hash resident (the first three);
+    /// it or a bundle key burned (the sixth payload hash; the seventh to
+    /// ninth bundle keys); a bundle key held, resident or in flight (the
+    /// first eight); a nullifier held, resident or unreleased in flight (the
+    /// first six).
+    struct Relations {
+        resident: bool,
+        burned: bool,
+        shares_bundle_key: bool,
+        shares_note: bool,
+    }
+
+    fn relations(d: &Draws) -> Relations {
+        let burned_key = |i: usize| (6..9).contains(&i);
+        let held_key = |i: usize| i < 8;
+        let held_note = |i: usize| i < 6;
+        Relations {
+            resident: d.key < 3,
+            burned: d.key == 5 || burned_key(d.bundle_keys[0]) || burned_key(d.bundle_keys[1]),
+            shares_bundle_key: held_key(d.bundle_keys[0]) || held_key(d.bundle_keys[1]),
+            shares_note: held_note(d.notes[0]) || held_note(d.notes[1]) || held_note(d.notes[2]),
+        }
+    }
+
+    /// The screen against every relation a candidate can have to the
+    /// state, with the budgets and the expiry far from binding:
+    ///
+    /// * The same payload hash resident, or an unburned bundle key held
+    ///   resident or in flight, is a `Duplicate`.
+    /// * A burned payload hash or bundle key is `Rejected`, unless the same
+    ///   payload hash is resident.
+    /// * A candidate with proofs to verify that spends a note a verified
+    ///   entry holds, resident or in flight and unreleased, is `Rejected`,
+    ///   unless a duplicate is found first.
+    /// * Every other candidate is admitted, and a candidate with nothing to
+    ///   verify is not checked for notes.
+    ///
+    /// One harness, not four: each would pay for the same symbolic screen.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(std::hash::RandomState::new, crate::kani_stubs::fixed_random_state)]
+    fn the_screen_refuses_by_what_a_candidate_shares() {
+        let (draws, inspected, screened) = screened();
+        let r = relations(&draws);
+        let proven = inspected.needs_proof();
+        if r.resident || (r.shares_bundle_key && !r.burned) {
+            assert!(
+                matches!(screened, Err(Admission::Duplicate { .. })),
+                "a held payload hash or bundle key is not a duplicate"
+            );
+        }
+        if r.burned && !r.resident {
+            assert!(
+                screened == Err(Admission::Refused(Refusal::Rejected)),
+                "a burned key is not rejected"
+            );
+        }
+        if proven && r.shares_note && !r.resident && !r.shares_bundle_key {
+            assert!(
+                screened == Err(Admission::Refused(Refusal::Rejected)),
+                "a second spend of a held note is not rejected"
+            );
+        }
+        let refused = r.resident || r.burned || r.shares_bundle_key || (proven && r.shares_note);
+        assert_eq!(
+            screened.is_ok(),
+            !refused,
+            "the screen admits other than exactly what no refusal reads"
+        );
+        kani::cover!(
+            proven && r.shares_note && !r.resident && !r.burned && !r.shares_bundle_key,
+            "a second spend is rejected for its note alone"
+        );
+        kani::cover!(
+            proven && draws.notes.iter().any(|&i| i == 6 || i == 7) && screened.is_ok(),
+            "a note a burn released is free again"
+        );
+        kani::cover!(
+            !proven && r.shares_note && screened.is_ok(),
+            "a candidate with nothing to verify is not checked for notes"
+        );
+        kani::cover!(
+            r.shares_bundle_key
+                && !r.resident
+                && !r.burned
+                && draws.bundle_keys.iter().any(|&i| i == 4 || i == 5),
+            "a re-signing of a proof in flight collapses"
+        );
+        kani::cover!(r.burned && draws.key != 5, "a burned bundle key alone");
+        kani::cover!(
+            proven && screened.is_ok(),
+            "a verified candidate is admitted"
+        );
+        // Nor are the candidate's drop and the answer's.
+        std::mem::forget((inspected, screened));
     }
 }
