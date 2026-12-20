@@ -888,7 +888,7 @@ pub(crate) async fn address_query(
             status: 0,
             messages,
         }) => match check_reply(method, &messages) {
-            Ok(()) => Ok(grpc_messages(messages)),
+            Ok(()) => Ok(charged_reply(messages, &budget)),
             Err(reason) => {
                 tracing::warn!(
                     target: "zis::classify",
@@ -1039,16 +1039,27 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     framed.push(0);
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
     framed.extend_from_slice(message);
-    grpc_messages(Bytes::from(framed))
+    grpc_messages(Bytes::from(framed), Charge::default())
+}
+
+/// The hub's address-query reply, charged to `budget` until the response is
+/// dropped, or the budget refusal. A wallet can hold a reply unread long after
+/// the hub has answered.
+fn charged_reply(messages: Bytes, budget: &BodyBudget) -> Response<ProxyBody> {
+    let mut charge = Charge::default();
+    match charge.add(budget, messages.len()) {
+        Ok(()) => grpc_messages(messages, charge),
+        Err(BudgetSpent) => budget_spent(),
+    }
 }
 
 /// A gRPC response of messages that are already framed, with a
-/// `grpc-status: 0` trailer.
-fn grpc_messages(framed: Bytes) -> Response<ProxyBody> {
+/// `grpc-status: 0` trailer. The body holds `charge` until it is dropped.
+fn grpc_messages(framed: Bytes, charge: Charge) -> Response<ProxyBody> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static("0"));
 
-    let body = ReplayBody::new(framed, Some(trailers), Charge::default()).boxed_unsync();
+    let body = ReplayBody::new(framed, Some(trailers), charge).boxed_unsync();
     let mut resp = Response::new(body);
     resp.headers_mut().insert(
         http::header::CONTENT_TYPE,
@@ -1547,6 +1558,20 @@ mod tests {
         let (inspection, _) = inspect(&HeaderMap::new(), &trailing);
         assert!(matches!(inspection, Inspection::Failsafe { .. }));
         assert!(inspection.treat_as_migration());
+    }
+
+    #[test]
+    fn an_address_reply_holds_its_charge_until_dropped() {
+        let budget = BodyBudget::with_bytes(1024);
+        let reply = charged_reply(Bytes::from(vec![0u8; 100]), &budget);
+        assert_eq!(budget.0.available_permits(), 1024 - 100);
+        drop(reply);
+        assert_eq!(budget.0.available_permits(), 1024);
+
+        let small = BodyBudget::with_bytes(50);
+        let refused = charged_reply(Bytes::from(vec![0u8; 100]), &small);
+        assert_eq!(small.0.available_permits(), 50);
+        assert_eq!(refused.headers().get("grpc-status").unwrap(), "14");
     }
 
     #[test]

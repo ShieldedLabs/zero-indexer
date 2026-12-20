@@ -420,25 +420,28 @@ async fn queries_past_the_bound_are_refused_without_a_dial() {
     let indexer = spawn_hanging_indexer_counting(accepted.clone()).await;
     let hub = spawn_hub(vec![indexer], true).await;
 
-    // Eight queries hold the indexer; each holds one connection.
+    // Eight queries pass the bound. Seven hold the indexer, one connection
+    // each, and the eighth waits for one of the indexer slots that queries
+    // share with lookups.
     for _ in 0..8 {
         let hub = hub.clone();
         tokio::spawn(async move { query(&hub, "GetTaddressTxids", history_filter()).await });
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while accepted.load(Ordering::SeqCst) < 8 {
+        while accepted.load(Ordering::SeqCst) < 7 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("eight queries reach the indexer");
+    .expect("seven queries reach the indexer");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
 
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        8,
-        "the ninth never dialled"
+        7,
+        "the eighth waits for a slot and the ninth never dialled"
     );
 }

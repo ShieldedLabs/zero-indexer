@@ -97,11 +97,11 @@ const QUERY_PATH_PREFIX: &str = "/query/";
 /// addresses of about 36 bytes each; 64 KiB holds more than 1 800.
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 
-/// How many clearnet address queries may be in flight at once. Each holds one
-/// of the indexer's receive slots during its call. Zinder receives 32 calls at
-/// once and evicts an older client past that, and the flush takes up to 24
-/// (`chain::MAX_PUBLISHES_IN_FLIGHT`), so the queries get at most the other 8,
-/// which lookups share. Past the bound a query is refused, as a lookup is.
+/// How many clearnet address queries may be in flight at once. Past the bound a
+/// query is refused, as a lookup is. Inside it, each query also waits for one of
+/// the indexer slots it shares with every lookup
+/// (`chain::MAX_LOOKUP_AND_QUERY_CALLS`), so publishes, lookups and queries
+/// together stay inside Zinder's 32.
 const MAX_CONCURRENT_HTTP_QUERIES: usize = 8;
 
 /// Header carrying the gRPC status on a `200` address-query reply: `0` with

@@ -78,6 +78,15 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// lookups and other wallets.
 const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
+/// Zinder's receive pool: 32 calls at once, and a new client evicts an older
+/// one past that.
+const INDEXER_RECEIVE_SLOTS: usize = 32;
+
+/// The receive slots that lookups and address queries share, from every
+/// ingress path, clearnet and mixnet: the pool less a flush's publishes and the
+/// nullifier sync, which makes one call per indexer at a time.
+const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
+
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
 const GRPC_PREFIX_LEN: usize = 5;
 
@@ -336,6 +345,9 @@ pub struct ChainClient {
     /// `None` means plaintext h2c, which is correct only for a test or a
     /// trusted local path. A deployed enclave always sets this.
     tls: Option<Arc<IndexerTls>>,
+    /// [`MAX_LOOKUP_AND_QUERY_CALLS`]: one permit per lookup or address query,
+    /// held through its indexer calls.
+    lookup_and_query_slots: tokio::sync::Semaphore,
 }
 
 impl ChainClient {
@@ -356,7 +368,18 @@ impl ChainClient {
         Ok(Self {
             endpoints,
             tls: tls.map(Arc::new),
+            lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
         })
+    }
+
+    /// One of the [`MAX_LOOKUP_AND_QUERY_CALLS`] slots, waited for within
+    /// [`RPC_TIMEOUT`]. Each call it covers holds one receive slot on each
+    /// indexer it dials.
+    async fn lookup_or_query_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BoxError> {
+        tokio::time::timeout(RPC_TIMEOUT, self.lookup_and_query_slots.acquire())
+            .await
+            .map_err(|_| -> BoxError { "no indexer slot came free for a lookup or query".into() })?
+            .map_err(|_| "the indexer slots are closed".into())
     }
 
     /// Every endpoint's best-chain height, one per endpoint that answered. An
@@ -538,6 +561,7 @@ impl ChainClient {
     /// not mask another that has the transaction. An OK answer with no body, at
     /// any height, counts as that endpoint failing, not as `Found`.
     pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+        let _slot = self.lookup_or_query_slot().await?;
         let calls = self.endpoints.iter().map(|addr| {
             let filter = TxFilter {
                 block: None,
@@ -607,6 +631,7 @@ impl ChainClient {
     /// receive slots, which the flush's publishes also use.
     pub async fn address_query(&self, query: &AddressQuery) -> Result<AddressAnswer, BoxError> {
         let tries = async {
+            let _slot = self.lookup_or_query_slot().await?;
             let mut last_error: Option<BoxError> = None;
             for addr in &self.endpoints {
                 let reply = match query {
@@ -863,10 +888,16 @@ fn unframe<M: Message + Default>(body: &[u8]) -> Result<M, BoxError> {
 }
 
 /// A check that a reply body holds messages of type `M`, exactly one when
-/// `unary`, and that passes the body on unchanged.
+/// `unary`, and that passes the body on unchanged. Each message is decoded and
+/// dropped in turn, so a reply of many small frames holds one at a time.
 fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<Bytes, BoxError> {
     move |body| {
-        let count = unframe_all::<M>(&body)?.len();
+        let count = for_each_frame::<M>(&body, |seen, _| {
+            if unary && seen > 1 {
+                return Err("a unary reply carried more than one message".into());
+            }
+            Ok(())
+        })?;
         if unary && count != 1 {
             return Err(format!("a unary reply carried {count} messages").into());
         }
@@ -875,8 +906,22 @@ fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<By
 }
 
 /// Every message of a server-streaming response body, in order.
-fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError> {
+fn unframe_all<M: Message + Default>(body: &[u8]) -> Result<Vec<M>, BoxError> {
     let mut messages = Vec::new();
+    for_each_frame(body, |_, message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+/// Decode the messages of a server-streaming response body in order, hand each
+/// to `each` with its position from 1, and return how many there were.
+fn for_each_frame<M: Message + Default>(
+    mut body: &[u8],
+    mut each: impl FnMut(usize, M) -> Result<(), BoxError>,
+) -> Result<usize, BoxError> {
+    let mut seen = 0;
     while !body.is_empty() {
         if body.len() < GRPC_PREFIX_LEN {
             return Err("gRPC response ends inside a frame header".into());
@@ -886,10 +931,11 @@ fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError
             .checked_add(declared)
             .filter(|end| *end <= body.len())
             .ok_or_else(|| -> BoxError { "gRPC frame length overruns the body".into() })?;
-        messages.push(unframe(&body[..end])?);
+        seen += 1;
+        each(seen, unframe(&body[..end])?)?;
         body = &body[end..];
     }
-    Ok(messages)
+    Ok(seen)
 }
 
 /// Nullifiers of one height, split so Ironwood never joins the Orchard set.
@@ -1966,6 +2012,24 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn publishes_lookups_queries_and_the_sync_fit_the_receive_pool() {
+        assert_eq!(
+            MAX_PUBLISHES_IN_FLIGHT + MAX_LOOKUP_AND_QUERY_CALLS + 1,
+            INDEXER_RECEIVE_SLOTS
+        );
+    }
+
+    #[test]
+    fn a_reply_of_many_empty_frames_is_checked_one_frame_at_a_time() {
+        let empty_frame = [0u8; GRPC_PREFIX_LEN];
+        let many = empty_frame.repeat(100_000);
+        assert!(checked::<GetAddressUtxosReply>(false)(Bytes::from(many)).is_ok());
+        assert!(checked::<Balance>(true)(Bytes::from(empty_frame.to_vec())).is_ok());
+        let two = empty_frame.repeat(2);
+        assert!(checked::<Balance>(true)(Bytes::from(two)).is_err());
     }
 
     #[test]
