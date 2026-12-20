@@ -226,7 +226,9 @@ closed. Ask Shielded Labs which mode the hub runs. On
 `https://<hub-domain>/nym-status`, `mixnet_connected: true` means Nym mode. A
 clearnet hub, or a Nym hub with a dead client, shows `false`. At this time, a
 hub in a Nitro enclave answers a Nym lookup in 30 to 90 s, and a clearnet
-lookup in seconds.
+lookup in seconds. A clearnet shim sends the six transparent-address methods
+to the hub. A Nym shim answers them `UNAVAILABLE`, because the mixnet does not
+carry them yet.
 
 **Clearnet mode.** Add these flags to `assemble-caution.sh`:
 

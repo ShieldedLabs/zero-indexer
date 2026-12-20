@@ -26,6 +26,19 @@ changelog under `zero-indexer`.
   (`--hub`), `"nym"` (`--hub-nym`) or `null` (forward-only). It is
   configuration, set once at startup.
 
+### Added
+
+- With a hub, the shim sends `GetTaddressTxids`, `GetTaddressTransactions`,
+  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+  `GetAddressUtxosStream` to the hub, and the operator's indexer no longer
+  gets them. A wallet checks each TEX address it paid within about a day, and
+  that check had tied the wallet to the TEX payment's first leg. The hub
+  answers from its indexer at `POST /query/<method>`, behind
+  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight. A Nym shim answers the
+  six `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a
+  shim of this release in front of an older hub answers the six
+  `UNAVAILABLE`.
+
 ### Fixed
 
 - A clearnet shim (`--hub`) reports `diversion_configured: true` on
