@@ -85,6 +85,7 @@ use std::sync::{Arc, Mutex};
 use hashlink::LinkedHashMap;
 use rand::seq::SliceRandom;
 use sha2::{Digest, Sha256};
+#[cfg(not(kani))]
 use zeroize::Zeroizing;
 
 use crate::admission::{self, Inspected, Lane};
@@ -278,6 +279,14 @@ pub enum Admission {
     Refused(Refusal),
 }
 
+/// The bytes of a held migration, wiped on drop. Under Kani a plain `Vec`:
+/// the wipe is a volatile loop and an inline-assembly barrier, which Kani
+/// does not model, and no harness is about wiping.
+#[cfg(not(kani))]
+pub type TxBytes = Zeroizing<Vec<u8>>;
+#[cfg(kani)]
+pub type TxBytes = Vec<u8>;
+
 /// One queued migration.
 ///
 /// Note what is absent: any identifier of who submitted it. See the module docs.
@@ -294,7 +303,7 @@ pub struct Entry {
     pub expiry: Option<u32>,
     /// Wiped on drop: the hub holds migrations in plaintext and a freed copy
     /// lingering in enclave memory is exactly what attestation cannot excuse.
-    pub tx_bytes: Zeroizing<Vec<u8>>,
+    pub tx_bytes: TxBytes,
     /// How many flushes have offered this entry to the network without getting
     /// a verdict. Zero on admission, incremented on every requeue, and the
     /// backstop bound for a payload that has no expiry.
@@ -345,6 +354,49 @@ type KeyMap<V> = slots::Map<V>;
 type KeySet = HashSet<[u8; 32]>;
 #[cfg(kani)]
 type KeySet = slots::Set;
+
+// Reads for `Inner::well_formed`. Under Kani they are written out with no
+// loop: the solver unrolls a loop over a map or a key list to the harness
+// bound, and the check nests them. A Kani key list holds at most two keys.
+
+/// `a == b`. Under Kani [`slots::same`]: `==` is a `memcmp` loop.
+#[cfg(all(test, not(kani)))]
+fn same_key(a: &[u8; 32], b: &[u8; 32]) -> bool {
+    a == b
+}
+#[cfg(kani)]
+use slots::same as same_key;
+
+/// Whether `f` holds for every key and value of `map`.
+#[cfg(all(test, not(kani)))]
+fn every_entry<V>(map: &KeyMap<V>, f: impl Fn(&[u8; 32], &V) -> bool) -> bool {
+    map.iter().all(|(key, value)| f(key, value))
+}
+#[cfg(kani)]
+fn every_entry<V>(map: &KeyMap<V>, f: impl Fn(&[u8; 32], &V) -> bool) -> bool {
+    map.all(f)
+}
+
+/// Whether `f` holds for every key of `list`.
+#[cfg(all(test, not(kani)))]
+fn every_key(list: &[[u8; 32]], f: impl Fn(&[u8; 32]) -> bool) -> bool {
+    list.iter().all(f)
+}
+#[cfg(kani)]
+fn every_key(list: &[[u8; 32]], f: impl Fn(&[u8; 32]) -> bool) -> bool {
+    list.len() <= 2 && list.first().is_none_or(&f) && list.get(1).is_none_or(&f)
+}
+
+/// Whether `list` holds `key`.
+#[cfg(all(test, not(kani)))]
+fn lists(list: &[[u8; 32]], key: &[u8; 32]) -> bool {
+    list.contains(key)
+}
+#[cfg(kani)]
+fn lists(list: &[[u8; 32]], key: &[u8; 32]) -> bool {
+    list.first().is_some_and(|held| same_key(held, key))
+        || list.get(1).is_some_and(|held| same_key(held, key))
+}
 
 /// The Kani stand-ins for [`KeyMap`] and [`KeySet`]: a fixed array of
 /// [`slots::SLOTS`] slots, searched in order by steps written out, with no
@@ -411,12 +463,22 @@ mod slots {
             self.slots[i].as_mut().map(|(_, value)| value)
         }
 
+        /// A new key goes to its home slot, set by its first byte, when that
+        /// slot is free: where a key lands then does not hang on which other
+        /// keys are present, and the solver keeps an entry of a fixed key in
+        /// a fixed slot. Otherwise it goes to the first free slot.
         pub(super) fn insert(&mut self, key: [u8; 32], value: V) -> Option<V> {
             if let Some(i) = self.slot(&key) {
                 return self.slots[i].replace((key, value)).map(|(_, old)| old);
             }
-            let Some(i) = self.find(Option::is_none) else {
-                panic!("a Kani map outgrew its slots");
+            let home = usize::from(key[0]) % SLOTS;
+            let i = if self.slots[home].is_none() {
+                home
+            } else {
+                let Some(i) = self.find(Option::is_none) else {
+                    panic!("a Kani map outgrew its slots");
+                };
+                i
             };
             self.slots[i] = Some((key, value));
             None
@@ -425,6 +487,16 @@ mod slots {
         pub(super) fn remove(&mut self, key: &[u8; 32]) -> Option<V> {
             let i = self.slot(key)?;
             self.slots[i].take().map(|(_, value)| value)
+        }
+
+        /// Whether `f` holds for every key and its value.
+        pub(super) fn all(&self, f: impl Fn(&[u8; 32], &V) -> bool) -> bool {
+            let at = |i: usize| {
+                self.slots[i]
+                    .as_ref()
+                    .is_none_or(|(key, value)| f(key, value))
+            };
+            at(0) && at(1) && at(2) && at(3)
         }
 
         pub(super) fn len(&self) -> usize {
@@ -471,14 +543,14 @@ mod slots {
     // The scans above are written for four slots.
     const _: () = assert!(SLOTS == 4);
 
-    /// `a == b`, byte by byte at constant indexes. `==` on `[u8; 32]` is
-    /// CBMC's `memcmp`, which reads through a byte pointer, and the solver
-    /// does not reduce those reads to constants for two keys it knows.
-    fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
-        macro_rules! each {
-            ($($i:literal)*) => { true $(& (a[$i] == b[$i]))* };
-        }
-        each!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)
+    /// `a == b` for every key a harness can make. A harness draws each key
+    /// from the pools in `kani_proofs`, where every key is `[b; 32]` and no
+    /// two keys share `b` (a const check there holds the pools to that), and
+    /// nothing under proof derives a new key. So the first byte decides.
+    /// `==` on `[u8; 32]` is CBMC's 32-step `memcmp` loop; this is one
+    /// compare.
+    pub(super) fn same(a: &[u8; 32], b: &[u8; 32]) -> bool {
+        a[0] == b[0]
     }
 
     /// The occupied slots in slot order. A named type with no drop glue, as
@@ -718,6 +790,140 @@ impl Inner {
         Some(entry)
     }
 
+    /// The locked body of [`Queue::requeue`]. `draining` is read under the
+    /// same lock.
+    fn requeue(
+        &mut self,
+        entries: Vec<Entry>,
+        tip: u32,
+        flush_interval: u32,
+        mining_margin: u32,
+        draining: bool,
+    ) -> Requeued {
+        // The observed tip, not the spent boundary. An entry already
+        // acknowledged is not dropped because the cadence recorded a
+        // boundary ahead of the chain.
+        let at = self.flush_at(tip, flush_interval, draining, false);
+
+        let mut out = Requeued::default();
+        for mut entry in entries {
+            if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
+                continue;
+            }
+            // Burned while this entry was out, through another signing judged
+            // in the same window: the burn set refuses these proofs.
+            if anchor_keys(&entry)
+                .iter()
+                .any(|key| self.burned.contains(key))
+            {
+                continue;
+            }
+
+            entry.attempts = entry.attempts.saturating_add(1);
+
+            // Bounded, and this bound is what makes biasing every ambiguous
+            // publish failure toward "retry" safe rather than reckless. Without
+            // it, "retry" means "forever": a transaction the network will never
+            // accept would be re-offered at every flush for the life of the
+            // process, and each re-offer is another emission on a throttled lane
+            // and another timing signal about one transaction.
+            //
+            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
+            // migration expires a month or more out, and a payload that does not
+            // parse has no expiry.
+            if !survives_flush_at(entry.expiry, at, mining_margin) {
+                out.dropped_expired += 1;
+                continue;
+            }
+            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
+                // Dropped, never burned. A burn is a unanimous AlreadyMined or
+                // Rejected, or a later unanimous Anchor once the tip is fresh
+                // and the observed height is above the mark. A split Rejected
+                // is put back, and so is an Anchor that is not yet due. A
+                // resend starts clean.
+                out.dropped_exhausted += 1;
+                continue;
+            }
+
+            self.insert(entry);
+            out.held += 1;
+        }
+        out
+    }
+
+    /// The locked body of [`Queue::begin_flight`]: drain, spend `boundary`,
+    /// and record a non-empty batch in flight, the holdoff counted from
+    /// `hold_at`. The batch comes back unshuffled.
+    fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> Vec<Entry> {
+        let batch = self.drain();
+        if let Some(boundary) = boundary {
+            self.spend(boundary);
+        }
+        if !batch.is_empty() {
+            self.hold_from = Some(hold_at);
+            for entry in &batch {
+                self.in_flight.insert(
+                    entry.key,
+                    InFlight {
+                        cost: entry.shielded_cost,
+                        lane: entry.lane,
+                        bytes: entry.tx_bytes.len(),
+                        bundle_keys: entry.bundle_keys.clone(),
+                        nullifiers: entry.nullifiers.clone(),
+                        txid: entry.txid.clone(),
+                    },
+                );
+            }
+        }
+        batch
+    }
+
+    /// Hold a candidate the screen placed in `lane`, under the `parent` it
+    /// rides on if any, and return its txid. The tail of [`Queue::admit`].
+    fn hold(
+        &mut self,
+        key: [u8; 32],
+        inspected: Inspected,
+        tx_bytes: &[u8],
+        tip: u32,
+        (lane, parent): (Lane, Option<[u8; 32]>),
+    ) -> Option<String> {
+        if let Some(parent) = parent.and_then(|parent| self.entries.get_mut(&parent)) {
+            parent.has_child = true;
+        }
+        // Only a verified proof is held and burned by its keys, and only a
+        // verified proof holds its notes.
+        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
+            let nullifiers = inspected
+                .orchard_nullifiers
+                .iter()
+                .chain(&inspected.ironwood_nullifiers)
+                .chain(&inspected.sapling_nullifiers)
+                .copied()
+                .collect();
+            (inspected.bundle_keys, nullifiers)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let txid = inspected.txid;
+        self.insert(Entry {
+            key,
+            txid: txid.clone(),
+            expiry: inspected.expiry,
+            tx_bytes: TxBytes::from(tx_bytes.to_vec()),
+            attempts: 0,
+            received_height: tip,
+            lane,
+            bundle_keys,
+            nullifiers,
+            transparent_outputs: inspected.transparent_outputs,
+            has_child: false,
+            spends: inspected.spends,
+            shielded_cost: inspected.shielded_cost,
+        });
+        txid
+    }
+
     fn forget_anchor(&mut self, entry: &Entry) {
         for key in anchor_keys(entry) {
             self.anchored.forget(&key);
@@ -768,6 +974,49 @@ impl Inner {
                 .nullifiers
                 .iter()
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
+    }
+
+    /// The index invariant. Every resident entry is filed under its own
+    /// payload hash. Each index holds exactly the keys of the resident
+    /// entries, each under the entry that holds it, so no two resident
+    /// entries hold one bundle key or one nullifier. A nullifier of a flight
+    /// not yet released is held under no other payload hash, resident or in
+    /// flight. The screen and requeue read the indexes, not the entries:
+    /// their answers are right only while this holds. The Kani harnesses in
+    /// `kani_proofs` prove that each operation keeps it, within their bound.
+    #[cfg(any(test, kani))]
+    fn well_formed(&self) -> bool {
+        let filed = every_entry(&self.entries, |key, entry| same_key(key, &entry.key));
+        let held_by = |index: &KeyMap<[u8; 32]>, key: &[u8; 32], holder: &[u8; 32]| {
+            index.get(key).is_some_and(|held| same_key(held, holder))
+        };
+        let indexed = every_entry(&self.entries, |_, entry| {
+            every_key(&entry.bundle_keys, |bundle_key| {
+                held_by(&self.bundle_keys, bundle_key, &entry.key)
+            }) && every_key(&entry.nullifiers, |nullifier| {
+                held_by(&self.nullifiers, nullifier, &entry.key)
+            })
+        });
+        let exact = every_entry(&self.bundle_keys, |bundle_key, holder| {
+            self.entries
+                .get(holder)
+                .is_some_and(|entry| lists(&entry.bundle_keys, bundle_key))
+        }) && every_entry(&self.nullifiers, |nullifier, holder| {
+            self.entries
+                .get(holder)
+                .is_some_and(|entry| lists(&entry.nullifiers, nullifier))
+        });
+        let one_holder = every_entry(&self.in_flight, |key, flight| {
+            every_key(&flight.nullifiers, |nullifier| {
+                self.nullifiers
+                    .get(nullifier)
+                    .is_none_or(|holder| same_key(holder, key))
+                    && every_entry(&self.in_flight, |other, flown| {
+                        same_key(other, key) || !lists(&flown.nullifiers, nullifier)
+                    })
+            })
+        });
+        filed && indexed && exact && one_holder
     }
 
     /// Whether a verified entry, resident or in flight, spends one of these
@@ -1308,7 +1557,7 @@ impl Queue {
         if self.is_draining() {
             return Admission::Refused(Refusal::Draining);
         }
-        let (lane, parent) = match inner.screen(
+        let placed = match inner.screen(
             &key,
             &inspected,
             tx_bytes.len(),
@@ -1320,40 +1569,7 @@ impl Queue {
             Ok(placed) => placed,
             Err(decided) => return decided,
         };
-        if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
-            parent.has_child = true;
-        }
-        // Only a verified proof is held and burned by its keys, and only a
-        // verified proof holds its notes.
-        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
-            let nullifiers = inspected
-                .orchard_nullifiers
-                .iter()
-                .chain(&inspected.ironwood_nullifiers)
-                .chain(&inspected.sapling_nullifiers)
-                .copied()
-                .collect();
-            (inspected.bundle_keys, nullifiers)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let txid = inspected.txid;
-        inner.insert(Entry {
-            key,
-            txid: txid.clone(),
-            expiry: inspected.expiry,
-            tx_bytes: Zeroizing::new(tx_bytes.to_vec()),
-            attempts: 0,
-            received_height: tip,
-            lane,
-            bundle_keys,
-            nullifiers,
-            transparent_outputs: inspected.transparent_outputs,
-            has_child: false,
-            spends: inspected.spends,
-            shielded_cost: inspected.shielded_cost,
-        });
-
+        let txid = inner.hold(key, inspected, tx_bytes, tip, placed);
         Admission::Admitted { txid }
     }
 
@@ -1396,30 +1612,8 @@ impl Queue {
         hold_at: u32,
         boundary: Option<u32>,
     ) -> (Vec<Entry>, FlightGuard<'_>) {
-        let mut inner = self.lock();
-        let mut batch = inner.drain();
-        if let Some(boundary) = boundary {
-            inner.spend(boundary);
-        }
+        let mut batch = self.lock().begin_flight(hold_at, boundary);
         let armed = !batch.is_empty();
-        if armed {
-            inner.hold_from = Some(hold_at);
-            for entry in &batch {
-                inner.in_flight.insert(
-                    entry.key,
-                    InFlight {
-                        cost: entry.shielded_cost,
-                        lane: entry.lane,
-                        bytes: entry.tx_bytes.len(),
-                        bundle_keys: entry.bundle_keys.clone(),
-                        nullifiers: entry.nullifiers.clone(),
-                        txid: entry.txid.clone(),
-                    },
-                );
-            }
-        }
-        drop(inner);
-
         batch.shuffle(&mut rand::rng());
         (batch, FlightGuard { queue: self, armed })
     }
@@ -1522,55 +1716,9 @@ impl Queue {
         mining_margin: u32,
     ) -> Requeued {
         let mut inner = self.lock();
-        // The observed tip, not the spent boundary. An entry already
-        // acknowledged is not dropped because the cadence recorded a
-        // boundary ahead of the chain.
-        let at = inner.flush_at(tip, flush_interval, self.is_draining(), false);
-
-        let mut out = Requeued::default();
-        for mut entry in entries {
-            if inner.entries.contains_key(&entry.key) || inner.holds_any(&entry) {
-                continue;
-            }
-            // Burned while this entry was out, through another signing judged
-            // in the same window: the burn set refuses these proofs.
-            if anchor_keys(&entry)
-                .iter()
-                .any(|key| inner.burned.contains(key))
-            {
-                continue;
-            }
-
-            entry.attempts = entry.attempts.saturating_add(1);
-
-            // Bounded, and this bound is what makes biasing every ambiguous
-            // publish failure toward "retry" safe rather than reckless. Without
-            // it, "retry" means "forever": a transaction the network will never
-            // accept would be re-offered at every flush for the life of the
-            // process, and each re-offer is another emission on a throttled lane
-            // and another timing signal about one transaction.
-            //
-            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
-            // migration expires a month or more out, and a payload that does not
-            // parse has no expiry.
-            if !survives_flush_at(entry.expiry, at, mining_margin) {
-                out.dropped_expired += 1;
-                continue;
-            }
-            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
-                // Dropped, never burned. A burn is a unanimous AlreadyMined or
-                // Rejected, or a later unanimous Anchor once the tip is fresh
-                // and the observed height is above the mark. A split Rejected
-                // is put back, and so is an Anchor that is not yet due. A
-                // resend starts clean.
-                out.dropped_exhausted += 1;
-                continue;
-            }
-
-            inner.insert(entry);
-            out.held += 1;
-        }
-        out
+        // Read under the lock the final drain also takes.
+        let draining = self.is_draining();
+        inner.requeue(entries, tip, flush_interval, mining_margin, draining)
     }
 
     /// Number of entries currently held. For the hub operator's own metrics
@@ -3672,6 +3820,52 @@ mod tests {
         }
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
     }
+
+    #[test]
+    fn every_queue_operation_keeps_the_index_invariant() {
+        // The Kani harnesses prove each operation within a bound; this walks
+        // one flush with real proofs and checks the same invariant.
+        let q = Queue::new();
+        let checked = |q: &Queue| assert!(q.lock().well_formed());
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        checked(&q);
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+        checked(&q);
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        checked(&q);
+        let (batch, flight) = q.begin_flight(100, None);
+        checked(&q);
+        // A re-proof of a note in flight is refused, and nothing moves.
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Duplicate {
+                txid: admission::inspect(V6_ORCHARD_ONLY).txid
+            }
+        );
+        checked(&q);
+        // A verdict judges the first proof; the rest come back.
+        let first = admission::inspect(V6_ORCHARD_ONLY).bundle_keys;
+        let (judged, unplaced): (Vec<Entry>, Vec<Entry>) = batch
+            .into_iter()
+            .partition(|entry| entry.bundle_keys == first);
+        assert_eq!(judged.len(), 1);
+        q.burn(&judged);
+        checked(&q);
+        assert_eq!(q.requeue(unplaced, 100, N, MARGIN).held, 2);
+        checked(&q);
+        drop(flight);
+        checked(&q);
+        // The judged proof is burned: a resend of it is rejected.
+        assert_eq!(
+            q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN),
+            Admission::Refused(Refusal::Rejected)
+        );
+        checked(&q);
+        assert_eq!(q.drop_expiring(100, MARGIN), 0);
+        let drained = q.drain_shuffled();
+        assert_eq!(drained.len(), 2);
+        checked(&q);
+    }
 }
 
 /// Kani proof harnesses for the queue's saturating arithmetic. Run with
@@ -3816,6 +4010,29 @@ mod kani_proofs {
         [0x27; 32], [0x28; 32],
     ];
 
+    // `slots::same` compares first bytes: every pool key is `[b; 32]`, and
+    // no two keys of the three pools share `b`.
+    const _: () = {
+        let pools: [&[[u8; 32]]; 3] = [&PAYLOADS, &BUNDLE_KEYS, &NULLIFIERS];
+        let mut seen = [false; 256];
+        let mut p = 0;
+        while p < pools.len() {
+            let mut k = 0;
+            while k < pools[p].len() {
+                let key = pools[p][k];
+                let mut i = 1;
+                while i < 32 {
+                    assert!(key[i] == key[0], "a pool key is not [b; 32]");
+                    i += 1;
+                }
+                assert!(!seen[key[0] as usize], "two pool keys share a first byte");
+                seen[key[0] as usize] = true;
+                k += 1;
+            }
+            p += 1;
+        }
+    };
+
     /// A symbolic index into a pool of `n` keys.
     fn draw(n: usize) -> usize {
         let i: usize = kani::any();
@@ -3837,7 +4054,7 @@ mod kani_proofs {
             key,
             txid: None,
             expiry: None,
-            tx_bytes: Zeroizing::new(Vec::new()),
+            tx_bytes: TxBytes::from(Vec::new()),
             attempts: 0,
             received_height: 0,
             lane,
@@ -4064,5 +4281,159 @@ mod kani_proofs {
         );
         // Nor are the candidate's drop and the answer's.
         std::mem::forget((inspected, screened));
+    }
+
+    /// The index invariant (`Inner::well_formed`), by induction. These
+    /// harnesses take minutes each, so they are Kani proofs only with the
+    /// `kani-induction` feature, which CI sets when the queue or admission
+    /// code changes.
+    #[cfg_attr(not(feature = "kani-induction"), allow(dead_code))]
+    mod index_invariant {
+        use super::*;
+
+        // The index invariant (`Inner::well_formed`), by induction: each harness
+        // starts from any state within the bound that keeps the invariant,
+        // applies one operation, and checks that it still holds. Here the state
+        // is symbolic. Bundle keys and nullifiers are drawn from the first three
+        // values of their pools, so two entries share one or do not, and no
+        // index holds more than three keys.
+
+        /// Two keys drawn from the first three of `pool`.
+        fn two_of(pool: &[[u8; 32]]) -> [[u8; 32]; 2] {
+            [pool[draw(3)], pool[draw(3)]]
+        }
+
+        /// An entry under `key`: verified, with two drawn bundle keys and two
+        /// drawn nullifiers, or keyless.
+        fn any_entry(key: [u8; 32]) -> Entry {
+            let keys = if kani::any() {
+                Some((two_of(&BUNDLE_KEYS), two_of(&NULLIFIERS)))
+            } else {
+                None
+            };
+            entry(key, keys)
+        }
+
+        /// A state within the bound that keeps the index invariant: up to two
+        /// resident entries, verified or keyless, under the first two payload
+        /// hashes (a renaming of payload hashes reaches any other pair); up to
+        /// one entry in flight under any of the first three, its nullifiers
+        /// released or not; and up to one burned key. Built through
+        /// `Inner::insert`, with `Inner::well_formed` assumed. Also returns the
+        /// flight's entry when its nullifiers are unreleased: what a requeue
+        /// puts back.
+        fn any_well_formed() -> (Inner, Option<Entry>) {
+            let mut q = Inner::new();
+            q.burned = burn_set();
+            if kani::any() {
+                q.insert(any_entry(PAYLOADS[0]));
+            }
+            if kani::any() {
+                q.insert(any_entry(PAYLOADS[1]));
+            }
+            let mut returning = None;
+            if kani::any() {
+                let entry = any_entry(PAYLOADS[draw(3)]);
+                let released: bool = kani::any();
+                let key = entry.key;
+                let mut flight = flight_of(&entry);
+                if released {
+                    flight.nullifiers.clear();
+                    std::mem::forget(entry);
+                } else {
+                    returning = Some(entry);
+                }
+                q.in_flight.insert(key, flight);
+            }
+            if kani::any() {
+                let key = if kani::any() {
+                    PAYLOADS[draw(4)]
+                } else {
+                    BUNDLE_KEYS[draw(3)]
+                };
+                q.burned.insert(key);
+            }
+            kani::assume(q.well_formed());
+            (q, returning)
+        }
+
+        /// Removing an entry keeps the invariant.
+        #[cfg_attr(feature = "kani-induction", kani::proof)]
+        #[cfg_attr(feature = "kani-induction", kani::unwind(4))]
+        fn removing_keeps_the_index_invariant() {
+            let (mut q, returning) = any_well_formed();
+            let removed = q.remove(&PAYLOADS[draw(3)]);
+            let hit = removed.is_some();
+            std::mem::forget(removed);
+            assert!(q.well_formed(), "a removal broke the index invariant");
+            kani::cover!(hit, "an entry is removed");
+            std::mem::forget((q, returning));
+        }
+
+        /// A drain keeps the invariant. A bound of 5: the drain drops an
+        /// array of four entry slots, a loop of four steps.
+        #[cfg_attr(feature = "kani-induction", kani::proof)]
+        #[cfg_attr(feature = "kani-induction", kani::unwind(5))]
+        fn draining_keeps_the_index_invariant() {
+            let (mut q, returning) = any_well_formed();
+            let batch = q.drain();
+            let drained = batch.len();
+            std::mem::forget(batch);
+            assert!(q.well_formed(), "a drain broke the index invariant");
+            kani::cover!(drained == 2, "a drain of two");
+            std::mem::forget((q, returning));
+        }
+
+        /// Burning a bundle key or a payload hash keeps the invariant.
+        #[cfg_attr(feature = "kani-induction", kani::proof)]
+        #[cfg_attr(feature = "kani-induction", kani::unwind(4))]
+        fn a_burn_keeps_the_index_invariant() {
+            let (mut q, returning) = any_well_formed();
+            let before = q.entries.len();
+            let key = if kani::any() {
+                PAYLOADS[draw(3)]
+            } else {
+                BUNDLE_KEYS[draw(3)]
+            };
+            q.remember_burn(key);
+            assert!(q.well_formed(), "a burn broke the index invariant");
+            kani::cover!(q.entries.len() < before, "a burn removes a resident");
+            std::mem::forget((q, returning));
+        }
+
+        /// Releasing the notes of an entry in flight keeps the invariant.
+        #[cfg_attr(feature = "kani-induction", kani::proof)]
+        #[cfg_attr(feature = "kani-induction", kani::unwind(4))]
+        fn releasing_notes_keeps_the_index_invariant() {
+            let (mut q, returning) = any_well_formed();
+            q.release_notes(&PAYLOADS[draw(3)]);
+            assert!(q.well_formed(), "a release broke the index invariant");
+            std::mem::forget((q, returning));
+        }
+
+        /// Putting back the entry in flight, as a flush does for a retryable
+        /// verdict, keeps the invariant: with any expiry and attempt count, and
+        /// draining or not.
+        #[cfg_attr(feature = "kani-induction", kani::proof)]
+        #[cfg_attr(feature = "kani-induction", kani::unwind(4))]
+        fn a_requeue_keeps_the_index_invariant() {
+            let (mut q, returning) = any_well_formed();
+            let mut held = false;
+            if let Some(mut entry) = returning {
+                entry.expiry = kani::any();
+                entry.attempts = kani::any();
+                let out = q.requeue(
+                    vec![entry],
+                    100,
+                    crate::batcher::FLUSH_INTERVAL_BLOCKS,
+                    crate::batcher::MINING_MARGIN,
+                    kani::any(),
+                );
+                held = out.held == 1;
+                assert!(q.well_formed(), "a requeue broke the index invariant");
+            }
+            kani::cover!(held, "the entry is put back");
+            std::mem::forget(q);
+        }
     }
 }

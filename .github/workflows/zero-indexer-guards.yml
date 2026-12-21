@@ -366,13 +366,15 @@ jobs:
   # written against.
   kani:
     runs-on: blacksmith-8vcpu-ubuntu-2404
-    timeout-minutes: 30
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The history, for the diff that scopes the induction proofs.
+          fetch-depth: 0
 
       # hub/data/sapling-nullifiers-*.bin are in Git LFS. The checkout leaves LFS
       # off. The cache keeps the objects, so only a cache miss uses LFS bandwidth.
@@ -411,6 +413,37 @@ jobs:
       - name: Kani proofs
         working-directory: hub
         run: cargo kani --lib -Z stubbing -Z unstable-options --cbmc-args --unwindset memcmp.0:33
+
+      # The queue's index invariant by induction (`index_invariant` in
+      # `kani_proofs`, Cargo feature `kani-induction`): remove, drain, burn,
+      # release and requeue each keep it. On an arm64 Mac, one at a time:
+      # 3 to 10 min a harness, 26 min for the five, 33 GB at the peak. So it
+      # runs when the diff from the base
+      # touches the code it covers or this file, and when there is no base.
+      # It drops CBMC's memory-safety instrumentation, nine in ten of the
+      # conditions there: the harnesses prove an invariant of safe code,
+      # Rust's own panics and the unwinding checks stay, and the step above
+      # keeps the instrumentation for every other harness.
+      - name: Scope of the induction proofs
+        id: induction
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          run=true
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+            && git diff --quiet "$BASE" HEAD -- hub/src/queue.rs hub/src/admission.rs .github/workflows/zero-indexer-guards.yml; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - name: Kani proofs (queue index invariant)
+        if: steps.induction.outputs.run != 'false'
+        working-directory: hub
+        run: >-
+          cargo kani --lib -Z stubbing --features kani-induction
+          --no-memory-safety-checks
+          --harness index_invariant
+          -Z unstable-options --cbmc-args --unwindset memcmp.0:33
 
       # The shim needs no LFS objects and no stubs. Wire harnesses are in
       # `kani-wire` (16-vcpu): see that job's comment.

@@ -38,6 +38,10 @@ mixnet-driver = ["dep:nym-sdk", "dep:ed25519-zebra-4"]
 # production driver never loads a topology, so nym-topology stays out of the
 # enclave build.
 mixnet-localnet = ["mixnet-driver", "dep:nym-topology"]
+# Makes the queue's index-invariant harnesses (`kani_proofs::index_invariant`
+# in src/queue.rs) Kani proofs. They take minutes each, so CI runs them only
+# when the queue or admission code changes. No effect outside `cargo kani`.
+kani-induction = []
 
 # `src/admission.rs` matches zebra's upgrades exhaustively, including the
 # variant zebra gates behind `zcash_unstable`. `cfg(kani)` is set by
