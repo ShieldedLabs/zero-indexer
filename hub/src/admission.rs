@@ -1389,41 +1389,56 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_branch_the_next_block_does_not_use_is_refused() {
+    fn a_branch_the_block_after_the_flush_does_not_use_is_refused() {
         use crate::queue::{Admission, Queue, Refusal};
         use zebra_chain::parameters::constants::activation_heights::mainnet;
         use zebra_chain::parameters::Network;
 
+        // A flush every 10 blocks: tip `t` publishes at the next multiple of
+        // 10 above `t`, and the block after it is the first that can mine it.
         let admit = |bytes: &[u8], tip: u32| {
             Queue::new()
                 .judging_branch_on(Some(Network::Mainnet))
                 .admit(bytes, tip, 10, 10)
         };
-        // PROVEN_A signs for NU6.3, and V7_PROVEN_A for NU8.
+        // PROVEN_A signs for NU6.3, V7_PROVEN_A for NU8, and MAINNET_NU7_MIGRATION for NU7.
         assert_eq!(inspect(PROVEN_A).branch, Some(NetworkUpgrade::Nu6_3));
         assert_eq!(inspect(V7_PROVEN_A).branch, Some(NetworkUpgrade::Nu8));
-
-        // Each is taken while the next block is on its branch.
-        let (nu7, nu8) = (mainnet::NU7.0, mainnet::NU8.0);
-        assert!(matches!(
-            admit(PROVEN_A, nu7 - 2),
-            Admission::Admitted { .. }
-        ));
-        assert!(matches!(
-            admit(V7_PROVEN_A, nu8 - 1),
-            Admission::Admitted { .. }
-        ));
-        // Each is refused once the next block is on another branch: a wallet
-        // that missed an upgrade, or one that signed for an upgrade too early.
         assert_eq!(
-            admit(PROVEN_A, nu7 - 1),
+            inspect(MAINNET_NU7_MIGRATION).branch,
+            Some(NetworkUpgrade::Nu7)
+        );
+        let (nu7, nu8) = (mainnet::NU7.0, mainnet::NU8.0);
+        assert_eq!((nu7 % 10, nu8 % 10), (5, 0));
+
+        // NU7 activates at ...405. Tip ...399 publishes at ...400, mined from
+        // ...401 under NU6.3. Tip ...400 publishes at ...410, under NU7.
+        assert!(matches!(
+            admit(PROVEN_A, nu7 - 6),
+            Admission::Admitted { .. }
+        ));
+        assert_eq!(
+            admit(PROVEN_A, nu7 - 5),
+            Admission::Refused(Refusal::Rejected)
+        );
+
+        // NU8 activates at a multiple of 10. At tip NU8 - 5 the next block is
+        // NU7's, but the flush at NU8 is mined under NU8: an NU8 transaction is
+        // taken and an NU7 one is refused.
+        assert!(matches!(
+            admit(V7_PROVEN_A, nu8 - 5),
+            Admission::Admitted { .. }
+        ));
+        assert_eq!(
+            admit(MAINNET_NU7_MIGRATION, nu8 - 5),
+            Admission::Refused(Refusal::Rejected)
+        );
+        // At tip NU8 - 11 the flush at NU8 - 10 is mined under NU7.
+        assert_eq!(
+            admit(V7_PROVEN_A, nu8 - 11),
             Admission::Refused(Refusal::Rejected)
         );
         assert_eq!(admit(PROVEN_A, nu8), Admission::Refused(Refusal::Rejected));
-        assert_eq!(
-            admit(V7_PROVEN_A, nu8 - 2),
-            Admission::Refused(Refusal::Rejected)
-        );
 
         // A queue built by `new`, as on regtest, leaves the branch to the node.
         assert!(matches!(
