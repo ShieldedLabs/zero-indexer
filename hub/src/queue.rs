@@ -91,7 +91,9 @@ use zeroize::Zeroizing;
 use crate::admission::{self, Inspected, Lane};
 use crate::config::Network;
 use crate::spent::ChainNullifiers;
+use zebra_chain::block::Height;
 use zebra_chain::parameters::constants::activation_heights;
+use zebra_chain::parameters::{Network as ChainNetwork, NetworkUpgrade};
 use zebra_chain::transparent::OutPoint;
 use zero_indexer_wire::lane::{PROVEN_FLUSH_BUDGET, UNVERIFIED_FLUSH_BUDGET};
 
@@ -236,7 +238,8 @@ pub enum Refusal {
     Draining,
     /// The transaction underpays ZIP 317, a V7 transaction breaks a
     /// transaction-local consensus rule (ZIP 248, ZIP 219), a transaction of
-    /// any version pays into the Sapling pool from NU8 (ZIP 219), a proof or
+    /// any version pays into the Sapling pool from NU8 (ZIP 219), its
+    /// consensus branch id is not that of the block after its flush, a proof or
     /// signature did not verify, this hub already published these
     /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
@@ -658,6 +661,10 @@ mod slots {
 }
 
 struct Inner {
+    /// The network whose upgrade heights say which consensus branch the block
+    /// after a flush uses. `None`, as in a queue built by `new`, turns that
+    /// check off.
+    branch_network: Option<ChainNetwork>,
     entries: KeyMap<Entry>,
     bytes: usize,
     /// Held entries per lane, indexed by [`lane_index`].
@@ -717,6 +724,7 @@ impl Inner {
     /// An empty queue's state, with the default schedule and budgets.
     fn new() -> Self {
         Self {
+            branch_network: None,
             entries: KeyMap::new(),
             bytes: 0,
             lanes: [0; 3],
@@ -1204,6 +1212,18 @@ impl Inner {
         // under the lock, so it sees a hold or a spent boundary a flush stored
         // meanwhile.
         let at = self.flush_at(tip, flush_interval, false, true);
+        // A consensus branch id that the block after the flush does not use.
+        // The node judges the branch at publication, up to a flush interval
+        // after `tip + 1`, so near an upgrade the two heights differ. A wallet
+        // that does not know an upgrade signs for the branch before it. Over
+        // HTTP the shim hands this refusal to the wallet. A V4 transaction has
+        // no branch id and is not judged here.
+        if let (Some(branch), Some(network)) = (inspected.branch, &self.branch_network) {
+            let mined_from = NetworkUpgrade::current(network, Height(at.saturating_add(1)));
+            if branch.branch_id() != mined_from.branch_id() {
+                return Err(Admission::Refused(Refusal::Rejected));
+            }
+        }
         if !survives_flush_at(inspected.expiry, at, mining_margin) {
             return Err(Admission::Refused(Refusal::ExpiryTooTight));
         }
@@ -1336,6 +1356,17 @@ pub struct Queue {
     sapling_closed_from: Option<u32>,
 }
 
+/// The network whose activation heights judge a transaction's consensus
+/// branch. `None` on regtest, whose upgrades activate where its node's config
+/// says; there the node alone judges the branch.
+pub fn branch_network(network: Network) -> Option<ChainNetwork> {
+    match network {
+        Network::Mainnet => Some(ChainNetwork::Mainnet),
+        Network::Testnet => Some(ChainNetwork::new_default_testnet()),
+        Network::Regtest => None,
+    }
+}
+
 /// NU8's activation height on `network`, as `zebra-chain` sets it: where
 /// ZIP 219 starts. `None` on regtest, whose upgrades activate where its node's
 /// config says; there the node alone judges ZIP 219.
@@ -1379,6 +1410,17 @@ impl Queue {
     /// that pays into the Sapling pool (ZIP 219). Give it [`nu8_activation`].
     pub fn closing_sapling_from(mut self, height: Option<u32>) -> Self {
         self.sapling_closed_from = height;
+        self
+    }
+
+    /// The same queue, refusing a transaction whose consensus branch id is not
+    /// the one the block after its flush uses on `network`. Give it
+    /// [`branch_network`].
+    pub fn judging_branch_on(mut self, network: Option<ChainNetwork>) -> Self {
+        self.inner
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .branch_network = network;
         self
     }
 
