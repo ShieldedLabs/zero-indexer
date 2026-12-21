@@ -40,6 +40,9 @@ changelog under `zero-indexer`.
   output it spends) at the first flush. It was retried for up to
   `MAX_REQUEUE_ATTEMPTS` flushes, since no rejection pattern matched Zebra's
   wording.
+- The hub drops a transaction that Zebra refuses with "transaction uses an
+  incorrect consensus branch id" at the first flush. It was retried at each
+  flush until it expired, since no rejection pattern matched Zebra's wording.
 
 ## v0.3.0 - 2026-12-15
 

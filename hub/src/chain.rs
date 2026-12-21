@@ -1042,6 +1042,12 @@ const PERMANENT_REJECTIONS: &[&str] = &[
     // or a script that fails against the output it spends. The bytes name that
     // output, and its script and value never change.
     "script verification failed",
+    // Zebra's branch check: the bytes sign for a consensus branch other than
+    // the block's. The chain only moves to later upgrades, so a branch that
+    // was wrong at a flush stays wrong. The hub refuses a branch that is not
+    // the next block's at admission, so what reaches a flush signed for an
+    // upgrade the chain has since left.
+    "incorrect consensus branch id",
 ];
 
 /// Both word orders, for each pool. Matched before [`PERMANENT_REJECTIONS`]:
@@ -1396,6 +1402,12 @@ mod tests {
             "failed to validate tx: WtxId(\"private\"), error: transaction did not pass \
              consensus validation: could not verify a transparent script: script \
              verification failed",
+            // Zebra 8.0.1 through Zinder v0.41.0, code -25, a migration that a
+            // wallet without NU8 signed for an earlier branch. It used to fall
+            // through to the retry default and burn `MAX_REQUEUE_ATTEMPTS`
+            // flushes, past its expiry.
+            "failed to validate tx: WtxId(\"private\"), error: transaction did not pass \
+             consensus validation: transaction uses an incorrect consensus branch id",
         ] {
             match classify_publish_error(permanent) {
                 Publish::Rejected { .. } => {}
