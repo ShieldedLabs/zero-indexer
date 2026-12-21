@@ -356,9 +356,9 @@ struct Inner {
     /// observed height is above the mark. A later `Accepted` does not remove a
     /// key. A burn does.
     anchored: AnchorMarks,
-    /// The batches of the flushes that run now, by payload hash. Filled in
-    /// [`Queue::begin_flight`]. When a [`FlightGuard`] drops, its own
-    /// flight's records go.
+    /// The batch of the open flight, by payload hash. Filled in
+    /// [`Queue::begin_flight`], which takes nothing until the flight's
+    /// [`FlightGuard`] drops and its records go.
     in_flight: HashMap<[u8; 32], InFlight>,
     /// The id of the last flight begun. Each [`FlightGuard`] carries the id
     /// of its own flight.
@@ -491,17 +491,23 @@ impl Inner {
         batch
     }
 
-    /// The locked body of [`Queue::begin_flight`]: drain, spend `boundary`,
+    /// The locked body of [`Queue::begin_flight`]: spend `boundary`, drain,
     /// and record a non-empty batch in flight, with the holdoff from
     /// `hold_at`. The batch is not shuffled. Returns the batch and the id of
     /// its flight.
     fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> (Vec<Entry>, u64) {
         self.flights += 1;
         let flight = self.flights;
-        let batch = self.drain();
         if let Some(boundary) = boundary {
             self.spend(boundary);
         }
+        // One flight at a time. Admission takes a keyless resend of bytes in
+        // flight, and `in_flight` has one record per payload hash, so a
+        // second flight's record would replace the first's.
+        if !self.in_flight.is_empty() {
+            return (Vec::new(), flight);
+        }
+        let batch = self.drain();
         if !batch.is_empty() {
             self.hold_from = Some(hold_at);
             for entry in &batch {
@@ -1383,6 +1389,10 @@ impl Queue {
     /// is empty: the epoch is spent whether or not anything was held. A
     /// non-empty batch also starts the holdoff at `hold_at` and counts
     /// against the budget until the returned guard drops.
+    ///
+    /// One flight is open at a time. Until the guard of a non-empty batch
+    /// drops, a second call takes nothing: it spends `boundary`, returns an
+    /// empty batch, and the entries held wait for the next flush.
     pub fn begin_flight(
         &self,
         hold_at: u32,
@@ -1528,9 +1538,9 @@ impl Queue {
 /// Holds a flush's batch against the budget. Dropping it clears the flight,
 /// also when the `flush` future is dropped part way.
 ///
-/// The cadence runs one flush at a time, but nothing here requires it. Each
-/// guard carries the id of its own flight, so when flights overlap, each one
-/// takes back and clears only its own batch.
+/// Each guard carries the id of its own flight. One flight is open at a time
+/// (see [`Queue::begin_flight`]), so the guard of a call that took nothing
+/// puts back and clears nothing of the open flight.
 pub struct FlightGuard<'a> {
     queue: &'a Queue,
     flight: u64,
@@ -2430,21 +2440,49 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_flights_each_take_back_only_their_own_batch() {
+    fn a_flush_during_a_flight_takes_nothing() {
         // The cadence runs one flush at a time, but `flush` and
-        // `begin_flight` are public. With two flights out, neither takes
-        // back the other's batch, and the earlier one's drop leaves the
-        // later one its records.
+        // `begin_flight` are public. The second call spends its boundary and
+        // takes nothing, and its guard neither takes back nor clears the open
+        // flight's batch.
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let (first, earlier) = q.begin_flight(100, None);
+        let (first, open) = q.begin_flight(100, Some(100));
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
-        let (second, later) = q.begin_flight(100, None);
-        assert_eq!(later.requeue(first, 100, N, MARGIN).held, 0);
-        drop(earlier);
+        let (second, refused) = q.begin_flight(119, Some(120));
+        assert!(second.is_empty());
+        assert_eq!(q.len(), 1, "the second flush's entry waits");
+        assert_eq!(q.hold_from(), Some(100));
+        assert_eq!(q.lock().spent_boundary, Some(120));
+
+        assert_eq!(refused.requeue(first, 100, N, MARGIN).held, 0);
+        drop(refused);
         assert_eq!(q.lock().in_flight.len(), 1);
-        assert_eq!(later.requeue(second, 100, N, MARGIN).held, 1);
-        assert_eq!(q.lock().well_formed(), Ok(()));
+        drop(open);
+        let (next, _flight) = q.begin_flight(120, None);
+        assert_eq!(next.len(), 1, "the next flush takes it");
+    }
+
+    #[test]
+    fn a_keyless_resend_during_a_flight_waits_for_it_to_end() {
+        // Admission takes the resend, because a keyless entry has no bundle
+        // key for the flight record to hold. A second flight with the same
+        // bytes would replace the first one's record.
+        let q = Queue::new();
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        let (batch, flight) = q.begin_flight(100, None);
+        let key = batch[0].key;
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert!(q.begin_flight(100, None).0.is_empty());
+        assert!(q.lock().entries.contains_key(&key));
+        assert!(q.lock().flies_in(&key, flight.flight));
+
+        // The resident copy is the one held, so the returning copy goes.
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
+        drop(flight);
+        let (next, _flight) = q.begin_flight(100, None);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].key, key);
     }
 
     #[test]
@@ -3659,10 +3697,11 @@ mod tests {
 /// nullifiers from a pool of four, so re-signings (a shared bundle key) and
 /// re-proofs (a shared nullifier) are common. The case then runs up to 64
 /// operations on [`Inner`]: those of admission, of `batcher::flush`, and of
-/// `Queue::drain_shuffled` and `Queue::drop_expiring`. Admissions, burns and
-/// requeues fall anywhere in a flight. A requeue offers any entries outside
-/// the queue: drained or flown, from the open flight or an earlier one, and
-/// only the open flight's come back. After every operation,
+/// `Queue::drain_shuffled` and `Queue::drop_expiring`. Admissions, burns,
+/// requeues and further flushes fall anywhere in a flight; a flush during a
+/// flight takes nothing. A requeue offers any entries outside the queue:
+/// drained or flown, from the open flight or an earlier one, and only the
+/// open flight's come back, through its own guard. After every operation,
 /// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
 /// scan of the entries, the flight and the burns says it must.
 /// `PROPTEST_CASES` overrides the case count.
@@ -3691,6 +3730,11 @@ mod state_machine {
     /// A requeue offered a flight entry while a resident held one of its
     /// bundle keys or notes.
     const MET: &str = "a requeue met a flight entry whose key or note a resident holds";
+    /// A flush began during a flight while the queue held an entry whose
+    /// payload is in that flight.
+    const RESENT: &str = "a flush during a flight left a resend of its bytes in the queue";
+    /// The guard of a refused flush offered back an entry of the open flight.
+    const REFUSED: &str = "a refused flush's guard offered an entry of the open flight";
 
     fn key(pool: u8, index: usize) -> [u8; 32] {
         let mut key = [0; 32];
@@ -3830,18 +3874,26 @@ mod state_machine {
         /// `Inner::drain`, as `Queue::drain_shuffled` calls it. The entries
         /// wait outside the queue beside a flight's.
         Drain,
-        /// `Inner::begin_flight`, when no flight is open.
+        /// `Inner::begin_flight`. During a flight it takes nothing.
         BeginFlight,
         /// `Queue::burn` on one entry outside the queue.
         Burn(usize),
         /// `Queue::burn_anchor` on one entry outside the queue.
         BurnAnchor(usize),
         /// `Inner::requeue`, the body of `FlightGuard::requeue`, on the
-        /// entries outside the queue that `mask` picks.
-        Requeue { mask: u8, tip: u32, draining: bool },
+        /// entries outside the queue that `mask` picks. `refused` calls it on
+        /// the guard of the last flush that a flight refused, if there is one.
+        Requeue {
+            mask: u8,
+            tip: u32,
+            draining: bool,
+            refused: bool,
+        },
         /// The flight guard drops. The entries outside the queue stay, as a
         /// `Vec<Entry>` can outlive its guard.
         EndFlight,
+        /// `Inner::end_flight` for the last flush that a flight refused.
+        EndRefused,
         /// `Inner::remember_burn` on any payload hash or bundle key.
         RememberBurn([u8; 32]),
         /// `Inner::release_notes` on any payload hash.
@@ -3860,9 +3912,20 @@ mod state_machine {
             3 => Just(Op::BeginFlight),
             1 => (0..8usize).prop_map(Op::Burn),
             1 => (0..8usize).prop_map(Op::BurnAnchor),
-            2 => (any::<u8>(), prop_oneof![Just(TIP), Just(TIP + 30)], any::<bool>())
-                .prop_map(|(mask, tip, draining)| Op::Requeue { mask, tip, draining }),
+            2 => (
+                any::<u8>(),
+                prop_oneof![Just(TIP), Just(TIP + 30)],
+                any::<bool>(),
+                prop_oneof![3 => Just(false), 1 => Just(true)],
+            )
+                .prop_map(|(mask, tip, draining, refused)| Op::Requeue {
+                    mask,
+                    tip,
+                    draining,
+                    refused,
+                }),
             2 => Just(Op::EndFlight),
+            1 => Just(Op::EndRefused),
             1 => burnable.prop_map(Op::RememberBurn),
             1 => (0..PAYLOADS).prop_map(Op::ReleaseNotes),
         ]
@@ -3896,9 +3959,11 @@ mod state_machine {
         batch: Vec<Entry>,
         /// The flight's payloads, and whether a burn released its notes.
         flight: BTreeMap<usize, bool>,
-        /// The id of the last flight begun, which the flight guard carries;
-        /// 0 before the first.
+        /// The id that the flight guard carries, from the last
+        /// `begin_flight` that no flight refused; 0 before the first.
         guard: u64,
+        /// The id that the guard of the last refused `begin_flight` carries.
+        refused: Option<u64>,
         /// Every key passed to `remember_burn`.
         burned: BTreeSet<[u8; 32]>,
         /// How often each rule decided, and each other state the test must
@@ -3914,6 +3979,7 @@ mod state_machine {
                 batch: Vec::new(),
                 flight: BTreeMap::new(),
                 guard: 0,
+                refused: None,
                 burned: BTreeSet::new(),
                 seen: BTreeMap::new(),
             }
@@ -4067,9 +4133,17 @@ mod state_machine {
                     self.batch.extend(drained);
                 }
                 Op::BeginFlight => {
-                    if self.flight.is_empty() {
-                        let boundary = next_flush_height(TIP, INTERVAL);
-                        let (batch, guard) = self.inner.begin_flight(TIP, Some(boundary));
+                    let boundary = next_flush_height(TIP, INTERVAL);
+                    let before = self.resident();
+                    let (batch, guard) = self.inner.begin_flight(TIP, Some(boundary));
+                    if !self.flight.is_empty() {
+                        prop_assert!(batch.is_empty(), "a flush during a flight took entries");
+                        prop_assert_eq!(self.resident(), before.clone());
+                        self.refused = Some(guard);
+                        if before.iter().any(|p| self.flight.contains_key(p)) {
+                            self.saw(RESENT);
+                        }
+                    } else {
                         self.guard = guard;
                         self.flight = batch
                             .iter()
@@ -4100,7 +4174,12 @@ mod state_machine {
                     mask,
                     tip,
                     draining,
+                    refused,
                 } => {
+                    let guard = match self.refused {
+                        Some(id) if refused => id,
+                        _ => self.guard,
+                    };
                     let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.batch)
                         .into_iter()
                         .enumerate()
@@ -4113,22 +4192,24 @@ mod state_machine {
                         let burned = anchor_keys(entry)
                             .iter()
                             .any(|key| self.inner.burned.contains(key));
-                        if self.inner.flies_in(&entry.key, self.guard) {
+                        if self.inner.flies_in(&entry.key, guard) {
                             if held {
                                 self.saw(MET);
                             }
+                        } else if self.inner.flies_in(&entry.key, self.guard) {
+                            self.saw(REFUSED);
                         } else if !resident && !held && !burned && self.spends_flown_note(entry) {
                             self.saw(GAP);
                         }
                     }
                     let before = self.resident();
                     self.inner
-                        .requeue(self.guard, back, tip, INTERVAL, MARGIN, draining);
+                        .requeue(guard, back, tip, INTERVAL, MARGIN, draining);
                     let after = self.resident();
                     for p in after.difference(&before) {
                         prop_assert!(
-                            self.flight.contains_key(p),
-                            "a requeue put back payload {p}, which is in no open flight"
+                            guard == self.guard && self.flight.contains_key(p),
+                            "guard {guard} put back payload {p}, which is not in its flight"
                         );
                         self.saw("a requeue put back an entry of an open flight");
                     }
@@ -4136,6 +4217,11 @@ mod state_machine {
                 Op::EndFlight => {
                     self.inner.end_flight(self.guard);
                     self.flight.clear();
+                }
+                Op::EndRefused => {
+                    if let Some(id) = self.refused {
+                        self.inner.end_flight(id);
+                    }
                 }
                 Op::RememberBurn(key) => self.remember_burn(key),
                 Op::ReleaseNotes(p) => self.release_notes(payload_key(p)),
@@ -4236,6 +4322,8 @@ mod state_machine {
                 "a burn removed a resident entry",
                 "a requeue put back an entry of an open flight",
                 GAP,
+                RESENT,
+                REFUSED,
             ]
             .map(String::from),
         );
@@ -4270,6 +4358,7 @@ mod state_machine {
             mask: 1,
             tip: TIP,
             draining: false,
+            refused: false,
         };
         let cases = [
             (

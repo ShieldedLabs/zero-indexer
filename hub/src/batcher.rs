@@ -680,6 +680,8 @@ fn hold_over(queue: &Queue, tip: &TipTracker, params: BatchParams) -> bool {
 /// the flush actually delivered. A unanimous `AlreadyMined` or `Rejected`, and
 /// a unanimous `Anchor` once the tip is fresh and the observed height is above
 /// the mark, are gone. Anything else is back in the queue.
+/// A flush that starts while another is out takes nothing and returns 0; what
+/// is held waits for the next one.
 /// Public so the cadence is not the only thing that can exercise it: a
 /// flush is the security-critical operation here and it must be testable
 /// directly.
