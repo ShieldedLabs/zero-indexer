@@ -2228,7 +2228,7 @@ mod tests {
         mock.height.store(u64::from(TIP - 5), Ordering::SeqCst);
         let queue = Arc::new(Queue::new());
         queue.hold_unscreened(crate::queue::Entry {
-            key: [7; 32],
+            key: crate::queue::payload_hash(&junk(7)),
             txid: None,
             expiry: Some(TIP - 5 + REORG_ALLOWANCE + 2 * MARGIN),
             tx_bytes: zeroize::Zeroizing::new(junk(7)),

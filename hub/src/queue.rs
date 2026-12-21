@@ -329,8 +329,10 @@ struct InFlight {
     lane: Lane,
     bytes: usize,
     bundle_keys: Vec<[u8; 32]>,
-    /// Cleared when a burn judges the entry, so the note is free again.
     nullifiers: Vec<[u8; 32]>,
+    /// Set when a burn judges the entry: `nullifiers` no longer count as
+    /// held, so the note is free again.
+    released: bool,
     txid: Option<String>,
     /// The id of the flight that holds the entry, from
     /// [`Inner::begin_flight`].
@@ -379,6 +381,11 @@ struct Inner {
     proven_budget: u32,
     /// The cost cap of the unverified lane.
     unverified_budget: u32,
+}
+
+/// The key of an entry with these bytes.
+pub(crate) fn payload_hash(tx_bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(tx_bytes).into()
 }
 
 /// Keys an anchor mark tracks. A keyless entry uses the hash of its bytes.
@@ -519,6 +526,7 @@ impl Inner {
                         bytes: entry.tx_bytes.len(),
                         bundle_keys: entry.bundle_keys.clone(),
                         nullifiers: entry.nullifiers.clone(),
+                        released: false,
                         txid: entry.txid.clone(),
                         flight,
                     },
@@ -533,6 +541,15 @@ impl Inner {
         self.in_flight
             .get(key)
             .is_some_and(|held| held.flight == flight)
+    }
+
+    /// Whether `entry` has the bytes, bundle keys and nullifiers it was
+    /// admitted with, by its key and its flight record.
+    fn is_as_flown(&self, entry: &Entry) -> bool {
+        payload_hash(&entry.tx_bytes) == entry.key
+            && self.in_flight.get(&entry.key).is_some_and(|held| {
+                held.bundle_keys == entry.bundle_keys && held.nullifiers == entry.nullifiers
+            })
     }
 
     /// The locked body of [`FlightGuard`]'s drop: forget the records of
@@ -561,12 +578,12 @@ impl Inner {
         }
     }
 
-    /// Clear the nullifiers of a burned entry still in flight. The burn set
+    /// Free the notes of a burned entry still in flight. The burn set
     /// holds bundle keys and payload hashes, so a new proof of the note is
     /// admitted.
     fn release_notes(&mut self, key: &[u8; 32]) {
         if let Some(flight) = self.in_flight.get_mut(key) {
-            flight.nullifiers.clear();
+            flight.released = true;
         }
     }
 
@@ -630,6 +647,11 @@ impl Inner {
             // `holds_any` reads resident holders only. Another flight's
             // entry is that flight's to take back.
             if !self.flies_in(&entry.key, flight) {
+                continue;
+            }
+            // An entry's fields are public, and `insert` indexes them. One
+            // altered while it was out never passed the screen.
+            if !self.is_as_flown(&entry) {
                 continue;
             }
             if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
@@ -730,7 +752,8 @@ impl Inner {
         if bytes != self.bytes || lanes != self.lanes {
             return Err("the byte or lane counts are not the resident entries'".into());
         }
-        for (key, flight) in &self.in_flight {
+        let unreleased = || self.in_flight.iter().filter(|(_, flown)| !flown.released);
+        for (key, flight) in unreleased() {
             for nullifier in &flight.nullifiers {
                 if self
                     .nullifiers
@@ -739,9 +762,7 @@ impl Inner {
                 {
                     return Err("another resident entry holds an unreleased flight's note".into());
                 }
-                if self
-                    .in_flight
-                    .iter()
+                if unreleased()
                     .any(|(other, flown)| other != key && flown.nullifiers.contains(nullifier))
                 {
                     return Err("two in-flight entries hold one unreleased note".into());
@@ -759,7 +780,7 @@ impl Inner {
                 || self
                     .in_flight
                     .values()
-                    .any(|flight| flight.nullifiers.contains(nullifier))
+                    .any(|flight| !flight.released && flight.nullifiers.contains(nullifier))
         })
     }
 
@@ -1296,7 +1317,7 @@ impl Queue {
             return Admission::Refused(Refusal::Rejected);
         }
 
-        let key: [u8; 32] = Sha256::digest(tx_bytes).into();
+        let key = payload_hash(tx_bytes);
 
         // First look: a duplicate, a burned proof, a tight expiry or a full
         // lane is answered before any proof is verified.
@@ -1552,7 +1573,9 @@ impl FlightGuard<'_> {
     /// flush offers them again. Returns how many were reinserted.
     ///
     /// Only this flight's batch comes back. Any other entry, such as one from
-    /// [`Queue::drain_shuffled`] or another flight's batch, is dropped.
+    /// [`Queue::drain_shuffled`] or another flight's batch, is dropped. So is
+    /// an entry whose bytes, bundle keys or nullifiers are not those the
+    /// flight took.
     ///
     /// The byte budget and the lane counts are charged again, and stay within
     /// their caps: admission during the flight charged the batch (see
@@ -2313,7 +2336,7 @@ mod tests {
     /// own: a re-proof of the same notes.
     fn note_holder(nullifiers: Vec<[u8; 32]>) -> Entry {
         Entry {
-            key: [7; 32],
+            key: payload_hash(&[0; 8]),
             txid: Some("held".into()),
             expiry: None,
             tx_bytes: Zeroizing::new(vec![0; 8]),
@@ -2374,6 +2397,7 @@ mod tests {
                 bytes: 0,
                 bundle_keys: vec![[0xEE; 32]],
                 nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
+                released: false,
                 txid: Some("held".into()),
                 flight: 1,
             },
@@ -2486,6 +2510,40 @@ mod tests {
     }
 
     #[test]
+    fn a_requeue_drops_an_entry_altered_while_it_was_out() {
+        // `Entry`'s fields are public. Each alteration keeps the key, so the
+        // flight check passes. The verified entry has every field set; the
+        // keyless one has no bundle keys or nullifiers of its own. A record
+        // whose notes a burn released refuses them too.
+        type Alter = fn(&mut Entry);
+        let alterations: [(&str, Alter); 4] = [
+            ("nothing", |_| {}),
+            ("bytes", |entry| entry.tx_bytes[0] ^= 1),
+            ("bundle keys", |entry| entry.bundle_keys.push([0xEE; 32])),
+            ("nullifiers", |entry| entry.nullifiers.push([0xEE; 32])),
+        ];
+        let keyless = junk(1);
+        for (tx, released) in [
+            (V6_ORCHARD_ONLY, false),
+            (&keyless, false),
+            (&keyless, true),
+        ] {
+            for (what, alter) in alterations {
+                let q = Queue::new();
+                assert!(admitted(q.admit(tx, 100, N, MARGIN)));
+                let (mut batch, flight) = q.begin_flight(100, None);
+                if released {
+                    q.burn(&batch);
+                }
+                alter(&mut batch[0]);
+                let held = usize::from(what == "nothing");
+                assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, held, "{what}");
+                assert_eq!(q.len(), held, "{what}");
+            }
+        }
+    }
+
+    #[test]
     fn two_spends_of_one_note_admitted_at_once_hold_one_entry() {
         // Both pass the first look before either is inserted. The other one
         // is inserted while this one's proofs are checked, so the second look
@@ -2516,7 +2574,7 @@ mod tests {
                 let inner = q.lock();
                 assert_eq!(inner.entries.len(), 1);
                 assert!(
-                    inner.entries.contains_key(&[7; 32]),
+                    inner.entries.contains_key(&payload_hash(&[0; 8])),
                     "the first insert holds the note"
                 );
             } else {
@@ -3154,7 +3212,7 @@ mod tests {
         // make this test pass without exercising the branch it is named for.
         let q = Queue::new();
         let entry = Entry {
-            key: [0xA1; 32],
+            key: payload_hash(&[7; 64]),
             txid: Some("a1".repeat(32)),
             expiry: Some(150),
             tx_bytes: Zeroizing::new(vec![7u8; 64]),
@@ -3500,7 +3558,7 @@ mod tests {
 
     fn returning(seed: u8, expiry: u32) -> Entry {
         Entry {
-            key: [seed; 32],
+            key: payload_hash(&[seed; 64]),
             txid: None,
             expiry: Some(expiry),
             tx_bytes: Zeroizing::new(vec![seed; 64]),
@@ -3692,8 +3750,8 @@ mod tests {
 
 /// A state-machine property test of the queue's indexes and its screen.
 ///
-/// Each case draws a universe of six payloads. A payload hash fixes the
-/// content, as `sha256` does. Bundle keys come from a pool of six and
+/// Each case draws a universe of six payloads. A payload hash is the `sha256`
+/// of its bytes, and fixes the content. Bundle keys come from a pool of six and
 /// nullifiers from a pool of four, so re-signings (a shared bundle key) and
 /// re-proofs (a shared nullifier) are common. The case then runs up to 64
 /// operations on [`Inner`]: those of admission, of `batcher::flush`, and of
@@ -3701,7 +3759,9 @@ mod tests {
 /// requeues and further flushes fall anywhere in a flight; a flush during a
 /// flight takes nothing. A requeue offers any entries outside the queue:
 /// drained or flown, from the open flight or an earlier one, and only the
-/// open flight's come back, through its own guard. After every operation,
+/// open flight's come back, through its own guard. A requeue may alter the
+/// bytes, a bundle key or a nullifier of what it offers, and an altered entry
+/// does not come back. After every operation,
 /// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
 /// scan of the entries, the flight and the burns says it must.
 /// `PROPTEST_CASES` overrides the case count.
@@ -3714,6 +3774,7 @@ mod state_machine {
     use proptest::test_runner::TestRunner;
     use std::cell::RefCell;
     use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::LazyLock;
 
     const CASES: u32 = 4096;
     const PAYLOADS: usize = 6;
@@ -3735,6 +3796,9 @@ mod state_machine {
     const RESENT: &str = "a flush during a flight left a resend of its bytes in the queue";
     /// The guard of a refused flush offered back an entry of the open flight.
     const REFUSED: &str = "a refused flush's guard offered an entry of the open flight";
+    /// A requeue offered an altered entry of its own flight that every other
+    /// check of the requeue passes.
+    const ALTERED: &str = "a requeue refused an altered entry";
 
     fn key(pool: u8, index: usize) -> [u8; 32] {
         let mut key = [0; 32];
@@ -3743,8 +3807,15 @@ mod state_machine {
         key
     }
 
+    fn tx_bytes(p: usize) -> Vec<u8> {
+        vec![u8::try_from(p).unwrap(); 64 + p]
+    }
+
+    static PAYLOAD_KEYS: LazyLock<[[u8; 32]; PAYLOADS]> =
+        LazyLock::new(|| std::array::from_fn(|p| payload_hash(&tx_bytes(p))));
+
     fn payload_key(p: usize) -> [u8; 32] {
-        key(b'p', p)
+        PAYLOAD_KEYS[p]
     }
 
     fn bundle_key(b: usize) -> [u8; 32] {
@@ -3756,8 +3827,10 @@ mod state_machine {
     }
 
     fn payload_of(key: &[u8; 32]) -> usize {
-        assert_eq!(key[0], b'p', "not a payload hash");
-        usize::from(key[31])
+        PAYLOAD_KEYS
+            .iter()
+            .position(|payload| payload == key)
+            .expect("not a payload hash")
     }
 
     #[derive(Clone, Debug)]
@@ -3805,10 +3878,6 @@ mod state_machine {
                 Kind::Unverified => None,
                 Kind::Verified(_) | Kind::Transparent => Some(format!("{p:064x}")),
             }
-        }
-
-        fn tx_bytes(&self, p: usize) -> Vec<u8> {
-            vec![u8::try_from(p).unwrap(); 64 + p]
         }
 
         /// What `admission::inspect` would read of the payload. Its
@@ -3864,6 +3933,33 @@ mod state_machine {
             .prop_map(|(proofs, payloads)| Universe { proofs, payloads })
     }
 
+    /// One change to an entry outside the queue that keeps its key. A bundle
+    /// key or nullifier the entry has is removed, and one it lacks is added.
+    #[derive(Clone, Copy, Debug)]
+    enum Alter {
+        Bytes,
+        BundleKey(usize),
+        Nullifier(usize),
+    }
+
+    impl Alter {
+        fn apply(self, entry: &mut Entry) {
+            fn toggle(keys: &mut Vec<[u8; 32]>, key: [u8; 32]) {
+                match keys.iter().position(|had| *had == key) {
+                    Some(i) => {
+                        keys.remove(i);
+                    }
+                    None => keys.push(key),
+                }
+            }
+            match self {
+                Self::Bytes => entry.tx_bytes[0] ^= 0x80,
+                Self::BundleKey(b) => toggle(&mut entry.bundle_keys, bundle_key(b)),
+                Self::Nullifier(n) => toggle(&mut entry.nullifiers, nullifier(n)),
+            }
+        }
+    }
+
     #[derive(Clone, Debug)]
     enum Op {
         /// `Inner::screen`, then `Inner::hold` if the screen placed it: the
@@ -3881,13 +3977,15 @@ mod state_machine {
         /// `Queue::burn_anchor` on one entry outside the queue.
         BurnAnchor(usize),
         /// `Inner::requeue`, the body of `FlightGuard::requeue`, on the
-        /// entries outside the queue that `mask` picks. `refused` calls it on
-        /// the guard of the last flush that a flight refused, if there is one.
+        /// entries outside the queue that `mask` picks, each with `alter`
+        /// applied. `refused` calls it on the guard of the last flush that a
+        /// flight refused, if there is one.
         Requeue {
             mask: u8,
             tip: u32,
             draining: bool,
             refused: bool,
+            alter: Option<Alter>,
         },
         /// The flight guard drops. The entries outside the queue stay, as a
         /// `Vec<Entry>` can outlive its guard.
@@ -3896,7 +3994,7 @@ mod state_machine {
         EndRefused,
         /// `Inner::remember_burn` on any payload hash or bundle key.
         RememberBurn([u8; 32]),
-        /// `Inner::release_notes` on any payload hash.
+        /// `Inner::release_notes` on one payload in flight.
         ReleaseNotes(usize),
     }
 
@@ -3905,6 +4003,11 @@ mod state_machine {
             (0..PAYLOADS).prop_map(payload_key),
             (0..BUNDLE_KEYS).prop_map(bundle_key),
         ];
+        let alter = prop_oneof![
+            Just(Alter::Bytes),
+            (0..BUNDLE_KEYS).prop_map(Alter::BundleKey),
+            (0..NULLIFIERS).prop_map(Alter::Nullifier),
+        ];
         prop_oneof![
             6 => (0..PAYLOADS).prop_map(Op::Admit),
             1 => (0..PAYLOADS).prop_map(Op::Remove),
@@ -3912,22 +4015,24 @@ mod state_machine {
             3 => Just(Op::BeginFlight),
             1 => (0..8usize).prop_map(Op::Burn),
             1 => (0..8usize).prop_map(Op::BurnAnchor),
-            2 => (
+            4 => (
                 any::<u8>(),
                 prop_oneof![Just(TIP), Just(TIP + 30)],
                 any::<bool>(),
                 prop_oneof![3 => Just(false), 1 => Just(true)],
+                prop_oneof![3 => Just(None), 1 => alter.prop_map(Some)],
             )
-                .prop_map(|(mask, tip, draining, refused)| Op::Requeue {
+                .prop_map(|(mask, tip, draining, refused, alter)| Op::Requeue {
                     mask,
                     tip,
                     draining,
                     refused,
+                    alter,
                 }),
             2 => Just(Op::EndFlight),
             1 => Just(Op::EndRefused),
             1 => burnable.prop_map(Op::RememberBurn),
-            1 => (0..PAYLOADS).prop_map(Op::ReleaseNotes),
+            2 => (0..PAYLOADS).prop_map(Op::ReleaseNotes),
         ]
     }
 
@@ -4047,7 +4152,7 @@ mod state_machine {
         fn admit(&mut self, p: usize) -> Result<(), TestCaseError> {
             let key = payload_key(p);
             let inspected = self.universe.inspect(p);
-            let tx_bytes = self.universe.tx_bytes(p);
+            let tx_bytes = tx_bytes(p);
             let (rule, txids) = self.rule(p);
             let screened = self.inner.screen(
                 &key,
@@ -4087,10 +4192,11 @@ mod state_machine {
         /// notes.
         fn spends_flown_note(&self, entry: &Entry) -> bool {
             self.inner.in_flight.values().any(|flight| {
-                flight
-                    .nullifiers
-                    .iter()
-                    .any(|nullifier| entry.nullifiers.contains(nullifier))
+                !flight.released
+                    && flight
+                        .nullifiers
+                        .iter()
+                        .any(|nullifier| entry.nullifiers.contains(nullifier))
             })
         }
 
@@ -4175,6 +4281,7 @@ mod state_machine {
                     tip,
                     draining,
                     refused,
+                    alter,
                 } => {
                     let guard = match self.refused {
                         Some(id) if refused => id,
@@ -4185,7 +4292,10 @@ mod state_machine {
                         .enumerate()
                         .partition(|(i, _)| *i < 8 && mask & (1 << i) != 0);
                     self.batch = kept.into_iter().map(|(_, entry)| entry).collect();
-                    let back: Vec<Entry> = back.into_iter().map(|(_, entry)| entry).collect();
+                    let mut back: Vec<Entry> = back.into_iter().map(|(_, entry)| entry).collect();
+                    if let Some(alter) = alter {
+                        back.iter_mut().for_each(|entry| alter.apply(entry));
+                    }
                     for entry in &back {
                         let resident = self.inner.entries.contains_key(&entry.key);
                         let held = !resident && self.inner.holds_any(entry);
@@ -4193,12 +4303,21 @@ mod state_machine {
                             .iter()
                             .any(|key| self.inner.burned.contains(key));
                         if self.inner.flies_in(&entry.key, guard) {
-                            if held {
+                            if alter.is_some() {
+                                if !resident && !held && !burned {
+                                    self.saw(ALTERED);
+                                }
+                            } else if held {
                                 self.saw(MET);
                             }
                         } else if self.inner.flies_in(&entry.key, self.guard) {
                             self.saw(REFUSED);
-                        } else if !resident && !held && !burned && self.spends_flown_note(entry) {
+                        } else if alter.is_none()
+                            && !resident
+                            && !held
+                            && !burned
+                            && self.spends_flown_note(entry)
+                        {
                             self.saw(GAP);
                         }
                     }
@@ -4207,6 +4326,10 @@ mod state_machine {
                         .requeue(guard, back, tip, INTERVAL, MARGIN, draining);
                     let after = self.resident();
                     for p in after.difference(&before) {
+                        prop_assert!(
+                            alter.is_none(),
+                            "a requeue put back payload {p} with {alter:?}"
+                        );
                         prop_assert!(
                             guard == self.guard && self.flight.contains_key(p),
                             "guard {guard} put back payload {p}, which is not in its flight"
@@ -4224,7 +4347,12 @@ mod state_machine {
                     }
                 }
                 Op::RememberBurn(key) => self.remember_burn(key),
-                Op::ReleaseNotes(p) => self.release_notes(payload_key(p)),
+                Op::ReleaseNotes(i) => {
+                    let flown = self.flight.keys().copied().cycle().nth(i);
+                    if let Some(p) = flown {
+                        self.release_notes(payload_key(p));
+                    }
+                }
             }
             Ok(())
         }
@@ -4247,23 +4375,20 @@ mod state_machine {
                 let p = payload_of(&entry.key);
                 let bundle_keys: BTreeSet<_> =
                     u.bundle_keys(p).into_iter().map(bundle_key).collect();
+                prop_assert_eq!(&*entry.tx_bytes, &tx_bytes(p));
                 prop_assert_eq!(keys(&entry.bundle_keys), bundle_keys);
                 prop_assert_eq!(keys(&entry.nullifiers), notes(p));
             }
-            // One flight record per payload of the flight, with its notes
-            // until a burn releases them.
+            // One flight record per payload of the flight, with its notes,
+            // released once a burn judges it.
             let flown: BTreeSet<usize> = self.inner.in_flight.keys().map(payload_of).collect();
             let planned: BTreeSet<usize> = self.flight.keys().copied().collect();
             prop_assert_eq!(flown, planned);
             for (p, released) in &self.flight {
                 let record = &self.inner.in_flight[&payload_key(*p)];
                 prop_assert_eq!(record.flight, self.guard);
-                let want = if *released {
-                    BTreeSet::new()
-                } else {
-                    notes(*p)
-                };
-                prop_assert_eq!(keys(&record.nullifiers), want);
+                prop_assert_eq!(record.released, *released);
+                prop_assert_eq!(keys(&record.nullifiers), notes(*p));
             }
             for key in &self.burned {
                 prop_assert!(self.inner.burned.contains(key), "a burn was forgotten");
@@ -4324,6 +4449,7 @@ mod state_machine {
                 GAP,
                 RESENT,
                 REFUSED,
+                ALTERED,
             ]
             .map(String::from),
         );
@@ -4359,6 +4485,7 @@ mod state_machine {
             tip: TIP,
             draining: false,
             refused: false,
+            alter: None,
         };
         let cases = [
             (
