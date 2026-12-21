@@ -1405,13 +1405,25 @@ pub(crate) mod tests {
 
         // Each is taken while the next block is on its branch.
         let (nu7, nu8) = (mainnet::NU7.0, mainnet::NU8.0);
-        assert!(matches!(admit(PROVEN_A, nu7 - 2), Admission::Admitted { .. }));
-        assert!(matches!(admit(V7_PROVEN_A, nu8 - 1), Admission::Admitted { .. }));
+        assert!(matches!(
+            admit(PROVEN_A, nu7 - 2),
+            Admission::Admitted { .. }
+        ));
+        assert!(matches!(
+            admit(V7_PROVEN_A, nu8 - 1),
+            Admission::Admitted { .. }
+        ));
         // Each is refused once the next block is on another branch: a wallet
         // that missed an upgrade, or one that signed for an upgrade too early.
-        assert_eq!(admit(PROVEN_A, nu7 - 1), Admission::Refused(Refusal::Rejected));
+        assert_eq!(
+            admit(PROVEN_A, nu7 - 1),
+            Admission::Refused(Refusal::Rejected)
+        );
         assert_eq!(admit(PROVEN_A, nu8), Admission::Refused(Refusal::Rejected));
-        assert_eq!(admit(V7_PROVEN_A, nu8 - 2), Admission::Refused(Refusal::Rejected));
+        assert_eq!(
+            admit(V7_PROVEN_A, nu8 - 2),
+            Admission::Refused(Refusal::Rejected)
+        );
 
         // A queue built by `new`, as on regtest, leaves the branch to the node.
         assert!(matches!(
