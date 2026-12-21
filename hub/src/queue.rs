@@ -570,8 +570,8 @@ impl Inner {
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
     }
 
-    /// The locked body of [`Queue::requeue`]. `draining` is read under the
-    /// same lock.
+    /// The locked body of [`FlightGuard::requeue`]. `draining` is read under
+    /// the same lock.
     fn requeue(
         &mut self,
         entries: Vec<Entry>,
@@ -587,6 +587,12 @@ impl Inner {
 
         let mut out = Requeued::default();
         for mut entry in entries {
+            // The open flight's batch only. Another entry, such as a drained
+            // one, can spend the note of an unreleased in-flight entry, and
+            // `holds_any` reads resident holders only.
+            if !self.in_flight.contains_key(&entry.key) {
+                continue;
+            }
             if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
                 continue;
             }
@@ -1087,6 +1093,13 @@ impl Queue {
         self
     }
 
+    /// Hold `entry` as built, unscreened, so a test can start from an entry
+    /// that no committed fixture gives.
+    #[cfg(test)]
+    pub(crate) fn hold_unscreened(&self, entry: Entry) {
+        self.lock().insert(entry);
+    }
+
     /// Start the holdoff at `height`. The tip tracker calls this when it
     /// becomes ready, while it still holds its own lock.
     pub fn note_hold(&self, height: u32) {
@@ -1378,9 +1391,10 @@ impl Queue {
         })
     }
 
-    /// Record a unanimous `Anchor` at `height`. Called before [`Self::requeue`],
-    /// so a returning copy dropped because a resend is already resident still
-    /// leaves its keys here. A key already recorded keeps its height.
+    /// Record a unanimous `Anchor` at `height`. Called before
+    /// [`FlightGuard::requeue`], so a returning copy dropped because a resend
+    /// is already resident still leaves its keys here. A key already recorded
+    /// keeps its height.
     pub fn note_anchor<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>, height: u32) {
         let mut inner = self.lock();
         for entry in entries {
@@ -1388,31 +1402,6 @@ impl Queue {
                 inner.anchored.insert(key, height);
             }
         }
-    }
-
-    /// Put back entries a flush drained but could not get a verdict on, so the
-    /// next flush offers them again. Returns how many were reinserted.
-    ///
-    /// The byte budget and the lane counts are charged again. For a batch from
-    /// [`begin_flight`](Self::begin_flight) they stay within their caps:
-    /// admission during the flight charged that batch (see
-    /// `Inner::flight_load`), so the queue refilled only into the room the
-    /// batch left. A batch from [`drain_shuffled`](Self::drain_shuffled) is
-    /// not charged, and can overrun them.
-    ///
-    /// Same bytes or same proofs already resident (a shim resent during the
-    /// window) win, and the returning copy is dropped, so no key is ever counted
-    /// twice.
-    pub fn requeue(
-        &self,
-        entries: Vec<Entry>,
-        tip: u32,
-        flush_interval: u32,
-        mining_margin: u32,
-    ) -> Requeued {
-        let mut inner = self.lock();
-        let draining = self.is_draining();
-        inner.requeue(entries, tip, flush_interval, mining_margin, draining)
     }
 
     /// Number of entries currently held. For the hub operator's own metrics
@@ -1467,6 +1456,33 @@ impl Queue {
 pub struct FlightGuard<'a> {
     queue: &'a Queue,
     armed: bool,
+}
+
+impl FlightGuard<'_> {
+    /// Put back entries of this flight that got no verdict, so the next
+    /// flush offers them again. Returns how many were reinserted.
+    ///
+    /// Only this flight's batch comes back. Any other entry, such as one from
+    /// [`Queue::drain_shuffled`], is dropped.
+    ///
+    /// The byte budget and the lane counts are charged again, and stay within
+    /// their caps: admission during the flight charged the batch (see
+    /// `Inner::flight_load`), so the queue refilled only into the room the
+    /// batch left.
+    ///
+    /// An entry whose bytes, proofs or notes are resident again (a shim
+    /// resent during the window) is dropped, so no key is ever counted twice.
+    pub fn requeue(
+        &self,
+        entries: Vec<Entry>,
+        tip: u32,
+        flush_interval: u32,
+        mining_margin: u32,
+    ) -> Requeued {
+        let mut inner = self.queue.lock();
+        let draining = self.queue.is_draining();
+        inner.requeue(entries, tip, flush_interval, mining_margin, draining)
+    }
 }
 
 impl Drop for FlightGuard<'_> {
@@ -2150,11 +2166,14 @@ mod tests {
     fn a_requeue_drops_an_entry_whose_proofs_were_burned_meanwhile() {
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
+        let (out, flight) = q.begin_flight(100, None);
         // Another signing of the same proofs, judged while the first was out.
-        assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
-        q.burn(&q.drain_shuffled());
-        assert_eq!(q.requeue(out, 100, N, MARGIN).held, 0);
+        // The flight refuses that signing at the door, so its burn is
+        // recorded directly.
+        for key in admission::inspect(PROVEN_A_RESIGNED).bundle_keys {
+            q.lock().remember_burn(key);
+        }
+        assert_eq!(flight.requeue(out, 100, N, MARGIN).held, 0);
         assert!(q.is_empty());
     }
 
@@ -2166,7 +2185,8 @@ mod tests {
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
         let mut last = Requeued::default();
         for _ in 0..=MAX_REQUEUE_ATTEMPTS {
-            last = q.requeue(q.drain_shuffled(), 100, N, MARGIN);
+            let (batch, flight) = q.begin_flight(100, None);
+            last = flight.requeue(batch, 100, N, MARGIN);
         }
         assert_eq!(last.dropped_exhausted, 1);
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
@@ -2174,13 +2194,18 @@ mod tests {
 
     #[test]
     fn a_requeue_drops_a_copy_whose_proofs_are_held_again() {
-        // A shim resent a re-signing while the batch was out. Both carry the same
-        // proofs, so one entry is all they may hold.
+        // A re-signing is resident when the batch comes back. Both carry the
+        // same proofs, so one entry is all they may hold. The flight refuses
+        // the re-signing at the door, so it is inserted directly.
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let batch = q.drain_shuffled();
-        assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        let (batch, flight) = q.begin_flight(100, None);
+        let resigned = Queue::new();
+        assert!(admitted(resigned.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
+        for entry in resigned.drain_shuffled() {
+            q.lock().insert(entry);
+        }
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
     }
 
@@ -2286,14 +2311,35 @@ mod tests {
 
     #[test]
     fn a_requeue_drops_an_entry_whose_note_is_held_again() {
-        // A re-proof of the same note was admitted while the batch was out.
+        // A re-proof of the same note is resident when the batch comes back.
+        // The flight refuses it at the door, so it is inserted directly.
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
         q.lock().insert(note_holder(spent));
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_drained_entry_cannot_take_back_a_note_in_flight() {
+        // The sequence `state_machine` found: an entry drained outside any
+        // flight, a re-proof of its note admitted and flown, and the drained
+        // entry requeued during that flight. `holds_any` reads resident
+        // holders only, so the requeue held the note a second time beside the
+        // unreleased flight entry. No fixture re-proves the note, so the
+        // re-proof is inserted directly.
+        let q = Queue::new();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let drained = q.drain_shuffled();
+        let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+        q.lock().insert(note_holder(spent));
+        let (batch, flight) = q.begin_flight(100, None);
+        assert_eq!(flight.requeue(drained, 100, N, MARGIN).held, 0);
+        assert!(q.is_empty());
+        assert_eq!(q.lock().well_formed(), Ok(()));
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
     }
 
     #[test]
@@ -2350,7 +2396,7 @@ mod tests {
             let (batch, flight) = q.begin_flight(100, None);
             assert!(q.lock().nullifiers.is_empty());
             if requeued {
-                assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 1);
+                assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
             }
             drop(flight);
             assert_eq!(
@@ -2390,9 +2436,10 @@ mod tests {
 
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
+        let (out, flight) = q.begin_flight(100, None);
         assert!(admitted(q.admit(&first, 100, N, MARGIN)));
-        assert_eq!(q.requeue(out, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(out, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(&other, 100, N, MARGIN)));
         let lanes: Vec<Lane> = q
             .drain_shuffled()
@@ -2466,13 +2513,14 @@ mod tests {
             N,
             MARGIN
         )));
-        let parent: Vec<Entry> = q
-            .drain_shuffled()
+        let (batch, flight) = q.begin_flight(100, None);
+        let parent: Vec<Entry> = batch
             .into_iter()
             .filter(|entry| !entry.bundle_keys.is_empty())
             .collect();
         assert!(parent[0].has_child);
-        assert_eq!(q.requeue(parent, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(parent, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(
             &second_leg(V6_ORCHARD_ONLY, 2000),
             100,
@@ -2509,14 +2557,15 @@ mod tests {
             N,
             MARGIN
         )));
-        let (parent, leg): (Vec<Entry>, Vec<Entry>) = q
-            .drain_shuffled()
+        let (batch, flight) = q.begin_flight(100, None);
+        let (parent, leg): (Vec<Entry>, Vec<Entry>) = batch
             .into_iter()
             .partition(|entry| !entry.bundle_keys.is_empty());
         let mut parent = parent;
         parent[0].has_child = false;
-        assert_eq!(q.requeue(parent, 100, N, MARGIN).held, 1);
-        assert_eq!(q.requeue(leg, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(parent, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(leg, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(
             &second_leg(V6_ORCHARD_ONLY, 2000),
             100,
@@ -2747,10 +2796,11 @@ mod tests {
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         let _ = q.admit(&junk(2), 100, N, MARGIN);
         let _ = q.admit(&junk(3), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         assert!(q.is_empty());
 
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 3);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 3);
+        drop(flight);
         assert_eq!(q.len(), 3);
         assert_eq!(
             q.admit(&junk(4), 100, N, MARGIN),
@@ -2772,44 +2822,15 @@ mod tests {
         // entry resident already; the returning copy is dropped, not stacked.
         let q = Queue::with_capacity(200);
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
+        drop(flight);
         assert_eq!(q.len(), 1);
         // 64 held, so two more 64-byte entries fit under 200 and a third does not.
         let _ = q.admit(&junk(2), 100, N, MARGIN);
         let _ = q.admit(&junk(3), 100, N, MARGIN);
         assert_eq!(q.len(), 3, "only one copy of the resent bytes was charged");
-    }
-
-    #[test]
-    fn an_uncharged_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
-        // `drain_shuffled` charges no flight, so the queue refilled while the
-        // batch was out. Both sets were admitted,
-        // both admissions were promises; the older one is honoured by holding
-        // it, the door refuses until the next flush clears the overrun.
-        let q = Queue::with_capacity(200);
-        let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let _ = q.admit(&junk(2), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
-        let _ = q.admit(&junk(3), 100, N, MARGIN);
-        let _ = q.admit(&junk(4), 100, N, MARGIN);
-        let _ = q.admit(&junk(5), 100, N, MARGIN);
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
-        assert_eq!(
-            q.len(),
-            5,
-            "an admitted entry is never evicted, from either side"
-        );
-        assert_eq!(
-            q.admit(&junk(6), 100, N, MARGIN),
-            Admission::Refused(Refusal::Full)
-        );
-        assert_eq!(q.drain_shuffled().len(), 5);
-        assert!(matches!(
-            q.admit(&junk(6), 100, N, MARGIN),
-            Admission::Admitted { .. }
-        ));
     }
 
     #[test]
@@ -2966,12 +2987,12 @@ mod tests {
         // exactly the entries the ordered shutdown exists to protect.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         assert_eq!(batch.len(), 1);
 
         q.begin_draining();
         assert_eq!(
-            q.requeue(batch, 100, N, MARGIN).held,
+            flight.requeue(batch, 100, N, MARGIN).held,
             1,
             "a drain closes the door to NEW work, not to work already promised"
         );
@@ -3007,7 +3028,8 @@ mod tests {
 
         // Tip 200 is past the entry's expiry of 150, so no future flush can
         // publish it.
-        let outcome = q.requeue(vec![entry], 200, N, MARGIN);
+        let (batch, flight) = flown(&q, vec![entry], 100);
+        let outcome = flight.requeue(batch, 200, N, MARGIN);
         assert_eq!(
             outcome,
             Requeued {
@@ -3031,13 +3053,13 @@ mod tests {
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
 
-        // Round-trip it through drain/requeue until the attempts run out. Each
-        // pass is one flush that failed to place it.
+        // Round-trip it through a flight and a requeue until the attempts run
+        // out. Each pass is one flush that failed to place it.
         let mut last = Requeued::default();
         for _ in 0..MAX_REQUEUE_ATTEMPTS + 1 {
-            let batch = q.drain_shuffled();
+            let (batch, flight) = q.begin_flight(100, None);
             assert_eq!(batch.len(), 1);
-            last = q.requeue(batch, 100, N, MARGIN);
+            last = flight.requeue(batch, 100, N, MARGIN);
         }
 
         assert_eq!(
@@ -3304,8 +3326,8 @@ mod tests {
         // the boundary at 120 (124) and misses 141 + 4.
         let q = Queue::new();
         assert!(admitted(q.admit(&expiring_at(125), 100, N, MARGIN)));
-        let (batch, _flight) = q.begin_flight(119, None);
-        let out = q.requeue(batch, 119, N, MARGIN);
+        let (batch, flight) = q.begin_flight(119, None);
+        let out = flight.requeue(batch, 119, N, MARGIN);
         assert_eq!(out.dropped_expired, 1);
         assert!(q.is_empty());
     }
@@ -3317,11 +3339,20 @@ mod tests {
         // deadline is 144, which drops both. These never pass admission at
         // tip 120; they are already out with a flush.
         let q = Queue::new();
-        q.note_hold(100);
+        let (batch, flight) = flown(&q, vec![returning(1, 126), returning(2, 125)], 100);
         q.begin_draining();
-        let out = q.requeue(vec![returning(1, 126), returning(2, 125)], 120, N, MARGIN);
+        let out = flight.requeue(batch, 120, N, MARGIN);
         assert_eq!(out.held, 1);
         assert_eq!(out.dropped_expired, 1);
+    }
+
+    /// Hold `entries` as built, then take them in a flight whose hold starts
+    /// at `hold_at`, as a flush does.
+    fn flown(q: &Queue, entries: Vec<Entry>, hold_at: u32) -> (Vec<Entry>, FlightGuard<'_>) {
+        for entry in entries {
+            q.hold_unscreened(entry);
+        }
+        q.begin_flight(hold_at, None)
     }
 
     fn returning(seed: u8, expiry: u32) -> Entry {
@@ -3426,9 +3457,9 @@ mod tests {
         // briefly unreachable, and that entry must survive to the next flush.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
 
-        let outcome = q.requeue(batch, 100, N, MARGIN);
+        let outcome = flight.requeue(batch, 100, N, MARGIN);
         assert_eq!(
             outcome,
             Requeued {
@@ -3455,7 +3486,7 @@ mod tests {
             Admission::Refused(Refusal::Full),
             "the bytes in flight count against the budget"
         );
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 2);
         drop(flight);
         assert_eq!(q.lock().bytes, budget);
     }
@@ -3475,7 +3506,7 @@ mod tests {
             q.admit(&junk(0xfe), 100, N, MARGIN),
             Admission::Refused(Refusal::Full)
         );
-        q.requeue(batch, 100, N, MARGIN);
+        flight.requeue(batch, 100, N, MARGIN);
         drop(flight);
         assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
     }
@@ -3500,7 +3531,7 @@ mod tests {
                     break;
                 }
             }
-            q.requeue(batch, 100, N, MARGIN);
+            flight.requeue(batch, 100, N, MARGIN);
             drop(flight);
             let lanes = q.lock().lanes;
             assert!(
