@@ -204,6 +204,7 @@ impl Inspected {
             underpaid: false,
             breaks_v7_rules: false,
             pays_into_sapling: false,
+            branch: None,
             pending: needs_proof.then_some(Pending {
                 orchard: None,
                 ironwood: None,
