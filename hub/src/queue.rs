@@ -329,6 +329,9 @@ struct InFlight {
     /// Cleared when a burn judges the entry, so the note is free again.
     nullifiers: Vec<[u8; 32]>,
     txid: Option<String>,
+    /// The id of the flight that holds the entry, from
+    /// [`Inner::begin_flight`].
+    flight: u64,
 }
 
 struct Inner {
@@ -346,9 +349,13 @@ struct Inner {
     /// observed height is above the mark. A later `Accepted` does not remove a
     /// key. A burn does.
     anchored: AnchorMarks,
-    /// The batch of the flush that runs now, by payload hash. Filled in
-    /// [`Queue::begin_flight`] and cleared when its [`FlightGuard`] drops.
+    /// The batches of the flushes that run now, by payload hash. Filled in
+    /// [`Queue::begin_flight`]. When a [`FlightGuard`] drops, its own
+    /// flight's records go.
     in_flight: HashMap<[u8; 32], InFlight>,
+    /// The id of the last flight begun. Each [`FlightGuard`] carries the id
+    /// of its own flight.
+    flights: u64,
     /// The tip the holdoff counts from. `None` until the cadence binds the
     /// queue and the tip is ready, or a flush starts.
     hold_from: Option<u32>,
@@ -479,8 +486,11 @@ impl Inner {
 
     /// The locked body of [`Queue::begin_flight`]: drain, spend `boundary`,
     /// and record a non-empty batch in flight, with the holdoff from
-    /// `hold_at`. The batch is not shuffled.
-    fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> Vec<Entry> {
+    /// `hold_at`. The batch is not shuffled. Returns the batch and the id of
+    /// its flight.
+    fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> (Vec<Entry>, u64) {
+        self.flights += 1;
+        let flight = self.flights;
         let batch = self.drain();
         if let Some(boundary) = boundary {
             self.spend(boundary);
@@ -497,11 +507,25 @@ impl Inner {
                         bundle_keys: entry.bundle_keys.clone(),
                         nullifiers: entry.nullifiers.clone(),
                         txid: entry.txid.clone(),
+                        flight,
                     },
                 );
             }
         }
-        batch
+        (batch, flight)
+    }
+
+    /// Whether flight `flight` holds the entry with payload hash `key`.
+    fn flies_in(&self, key: &[u8; 32], flight: u64) -> bool {
+        self.in_flight
+            .get(key)
+            .is_some_and(|held| held.flight == flight)
+    }
+
+    /// The locked body of [`FlightGuard`]'s drop: forget the records of
+    /// flight `flight` and of no other.
+    fn end_flight(&mut self, flight: u64) {
+        self.in_flight.retain(|_, held| held.flight != flight);
     }
 
     /// Undo [`Self::insert`].
@@ -570,10 +594,11 @@ impl Inner {
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
     }
 
-    /// The locked body of [`FlightGuard::requeue`]. `draining` is read under
-    /// the same lock.
+    /// The locked body of [`FlightGuard::requeue`], for flight `flight`.
+    /// `draining` is read under the same lock.
     fn requeue(
         &mut self,
+        flight: u64,
         entries: Vec<Entry>,
         tip: u32,
         flush_interval: u32,
@@ -587,10 +612,11 @@ impl Inner {
 
         let mut out = Requeued::default();
         for mut entry in entries {
-            // The open flight's batch only. Another entry, such as a drained
-            // one, can spend the note of an unreleased in-flight entry, and
-            // `holds_any` reads resident holders only.
-            if !self.in_flight.contains_key(&entry.key) {
+            // This flight's batch only. Another entry, such as a drained one,
+            // can spend the note of an unreleased in-flight entry, and
+            // `holds_any` reads resident holders only. Another flight's
+            // entry is that flight's to take back.
+            if !self.flies_in(&entry.key, flight) {
                 continue;
             }
             if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
@@ -1058,6 +1084,7 @@ impl Queue {
                 burned: Burned::default(),
                 anchored: AnchorMarks::default(),
                 in_flight: HashMap::new(),
+                flights: 0,
                 hold_from: None,
                 hold_span: HOLDOFF_BLOCKS,
                 spent_boundary: None,
@@ -1319,11 +1346,16 @@ impl Queue {
         hold_at: u32,
         boundary: Option<u32>,
     ) -> (Vec<Entry>, FlightGuard<'_>) {
-        let mut batch = self.lock().begin_flight(hold_at, boundary);
+        let (mut batch, flight) = self.lock().begin_flight(hold_at, boundary);
         let armed = !batch.is_empty();
 
         batch.shuffle(&mut rand::rng());
-        (batch, FlightGuard { queue: self, armed })
+        let guard = FlightGuard {
+            queue: self,
+            flight,
+            armed,
+        };
+        (batch, guard)
     }
 
     /// Remove each entry that a flush at `at` cannot get mined in time, and
@@ -1453,8 +1485,13 @@ impl Queue {
 
 /// Holds a flush's batch against the budget. Dropping it clears the flight,
 /// also when the `flush` future is dropped part way.
+///
+/// The cadence runs one flush at a time, but nothing here requires it. Each
+/// guard carries the id of its own flight, so when flights overlap, each one
+/// takes back and clears only its own batch.
 pub struct FlightGuard<'a> {
     queue: &'a Queue,
+    flight: u64,
     armed: bool,
 }
 
@@ -1463,7 +1500,7 @@ impl FlightGuard<'_> {
     /// flush offers them again. Returns how many were reinserted.
     ///
     /// Only this flight's batch comes back. Any other entry, such as one from
-    /// [`Queue::drain_shuffled`], is dropped.
+    /// [`Queue::drain_shuffled`] or another flight's batch, is dropped.
     ///
     /// The byte budget and the lane counts are charged again, and stay within
     /// their caps: admission during the flight charged the batch (see
@@ -1481,14 +1518,21 @@ impl FlightGuard<'_> {
     ) -> Requeued {
         let mut inner = self.queue.lock();
         let draining = self.queue.is_draining();
-        inner.requeue(entries, tip, flush_interval, mining_margin, draining)
+        inner.requeue(
+            self.flight,
+            entries,
+            tip,
+            flush_interval,
+            mining_margin,
+            draining,
+        )
     }
 }
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.queue.lock().in_flight.clear();
+            self.queue.lock().end_flight(self.flight);
         }
     }
 }
@@ -2279,6 +2323,7 @@ mod tests {
                 bundle_keys: vec![[0xEE; 32]],
                 nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
                 txid: Some("held".into()),
+                flight: 1,
             },
         );
         assert_eq!(
@@ -2340,6 +2385,24 @@ mod tests {
         assert!(q.is_empty());
         assert_eq!(q.lock().well_formed(), Ok(()));
         assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
+    }
+
+    #[test]
+    fn overlapping_flights_each_take_back_only_their_own_batch() {
+        // The cadence runs one flush at a time, but `flush` and
+        // `begin_flight` are public. With two flights out, neither takes
+        // back the other's batch, and the earlier one's drop leaves the
+        // later one its records.
+        let q = Queue::new();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let (first, earlier) = q.begin_flight(100, None);
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+        let (second, later) = q.begin_flight(100, None);
+        assert_eq!(later.requeue(first, 100, N, MARGIN).held, 0);
+        drop(earlier);
+        assert_eq!(q.lock().in_flight.len(), 1);
+        assert_eq!(later.requeue(second, 100, N, MARGIN).held, 1);
+        assert_eq!(q.lock().well_formed(), Ok(()));
     }
 
     #[test]
@@ -3791,6 +3854,9 @@ mod state_machine {
         batch: Vec<Entry>,
         /// The flight's payloads, and whether a burn released its notes.
         flight: BTreeMap<usize, bool>,
+        /// The id of the last flight begun, which the flight guard carries;
+        /// 0 before the first.
+        guard: u64,
         /// Every key passed to `remember_burn`.
         burned: BTreeSet<[u8; 32]>,
         /// How often each rule decided, and each other state the test must
@@ -3805,6 +3871,7 @@ mod state_machine {
                 inner: Queue::new().inner.into_inner().unwrap(),
                 batch: Vec::new(),
                 flight: BTreeMap::new(),
+                guard: 0,
                 burned: BTreeSet::new(),
                 seen: BTreeMap::new(),
             }
@@ -3960,7 +4027,8 @@ mod state_machine {
                 Op::BeginFlight => {
                     if self.flight.is_empty() {
                         let boundary = next_flush_height(TIP, INTERVAL);
-                        let batch = self.inner.begin_flight(TIP, Some(boundary));
+                        let (batch, guard) = self.inner.begin_flight(TIP, Some(boundary));
+                        self.guard = guard;
                         self.flight = batch
                             .iter()
                             .map(|entry| (payload_of(&entry.key), false))
@@ -4003,7 +4071,7 @@ mod state_machine {
                         let burned = anchor_keys(entry)
                             .iter()
                             .any(|key| self.inner.burned.contains(key));
-                        if self.inner.in_flight.contains_key(&entry.key) {
+                        if self.inner.flies_in(&entry.key, self.guard) {
                             if held {
                                 self.saw(MET);
                             }
@@ -4012,7 +4080,8 @@ mod state_machine {
                         }
                     }
                     let before = self.resident();
-                    self.inner.requeue(back, tip, INTERVAL, MARGIN, draining);
+                    self.inner
+                        .requeue(self.guard, back, tip, INTERVAL, MARGIN, draining);
                     let after = self.resident();
                     for p in after.difference(&before) {
                         prop_assert!(
@@ -4023,7 +4092,7 @@ mod state_machine {
                     }
                 }
                 Op::EndFlight => {
-                    self.inner.in_flight.clear();
+                    self.inner.end_flight(self.guard);
                     self.flight.clear();
                 }
                 Op::RememberBurn(key) => self.remember_burn(key),
@@ -4060,6 +4129,7 @@ mod state_machine {
             prop_assert_eq!(flown, planned);
             for (p, released) in &self.flight {
                 let record = &self.inner.in_flight[&payload_key(*p)];
+                prop_assert_eq!(record.flight, self.guard);
                 let want = if *released {
                     BTreeSet::new()
                 } else {
