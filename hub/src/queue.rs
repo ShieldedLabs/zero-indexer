@@ -87,7 +87,9 @@ use zeroize::Zeroizing;
 use crate::admission::{self, Inspected, Lane};
 use crate::config::Network;
 use crate::spent::ChainNullifiers;
+use zebra_chain::block::Height;
 use zebra_chain::parameters::constants::activation_heights;
+use zebra_chain::parameters::{Network as ChainNetwork, NetworkUpgrade};
 use zebra_chain::transparent::OutPoint;
 use zero_indexer_wire::lane::{PROVEN_FLUSH_BUDGET, UNVERIFIED_FLUSH_BUDGET};
 
@@ -232,7 +234,8 @@ pub enum Refusal {
     Draining,
     /// The transaction underpays ZIP 317, a V7 transaction breaks a
     /// transaction-local consensus rule (ZIP 248, ZIP 219), a transaction of
-    /// any version pays into the Sapling pool from NU8 (ZIP 219), a proof or
+    /// any version pays into the Sapling pool from NU8 (ZIP 219), its
+    /// consensus branch id is not the next block's, a proof or
     /// signature did not verify, this hub already published these
     /// proofs to a verdict, or the chain has revealed one of its nullifiers, or
     /// this hub holds or relays another verified transaction that spends the
@@ -804,6 +807,20 @@ pub struct Queue {
     /// closes the Sapling pool to new value. `None`, as in a queue built by
     /// `new`, turns that check off.
     sapling_closed_from: Option<u32>,
+    /// The network whose upgrade heights say which consensus branch the next
+    /// block uses. `None`, as in a queue built by `new`, turns that check off.
+    branch_network: Option<ChainNetwork>,
+}
+
+/// The network whose activation heights judge a transaction's consensus
+/// branch. `None` on regtest, whose upgrades activate where its node's config
+/// says; there the node alone judges the branch.
+pub fn branch_network(network: Network) -> Option<ChainNetwork> {
+    match network {
+        Network::Mainnet => Some(ChainNetwork::Mainnet),
+        Network::Testnet => Some(ChainNetwork::new_default_testnet()),
+        Network::Regtest => None,
+    }
 }
 
 /// NU8's activation height on `network`, as `zebra-chain` sets it: where
@@ -856,6 +873,7 @@ impl Queue {
             after_verify: None,
             revealed: Arc::new(ChainNullifiers::new(0)),
             sapling_closed_from: None,
+            branch_network: None,
         }
     }
 
@@ -863,6 +881,13 @@ impl Queue {
     /// that pays into the Sapling pool (ZIP 219). Give it [`nu8_activation`].
     pub fn closing_sapling_from(mut self, height: Option<u32>) -> Self {
         self.sapling_closed_from = height;
+        self
+    }
+
+    /// The same queue, refusing a transaction whose consensus branch id is not
+    /// the one the next block uses on `network`. Give it [`branch_network`].
+    pub fn judging_branch_on(mut self, network: Option<ChainNetwork>) -> Self {
+        self.branch_network = network;
         self
     }
 
@@ -981,6 +1006,18 @@ impl Queue {
                 .is_some_and(|nu8| tip.saturating_add(1) >= nu8)
         {
             return Admission::Refused(Refusal::Rejected);
+        }
+        // A consensus branch id that the next block does not use. The node
+        // refuses it at the flush, after the shim has told the wallet it was
+        // sent, so the wallet never sees the error. A wallet that does not know
+        // an upgrade signs for the branch before it. Judged at `tip + 1`, the
+        // height a wallet builds for, as ZIP 219 is above. A V4 transaction has
+        // no branch id and is not judged here.
+        if let (Some(branch), Some(network)) = (inspected.branch, &self.branch_network) {
+            let next = NetworkUpgrade::current(network, Height(tip.saturating_add(1)));
+            if branch.branch_id() != next.branch_id() {
+                return Admission::Refused(Refusal::Rejected);
+            }
         }
 
         // A copy of a mined transaction: its proofs verify, and it can never be

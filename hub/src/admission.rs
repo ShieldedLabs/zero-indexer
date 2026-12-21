@@ -174,6 +174,11 @@ pub struct Inspected {
     /// is active: [`pays_into_sapling`]. Whether NU8 is active at the height
     /// it would be mined is the queue's call.
     pub pays_into_sapling: bool,
+    /// The upgrade that the consensus branch id names. `None` for V4 and
+    /// older, which carry no branch id, for an id this build does not know,
+    /// and when the bytes do not parse. Whether it is the branch of the block
+    /// that would mine it is the queue's call.
+    pub branch: Option<NetworkUpgrade>,
     pending: Option<Pending>,
 }
 
@@ -250,6 +255,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
         underpaid: false,
         breaks_v7_rules: false,
         pays_into_sapling: false,
+        branch: None,
         pending: None,
     };
 
@@ -274,6 +280,7 @@ pub fn inspect(tx_bytes: &[u8]) -> Inspected {
     inspected.shielded_cost = shielded_cost(&tx);
     inspected.breaks_v7_rules = breaks_v7_rules(&tx, tx_bytes);
     inspected.pays_into_sapling = pays_into_sapling(&tx);
+    inspected.branch = tx.network_upgrade();
 
     if tx.has_orchard_shielded_data() || tx.has_sapling_shielded_data() {
         if let Some(pending) = prove_candidate(&tx) {
@@ -1379,6 +1386,38 @@ pub(crate) mod tests {
         ] {
             assert!(!inspect(bytes).pays_into_sapling);
         }
+    }
+
+    #[test]
+    fn a_branch_the_next_block_does_not_use_is_refused() {
+        use crate::queue::{Admission, Queue, Refusal};
+        use zebra_chain::parameters::constants::activation_heights::mainnet;
+        use zebra_chain::parameters::Network;
+
+        let admit = |bytes: &[u8], tip: u32| {
+            Queue::new()
+                .judging_branch_on(Some(Network::Mainnet))
+                .admit(bytes, tip, 10, 10)
+        };
+        // PROVEN_A signs for NU6.3, and V7_PROVEN_A for NU8.
+        assert_eq!(inspect(PROVEN_A).branch, Some(NetworkUpgrade::Nu6_3));
+        assert_eq!(inspect(V7_PROVEN_A).branch, Some(NetworkUpgrade::Nu8));
+
+        // Each is taken while the next block is on its branch.
+        let (nu7, nu8) = (mainnet::NU7.0, mainnet::NU8.0);
+        assert!(matches!(admit(PROVEN_A, nu7 - 2), Admission::Admitted { .. }));
+        assert!(matches!(admit(V7_PROVEN_A, nu8 - 1), Admission::Admitted { .. }));
+        // Each is refused once the next block is on another branch: a wallet
+        // that missed an upgrade, or one that signed for an upgrade too early.
+        assert_eq!(admit(PROVEN_A, nu7 - 1), Admission::Refused(Refusal::Rejected));
+        assert_eq!(admit(PROVEN_A, nu8), Admission::Refused(Refusal::Rejected));
+        assert_eq!(admit(V7_PROVEN_A, nu8 - 2), Admission::Refused(Refusal::Rejected));
+
+        // A queue built by `new`, as on regtest, leaves the branch to the node.
+        assert!(matches!(
+            Queue::new().admit(PROVEN_A, nu8, 10, 10),
+            Admission::Admitted { .. }
+        ));
     }
 
     #[test]

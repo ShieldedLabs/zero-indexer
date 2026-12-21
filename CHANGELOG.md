@@ -40,6 +40,13 @@ changelog under `zero-indexer`.
   output it spends) at the first flush. It was retried for up to
   `MAX_REQUEUE_ATTEMPTS` flushes, since no rejection pattern matched Zebra's
   wording.
+- The hub refuses at admission a transaction whose consensus branch id is not
+  the one the next block uses, with reason `rejected`. A wallet that did not
+  know NU8 signed for an earlier branch. The hub admitted the transaction, so the
+  shim told the wallet it was sent. Zebra then refused the transaction at each
+  flush ("transaction uses an incorrect consensus branch id"), and the hub
+  requeued it until it expired. The wallet never saw the error. On regtest the
+  node alone judges the branch.
 
 ## v0.3.0 - 2026-12-15
 
