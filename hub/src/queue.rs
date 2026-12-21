@@ -3555,7 +3555,9 @@ mod tests {
 /// re-proofs (a shared nullifier) are common. The case then runs up to 64
 /// operations on [`Inner`]: those of admission, of `batcher::flush`, and of
 /// `Queue::drain_shuffled` and `Queue::drop_expiring`. Admissions, burns and
-/// requeues fall anywhere in a flight. After every operation,
+/// requeues fall anywhere in a flight. A requeue offers any entries outside
+/// the queue: drained or flown, from the open flight or an earlier one, and
+/// only the open flight's come back. After every operation,
 /// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
 /// scan of the entries, the flight and the burns says it must.
 /// `PROPTEST_CASES` overrides the case count.
@@ -3576,6 +3578,14 @@ mod state_machine {
     const TIP: u32 = 100;
     const INTERVAL: u32 = 10;
     const MARGIN: u32 = 2;
+
+    /// A requeue offered an entry from outside the open flight that spends
+    /// the note of an unreleased flight entry, and that every other check of
+    /// the requeue passes.
+    const GAP: &str = "a requeue refused an entry that spends a flight entry's note";
+    /// A requeue offered a flight entry while a resident held one of its
+    /// bundle keys or notes.
+    const MET: &str = "a requeue met a flight entry whose key or note a resident holds";
 
     fn key(pool: u8, index: usize) -> [u8; 32] {
         let mut key = [0; 32];
@@ -3712,21 +3722,20 @@ mod state_machine {
         Admit(usize),
         /// `Inner::remove`, as `Queue::drop_expiring` calls it.
         Remove(usize),
-        /// `Inner::drain`, as `Queue::drain_shuffled` calls it, when no
-        /// flight is open. The entries wait outside the queue, as a
-        /// flight's do.
+        /// `Inner::drain`, as `Queue::drain_shuffled` calls it. The entries
+        /// wait outside the queue beside a flight's.
         Drain,
-        /// `Inner::begin_flight`, when no flight is open and no drained
-        /// entry waits.
+        /// `Inner::begin_flight`, when no flight is open.
         BeginFlight,
         /// `Queue::burn` on one entry outside the queue.
         Burn(usize),
         /// `Queue::burn_anchor` on one entry outside the queue.
         BurnAnchor(usize),
-        /// `Inner::requeue` on the entries outside the queue that `mask`
-        /// picks.
+        /// `Inner::requeue`, the body of `FlightGuard::requeue`, on the
+        /// entries outside the queue that `mask` picks.
         Requeue { mask: u8, tip: u32, draining: bool },
-        /// The flight guard drops.
+        /// The flight guard drops. The entries outside the queue stay, as a
+        /// `Vec<Entry>` can outlive its guard.
         EndFlight,
         /// `Inner::remember_burn` on any payload hash or bundle key.
         RememberBurn([u8; 32]),
@@ -3778,8 +3787,7 @@ mod state_machine {
         universe: Universe,
         inner: Inner,
         /// The entries outside the queue: what `begin_flight` and `drain`
-        /// returned, less what a burn or requeue took. The flight guard's
-        /// drop ends them all.
+        /// returned, less what a burn or requeue took.
         batch: Vec<Entry>,
         /// The flight's payloads, and whether a burn released its notes.
         flight: BTreeMap<usize, bool>,
@@ -3900,6 +3908,17 @@ mod state_machine {
             Ok(())
         }
 
+        /// Whether an unreleased in-flight entry spends one of `entry`'s
+        /// notes.
+        fn spends_flown_note(&self, entry: &Entry) -> bool {
+            self.inner.in_flight.values().any(|flight| {
+                flight
+                    .nullifiers
+                    .iter()
+                    .any(|nullifier| entry.nullifiers.contains(nullifier))
+            })
+        }
+
         fn take(&mut self, i: usize) -> Option<Entry> {
             (!self.batch.is_empty()).then(|| self.batch.remove(i % self.batch.len()))
         }
@@ -3926,20 +3945,20 @@ mod state_machine {
                 Op::Remove(p) => {
                     self.inner.remove(&payload_key(p));
                 }
-                // A drained batch and a flight never wait together.
-                // `Inner::requeue` checks resident holders only
-                // (`holds_any`), so a drained entry requeued while a flight
-                // is open can spend the note of an unreleased flight entry.
-                // No production code requeues a drained batch:
-                // `drain_shuffled` has test callers only.
+                // A drained batch and a flight wait together. Before requeue
+                // was narrowed, this test found a gap: Admit(P0), Drain,
+                // Admit(P1) with P1 a re-proof of P0's note, BeginFlight,
+                // Requeue(P0). `holds_any` reads resident holders only, so
+                // the requeue held the note a second time beside the
+                // unreleased flight entry. That path is closed:
+                // `Inner::requeue` takes back only entries of the open flight,
+                // and `FlightGuard::requeue` is the one way to call it.
                 Op::Drain => {
-                    if self.flight.is_empty() {
-                        let drained = self.inner.drain();
-                        self.batch.extend(drained);
-                    }
+                    let drained = self.inner.drain();
+                    self.batch.extend(drained);
                 }
                 Op::BeginFlight => {
-                    if self.flight.is_empty() && self.batch.is_empty() {
+                    if self.flight.is_empty() {
                         let boundary = next_flush_height(TIP, INTERVAL);
                         let batch = self.inner.begin_flight(TIP, Some(boundary));
                         self.flight = batch
@@ -3978,25 +3997,33 @@ mod state_machine {
                         .partition(|(i, _)| *i < 8 && mask & (1 << i) != 0);
                     self.batch = kept.into_iter().map(|(_, entry)| entry).collect();
                     let back: Vec<Entry> = back.into_iter().map(|(_, entry)| entry).collect();
-                    if back.iter().any(|entry| {
-                        !self.inner.entries.contains_key(&entry.key) && self.inner.holds_any(entry)
-                    }) {
-                        self.saw("a requeue met an entry whose key or note a resident holds");
+                    for entry in &back {
+                        let resident = self.inner.entries.contains_key(&entry.key);
+                        let held = !resident && self.inner.holds_any(entry);
+                        let burned = anchor_keys(entry)
+                            .iter()
+                            .any(|key| self.inner.burned.contains(key));
+                        if self.inner.in_flight.contains_key(&entry.key) {
+                            if held {
+                                self.saw(MET);
+                            }
+                        } else if !resident && !held && !burned && self.spends_flown_note(entry) {
+                            self.saw(GAP);
+                        }
                     }
                     let before = self.resident();
-                    let returning: Vec<usize> =
-                        back.iter().map(|entry| payload_of(&entry.key)).collect();
                     self.inner.requeue(back, tip, INTERVAL, MARGIN, draining);
                     let after = self.resident();
-                    if returning.iter().any(|p| {
-                        self.flight.contains_key(p) && !before.contains(p) && after.contains(p)
-                    }) {
+                    for p in after.difference(&before) {
+                        prop_assert!(
+                            self.flight.contains_key(p),
+                            "a requeue put back payload {p}, which is in no open flight"
+                        );
                         self.saw("a requeue put back an entry of an open flight");
                     }
                 }
                 Op::EndFlight => {
                     self.inner.in_flight.clear();
-                    self.batch.clear();
                     self.flight.clear();
                 }
                 Op::RememberBurn(key) => self.remember_burn(key),
@@ -4096,7 +4123,7 @@ mod state_machine {
                 "admitted",
                 "a burn removed a resident entry",
                 "a requeue put back an entry of an open flight",
-                "a requeue met an entry whose key or note a resident holds",
+                GAP,
             ]
             .map(String::from),
         );
@@ -4105,6 +4132,56 @@ mod state_machine {
                 seen.get(&what).is_some_and(|n| *n > 0),
                 "never seen: {what}"
             );
+        }
+    }
+
+    /// Two requeues, each in a universe where payloads 0 and 1 spend one note
+    /// under bundle keys of their own:
+    /// - [`GAP`], the sequence in the comment in `Model::apply`. The flight
+    ///   check refuses the drained P0.
+    /// - [`MET`], which the random cases reach a few times a run: a flight
+    ///   entry's notes released with no burn, and a re-proof admitted
+    ///   meanwhile. `holds_any` refuses P0. In production only a burn
+    ///   releases notes, and a burned entry is not requeued.
+    #[test]
+    fn the_rare_requeues_put_back_nothing() {
+        let universe = Universe {
+            proofs: vec![BTreeSet::from([0]), BTreeSet::from([0])],
+            payloads: [0, 1]
+                .map(|b| Payload {
+                    kind: Kind::Verified(BTreeSet::from([b])),
+                    expiry: None,
+                })
+                .to_vec(),
+        };
+        let requeue_first = Op::Requeue {
+            mask: 1,
+            tip: TIP,
+            draining: false,
+        };
+        let cases = [
+            (
+                GAP,
+                [Op::Admit(0), Op::Drain, Op::Admit(1), Op::BeginFlight],
+            ),
+            (
+                MET,
+                [
+                    Op::Admit(0),
+                    Op::BeginFlight,
+                    Op::ReleaseNotes(0),
+                    Op::Admit(1),
+                ],
+            ),
+        ];
+        for (what, ops) in cases {
+            let mut model = Model::new(universe.clone());
+            for op in ops.iter().chain([&requeue_first]) {
+                model.apply(op).unwrap();
+                model.check().unwrap();
+            }
+            assert_eq!(model.seen.get(what), Some(&1), "{what}");
+            assert!(!model.resident().contains(&0), "{what}");
         }
     }
 }
