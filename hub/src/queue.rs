@@ -281,45 +281,56 @@ pub enum Admission {
 /// One queued migration.
 ///
 /// Note what is absent: any identifier of who submitted it. See the module docs.
+///
+/// Every field is crate-private, so code outside the crate can neither build
+/// an entry nor alter one between a flush and its requeue.
 pub struct Entry {
     /// `sha256(tx_bytes)`. The dedup identity, unforgeable by the submitter.
-    pub key: [u8; 32],
+    pub(crate) key: [u8; 32],
     /// Computed by the hub from the bytes. `None` when the payload did not
     /// parse, which is queued and published like any other.
-    pub txid: Option<String>,
+    pub(crate) txid: Option<String>,
     /// `None` means NO expiry, i.e. infinitely far away. Never fold this to 0:
     /// under an `expiry >= bound` test that would reject every legal no-expiry
     /// transaction, and under an `expiry <= bound` test it would pin the hub
     /// into permanent early flush.
-    pub expiry: Option<u32>,
+    pub(crate) expiry: Option<u32>,
     /// Wiped on drop: the hub holds migrations in plaintext and a freed copy
     /// lingering in enclave memory is exactly what attestation cannot excuse.
-    pub tx_bytes: Zeroizing<Vec<u8>>,
+    pub(crate) tx_bytes: Zeroizing<Vec<u8>>,
     /// How many flushes have offered this entry to the network without getting
     /// a verdict. Zero on admission, incremented on every requeue, and the
     /// backstop bound for a payload that has no expiry.
-    pub attempts: u32,
-    /// The tip when this was admitted. Drives the confirmation deadline.
-    pub received_height: u32,
+    pub(crate) attempts: u32,
+    /// The tip when this was admitted. Nothing reads it: the hub has no
+    /// confirmation deadline (`REVIEW.md`).
+    #[expect(dead_code)]
+    pub(crate) received_height: u32,
     /// Which share of the entry cap this holds.
-    pub lane: Lane,
+    pub(crate) lane: Lane,
     /// One per verified proof: per Orchard or Ironwood bundle, and per Sapling
     /// description (see [`crate::admission`]). Indexed while the entry is
     /// held, burned once the network has judged it.
-    pub bundle_keys: Vec<[u8; 32]>,
+    pub(crate) bundle_keys: Vec<[u8; 32]>,
     /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
     /// actions included; empty for other entries. Indexed while the entry is
     /// held. The burn set keeps bundle keys and payload hashes only.
-    pub nullifiers: Vec<[u8; 32]>,
+    pub(crate) nullifiers: Vec<[u8; 32]>,
     /// How many transparent outputs this entry has for a second leg to spend.
-    pub transparent_outputs: usize,
+    pub(crate) transparent_outputs: usize,
     /// Whether a second leg already rides on this entry's proofs.
-    pub has_child: bool,
+    pub(crate) has_child: bool,
     /// The outpoints a transparent-only spend consumes, so a parent that
     /// arrives or returns after it knows a leg already spends it.
-    pub spends: Vec<OutPoint>,
+    pub(crate) spends: Vec<OutPoint>,
     /// The ZIP 218 shielded cost, from [`Inspected::shielded_cost`].
-    pub shielded_cost: u32,
+    pub(crate) shielded_cost: u32,
+}
+
+impl Entry {
+    pub fn lane(&self) -> Lane {
+        self.lane
+    }
 }
 
 /// What a drained entry still spends of the budget while its flush runs, and
@@ -544,7 +555,8 @@ impl Inner {
     }
 
     /// Whether `entry` has the bytes, bundle keys and nullifiers it was
-    /// admitted with, by its key and its flight record.
+    /// admitted with, by its key and its flight record. The other fields are
+    /// not compared. Only this crate can change them.
     fn is_as_flown(&self, entry: &Entry) -> bool {
         payload_hash(&entry.tx_bytes) == entry.key
             && self.in_flight.get(&entry.key).is_some_and(|held| {
@@ -649,8 +661,8 @@ impl Inner {
             if !self.flies_in(&entry.key, flight) {
                 continue;
             }
-            // An entry's fields are public, and `insert` indexes them. One
-            // altered while it was out never passed the screen.
+            // `insert` indexes an entry's keys and nullifiers. One that this
+            // crate altered while it was out never passed the screen.
             if !self.is_as_flown(&entry) {
                 continue;
             }
@@ -2511,10 +2523,10 @@ mod tests {
 
     #[test]
     fn a_requeue_drops_an_entry_altered_while_it_was_out() {
-        // `Entry`'s fields are public. Each alteration keeps the key, so the
-        // flight check passes. The verified entry has every field set; the
-        // keyless one has no bundle keys or nullifiers of its own. A record
-        // whose notes a burn released refuses them too.
+        // Code in this crate can alter an entry. Each alteration keeps the
+        // key, so the flight check passes. The verified entry has every field
+        // set; the keyless one has no bundle keys or nullifiers of its own. A
+        // record whose notes a burn released refuses them too.
         type Alter = fn(&mut Entry);
         let alterations: [(&str, Alter); 4] = [
             ("nothing", |_| {}),

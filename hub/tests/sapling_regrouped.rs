@@ -190,7 +190,7 @@ fn reordered_sapling_spends_are_refused_after_the_burn() {
     // 2. Flush 1: unanimous Anchor, not yet due. Marked and requeued.
     let (batch, flight) = q.begin_flight(100, None);
     assert_eq!(batch.len(), 1);
-    assert_eq!(batch[0].lane, Lane::Proven);
+    assert_eq!(batch[0].lane(), Lane::Proven);
     assert!(!q.anchor_due(&batch[0], 100, true));
     q.note_anchor(&batch, 100);
     let requeued = flight.requeue(batch, 100, N, MARGIN);
