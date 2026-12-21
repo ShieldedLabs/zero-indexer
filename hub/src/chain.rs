@@ -913,12 +913,17 @@ where
     }
     let body = Bytes::from(buffer);
 
-    let status = trailers
+    let trailer_status = trailers
         .as_ref()
         .and_then(|map| map.get("grpc-status"))
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_owned())
-        .or(header_status);
+        .map(|value| value.to_owned());
+    // A stream must end with its status. A status in the headers stands for it
+    // only on a trailers-only reply, which carries no body.
+    if require_status && trailer_status.is_none() && !(body.is_empty() && header_status.is_some()) {
+        return Err("a streaming reply ended without a grpc-status".into());
+    }
+    let status = trailer_status.or(header_status);
     // Percent-encoded on the wire, so a space arrives as `%20`. Decoded here so
     // the publish classifier reads the indexer's words.
     let message = trailers
@@ -930,7 +935,6 @@ where
         .map(|value| percent_decode_str(&value).decode_utf8_lossy().into_owned());
 
     match status.as_deref() {
-        None if require_status => Err("a streaming reply ended without a grpc-status".into()),
         // Absent is tolerated: some servers omit it on a successful unary reply.
         None | Some("0") => Ok(body),
         // Typed so a lookup can distinguish NOT_FOUND from a transport fault. The

@@ -45,6 +45,8 @@ const ADDRESS: &str = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs";
 struct Answer {
     messages: Vec<Vec<u8>>,
     status: &'static str,
+    /// The status in the reply's headers, with no trailers.
+    in_headers: bool,
 }
 
 impl Answer {
@@ -52,6 +54,7 @@ impl Answer {
         Self {
             messages,
             status: "0",
+            in_headers: false,
         }
     }
 
@@ -59,6 +62,7 @@ impl Answer {
         Self {
             messages: Vec::new(),
             status,
+            in_headers: false,
         }
     }
 
@@ -67,6 +71,16 @@ impl Answer {
         Self {
             messages,
             status: "",
+            in_headers: false,
+        }
+    }
+
+    /// These messages with `grpc-status: 0` in the headers and no trailers.
+    fn status_in_headers(messages: Vec<Vec<u8>>) -> Self {
+        Self {
+            messages,
+            status: "0",
+            in_headers: true,
         }
     }
 }
@@ -117,6 +131,14 @@ fn framed(messages: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn grpc_reply(answer: &Answer) -> Response<BoxBody<Bytes, Infallible>> {
+    if answer.in_headers {
+        return Response::builder()
+            .status(200)
+            .header("content-type", "application/grpc")
+            .header("grpc-status", answer.status)
+            .body(Full::new(Bytes::from(framed(&answer.messages))).boxed())
+            .unwrap();
+    }
     let mut trailers = HeaderMap::new();
     if !answer.status.is_empty() {
         trailers.insert("grpc-status", answer.status.parse().unwrap());
@@ -422,6 +444,22 @@ async fn the_query_paths_are_closed_with_the_clearnet_hop() {
 
     assert_eq!(reply.status, StatusCode::NOT_FOUND);
     assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_stream_with_its_status_only_in_the_headers_needs_an_empty_body() {
+    let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+    let indexer = spawn_indexer(Answer::status_in_headers(vec![raw_tx(1, 7)]), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+    let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+
+    // Trailers-only: no body, the status in the headers.
+    let indexer = spawn_indexer(Answer::status_in_headers(Vec::new()), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+    let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.grpc_status, Some(0));
 }
 
 #[tokio::test]
