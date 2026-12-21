@@ -989,7 +989,7 @@ async fn address_query(
 
     match hub
         .chain
-        .address_query(&query, hub.tip.admission_tip())
+        .address_query(&query, || hub.tip.admission_tip())
         .await
     {
         Ok(AddressAnswer::Messages(body)) => {

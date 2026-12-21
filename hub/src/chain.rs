@@ -675,14 +675,19 @@ impl ChainClient {
     pub async fn address_query(
         &self,
         query: &AddressQuery,
-        accepted_tip: Option<u32>,
+        accepted_tip: impl Fn() -> Option<u32>,
     ) -> Result<AddressAnswer, BoxError> {
-        let fresh = self.fresh_endpoints(accepted_tip);
-        if fresh.is_empty() {
+        if self.fresh_endpoints(accepted_tip()).is_empty() {
             return Err("no indexer has a current tip".into());
         }
         let tries = async {
             let _slot = self.lookup_or_query_slot().await?;
+            // The tip can go stale during the wait for a slot, so the
+            // endpoints are chosen again once the slot is held.
+            let fresh = self.fresh_endpoints(accepted_tip());
+            if fresh.is_empty() {
+                return Err("no indexer has a current tip".into());
+            }
             let mut last_error: Option<BoxError> = None;
             for addr in &fresh {
                 let reply = match query {
@@ -2127,7 +2132,36 @@ mod tests {
         let query = AddressQuery::decode("GetTaddressBalance", &[])
             .unwrap()
             .unwrap();
-        let err = chain.address_query(&query, Some(100)).await.unwrap_err();
+        let err = chain.address_query(&query, || Some(100)).await.unwrap_err();
+        assert!(err.to_string().contains("current tip"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_tip_gone_stale_during_the_slot_wait_fails_closed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let chain = Arc::new(ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap());
+        *chain.last_tips.lock().unwrap() = Some(vec![Some(100)]);
+        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
+            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
+            .collect();
+        let stale = Arc::new(AtomicBool::new(false));
+        let query = AddressQuery::decode("GetTaddressBalance", &[])
+            .unwrap()
+            .unwrap();
+        let waiting = {
+            let chain = chain.clone();
+            let stale = stale.clone();
+            tokio::spawn(async move {
+                let tip = || (!stale.load(Ordering::SeqCst)).then_some(100);
+                chain.address_query(&query, tip).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stale.store(true, Ordering::SeqCst);
+        drop(held);
+
+        let err = waiting.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("current tip"), "{err}");
     }
 
