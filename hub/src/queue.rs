@@ -421,6 +421,52 @@ impl Inner {
         self.entries.insert(entry.key, entry);
     }
 
+    /// Hold a candidate that [`Self::screen`] placed, and return its txid.
+    /// The tail of [`Queue::admit`], under the lock that screened it.
+    fn hold(
+        &mut self,
+        key: [u8; 32],
+        inspected: Inspected,
+        tx_bytes: &[u8],
+        tip: u32,
+        (lane, parent): (Lane, Option<[u8; 32]>),
+    ) -> Option<String> {
+        if let Some(parent) = parent.and_then(|parent| self.entries.get_mut(&parent)) {
+            parent.has_child = true;
+        }
+        // Only a verified proof is held and burned by its keys, and only a
+        // verified proof holds its notes.
+        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
+            let nullifiers = inspected
+                .orchard_nullifiers
+                .iter()
+                .chain(&inspected.ironwood_nullifiers)
+                .chain(&inspected.sapling_nullifiers)
+                .copied()
+                .collect();
+            (inspected.bundle_keys, nullifiers)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let txid = inspected.txid;
+        self.insert(Entry {
+            key,
+            txid: txid.clone(),
+            expiry: inspected.expiry,
+            tx_bytes: Zeroizing::new(tx_bytes.to_vec()),
+            attempts: 0,
+            received_height: tip,
+            lane,
+            bundle_keys,
+            nullifiers,
+            transparent_outputs: inspected.transparent_outputs,
+            has_child: false,
+            spends: inspected.spends,
+            shielded_cost: inspected.shielded_cost,
+        });
+        txid
+    }
+
     /// Take every entry and release the counts they held.
     fn drain(&mut self) -> Vec<Entry> {
         let batch = self.entries.drain().map(|(_, entry)| entry).collect();
@@ -428,6 +474,33 @@ impl Inner {
         self.lanes = [0; 3];
         self.bundle_keys.clear();
         self.nullifiers.clear();
+        batch
+    }
+
+    /// The locked body of [`Queue::begin_flight`]: drain, spend `boundary`,
+    /// and record a non-empty batch in flight, with the holdoff from
+    /// `hold_at`. The batch is not shuffled.
+    fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> Vec<Entry> {
+        let batch = self.drain();
+        if let Some(boundary) = boundary {
+            self.spend(boundary);
+        }
+        if !batch.is_empty() {
+            self.hold_from = Some(hold_at);
+            for entry in &batch {
+                self.in_flight.insert(
+                    entry.key,
+                    InFlight {
+                        cost: entry.shielded_cost,
+                        lane: entry.lane,
+                        bytes: entry.tx_bytes.len(),
+                        bundle_keys: entry.bundle_keys.clone(),
+                        nullifiers: entry.nullifiers.clone(),
+                        txid: entry.txid.clone(),
+                    },
+                );
+            }
+        }
         batch
     }
 
@@ -495,6 +568,67 @@ impl Inner {
                 .nullifiers
                 .iter()
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
+    }
+
+    /// The locked body of [`Queue::requeue`]. `draining` is read under the
+    /// same lock.
+    fn requeue(
+        &mut self,
+        entries: Vec<Entry>,
+        tip: u32,
+        flush_interval: u32,
+        mining_margin: u32,
+        draining: bool,
+    ) -> Requeued {
+        // The observed tip, not the spent boundary. An entry already
+        // acknowledged is not dropped because the cadence recorded a
+        // boundary ahead of the chain.
+        let at = self.flush_at(tip, flush_interval, draining, false);
+
+        let mut out = Requeued::default();
+        for mut entry in entries {
+            if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
+                continue;
+            }
+            // Burned while this entry was out, through another signing judged
+            // in the same window: the burn set refuses these proofs.
+            if anchor_keys(&entry)
+                .iter()
+                .any(|key| self.burned.contains(key))
+            {
+                continue;
+            }
+
+            entry.attempts = entry.attempts.saturating_add(1);
+
+            // Bounded, and this bound is what makes biasing every ambiguous
+            // publish failure toward "retry" safe rather than reckless. Without
+            // it, "retry" means "forever": a transaction the network will never
+            // accept would be re-offered at every flush for the life of the
+            // process, and each re-offer is another emission on a throttled lane
+            // and another timing signal about one transaction.
+            //
+            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
+            // migration expires a month or more out, and a payload that does not
+            // parse has no expiry.
+            if !survives_flush_at(entry.expiry, at, mining_margin) {
+                out.dropped_expired += 1;
+                continue;
+            }
+            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
+                // Dropped, never burned. A burn is a unanimous AlreadyMined or
+                // Rejected, or a later unanimous Anchor once the tip is fresh
+                // and the observed height is above the mark. A split Rejected
+                // is put back, and so is an Anchor that is not yet due. A
+                // resend starts clean.
+                out.dropped_exhausted += 1;
+                continue;
+            }
+
+            self.insert(entry);
+            out.held += 1;
+        }
+        out
     }
 
     /// Whether a verified entry, resident or in flight, spends one of these
@@ -1041,7 +1175,7 @@ impl Queue {
         if self.is_draining() {
             return Admission::Refused(Refusal::Draining);
         }
-        let (lane, parent) = match inner.screen(
+        let placed = match inner.screen(
             &key,
             &inspected,
             tx_bytes.len(),
@@ -1053,39 +1187,7 @@ impl Queue {
             Ok(placed) => placed,
             Err(decided) => return decided,
         };
-        if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
-            parent.has_child = true;
-        }
-        // Only a verified proof is held and burned by its keys, and only a
-        // verified proof holds its notes.
-        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
-            let nullifiers = inspected
-                .orchard_nullifiers
-                .iter()
-                .chain(&inspected.ironwood_nullifiers)
-                .chain(&inspected.sapling_nullifiers)
-                .copied()
-                .collect();
-            (inspected.bundle_keys, nullifiers)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let txid = inspected.txid;
-        inner.insert(Entry {
-            key,
-            txid: txid.clone(),
-            expiry: inspected.expiry,
-            tx_bytes: Zeroizing::new(tx_bytes.to_vec()),
-            attempts: 0,
-            received_height: tip,
-            lane,
-            bundle_keys,
-            nullifiers,
-            transparent_outputs: inspected.transparent_outputs,
-            has_child: false,
-            spends: inspected.spends,
-            shielded_cost: inspected.shielded_cost,
-        });
+        let txid = inner.hold(key, inspected, tx_bytes, tip, placed);
 
         Admission::Admitted { txid }
     }
@@ -1129,29 +1231,8 @@ impl Queue {
         hold_at: u32,
         boundary: Option<u32>,
     ) -> (Vec<Entry>, FlightGuard<'_>) {
-        let mut inner = self.lock();
-        let mut batch = inner.drain();
-        if let Some(boundary) = boundary {
-            inner.spend(boundary);
-        }
+        let mut batch = self.lock().begin_flight(hold_at, boundary);
         let armed = !batch.is_empty();
-        if armed {
-            inner.hold_from = Some(hold_at);
-            for entry in &batch {
-                inner.in_flight.insert(
-                    entry.key,
-                    InFlight {
-                        cost: entry.shielded_cost,
-                        lane: entry.lane,
-                        bytes: entry.tx_bytes.len(),
-                        bundle_keys: entry.bundle_keys.clone(),
-                        nullifiers: entry.nullifiers.clone(),
-                        txid: entry.txid.clone(),
-                    },
-                );
-            }
-        }
-        drop(inner);
 
         batch.shuffle(&mut rand::rng());
         (batch, FlightGuard { queue: self, armed })
@@ -1255,55 +1336,8 @@ impl Queue {
         mining_margin: u32,
     ) -> Requeued {
         let mut inner = self.lock();
-        // The observed tip, not the spent boundary. An entry already
-        // acknowledged is not dropped because the cadence recorded a
-        // boundary ahead of the chain.
-        let at = inner.flush_at(tip, flush_interval, self.is_draining(), false);
-
-        let mut out = Requeued::default();
-        for mut entry in entries {
-            if inner.entries.contains_key(&entry.key) || inner.holds_any(&entry) {
-                continue;
-            }
-            // Burned while this entry was out, through another signing judged
-            // in the same window: the burn set refuses these proofs.
-            if anchor_keys(&entry)
-                .iter()
-                .any(|key| inner.burned.contains(key))
-            {
-                continue;
-            }
-
-            entry.attempts = entry.attempts.saturating_add(1);
-
-            // Bounded, and this bound is what makes biasing every ambiguous
-            // publish failure toward "retry" safe rather than reckless. Without
-            // it, "retry" means "forever": a transaction the network will never
-            // accept would be re-offered at every flush for the life of the
-            // process, and each re-offer is another emission on a throttled lane
-            // and another timing signal about one transaction.
-            //
-            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
-            // migration expires a month or more out, and a payload that does not
-            // parse has no expiry.
-            if !survives_flush_at(entry.expiry, at, mining_margin) {
-                out.dropped_expired += 1;
-                continue;
-            }
-            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
-                // Dropped, never burned. A burn is a unanimous AlreadyMined or
-                // Rejected, or a later unanimous Anchor once the tip is fresh
-                // and the observed height is above the mark. A split Rejected
-                // is put back, and so is an Anchor that is not yet due. A
-                // resend starts clean.
-                out.dropped_exhausted += 1;
-                continue;
-            }
-
-            inner.insert(entry);
-            out.held += 1;
-        }
-        out
+        let draining = self.is_draining();
+        inner.requeue(entries, tip, flush_interval, mining_margin, draining)
     }
 
     /// Number of entries currently held. For the hub operator's own metrics
