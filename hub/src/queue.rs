@@ -631,6 +631,81 @@ impl Inner {
         out
     }
 
+    /// The index invariant. [`Self::screen`] and [`Self::requeue`] read the
+    /// indexes, not the entries, so their answers are right only while it
+    /// holds:
+    /// - every resident entry is filed under its own payload hash;
+    /// - each index maps exactly the bundle keys, or the nullifiers, of the
+    ///   resident entries to the entry that holds them, so no two resident
+    ///   entries hold one;
+    /// - the byte and lane counts are those of the resident entries;
+    /// - a nullifier of an in-flight entry that no burn has released is held
+    ///   under no other payload hash, resident or in flight.
+    ///
+    /// `Err` names the first part that fails.
+    #[cfg(test)]
+    fn well_formed(&self) -> Result<(), String> {
+        fn file(
+            index: &mut HashMap<[u8; 32], [u8; 32]>,
+            keys: &[[u8; 32]],
+            holder: [u8; 32],
+            what: &str,
+        ) -> Result<(), String> {
+            for key in keys {
+                if index.insert(*key, holder).is_some_and(|had| had != holder) {
+                    return Err(format!("two resident entries hold one {what}"));
+                }
+            }
+            Ok(())
+        }
+        let mut bundle_keys = HashMap::new();
+        let mut nullifiers = HashMap::new();
+        let mut bytes = 0usize;
+        let mut lanes = [0usize; 3];
+        for (key, entry) in &self.entries {
+            if *key != entry.key {
+                return Err("an entry is filed under another payload hash".into());
+            }
+            file(
+                &mut bundle_keys,
+                &entry.bundle_keys,
+                entry.key,
+                "bundle key",
+            )?;
+            file(&mut nullifiers, &entry.nullifiers, entry.key, "nullifier")?;
+            bytes += entry.tx_bytes.len();
+            lanes[lane_index(entry.lane)] += 1;
+        }
+        if bundle_keys != self.bundle_keys {
+            return Err("the bundle-key index is not the resident entries' bundle keys".into());
+        }
+        if nullifiers != self.nullifiers {
+            return Err("the nullifier index is not the resident entries' nullifiers".into());
+        }
+        if bytes != self.bytes || lanes != self.lanes {
+            return Err("the byte or lane counts are not the resident entries'".into());
+        }
+        for (key, flight) in &self.in_flight {
+            for nullifier in &flight.nullifiers {
+                if self
+                    .nullifiers
+                    .get(nullifier)
+                    .is_some_and(|holder| holder != key)
+                {
+                    return Err("another resident entry holds an unreleased flight's note".into());
+                }
+                if self
+                    .in_flight
+                    .iter()
+                    .any(|(other, flown)| other != key && flown.nullifiers.contains(nullifier))
+                {
+                    return Err("two in-flight entries hold one unreleased note".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a verified entry, resident or in flight, spends one of these
     /// nullifiers.
     fn spends_held_note<'a>(&self, mut nullifiers: impl Iterator<Item = &'a [u8; 32]>) -> bool {
@@ -3438,6 +3513,568 @@ mod tests {
             );
         }
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+    }
+}
+
+/// A state-machine property test of the queue's indexes and its screen.
+///
+/// Each case draws a universe of six payloads. A payload hash fixes the
+/// content, as `sha256` does. Bundle keys come from a pool of six and
+/// nullifiers from a pool of four, so re-signings (a shared bundle key) and
+/// re-proofs (a shared nullifier) are common. The case then runs up to 64
+/// operations on [`Inner`]: those of admission, of `batcher::flush`, and of
+/// `Queue::drain_shuffled` and `Queue::drop_expiring`. Admissions, burns and
+/// requeues fall anywhere in a flight. After every operation,
+/// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
+/// scan of the entries, the flight and the burns says it must.
+/// `PROPTEST_CASES` overrides the case count.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod state_machine {
+    use super::*;
+    use proptest::collection::{btree_set, vec};
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const CASES: u32 = 4096;
+    const PAYLOADS: usize = 6;
+    const BUNDLE_KEYS: usize = 6;
+    const NULLIFIERS: usize = 4;
+    const TIP: u32 = 100;
+    const INTERVAL: u32 = 10;
+    const MARGIN: u32 = 2;
+
+    fn key(pool: u8, index: usize) -> [u8; 32] {
+        let mut key = [0; 32];
+        key[0] = pool;
+        key[31] = u8::try_from(index).unwrap();
+        key
+    }
+
+    fn payload_key(p: usize) -> [u8; 32] {
+        key(b'p', p)
+    }
+
+    fn bundle_key(b: usize) -> [u8; 32] {
+        key(b'b', b)
+    }
+
+    fn nullifier(n: usize) -> [u8; 32] {
+        key(b'n', n)
+    }
+
+    fn payload_of(key: &[u8; 32]) -> usize {
+        assert_eq!(key[0], b'p', "not a payload hash");
+        usize::from(key[31])
+    }
+
+    #[derive(Clone, Debug)]
+    enum Kind {
+        /// Proofs to verify, by bundle key.
+        Verified(BTreeSet<usize>),
+        Transparent,
+        Unverified,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Payload {
+        kind: Kind,
+        expiry: Option<u32>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Universe {
+        /// The nullifiers each bundle key's proof spends.
+        proofs: Vec<BTreeSet<usize>>,
+        payloads: Vec<Payload>,
+    }
+
+    impl Universe {
+        fn bundle_keys(&self, p: usize) -> BTreeSet<usize> {
+            match &self.payloads[p].kind {
+                Kind::Verified(keys) => keys.clone(),
+                Kind::Transparent | Kind::Unverified => BTreeSet::new(),
+            }
+        }
+
+        fn needs_proof(&self, p: usize) -> bool {
+            matches!(self.payloads[p].kind, Kind::Verified(_))
+        }
+
+        fn nullifiers(&self, p: usize) -> BTreeSet<usize> {
+            self.bundle_keys(p)
+                .iter()
+                .flat_map(|b| self.proofs[*b].iter().copied())
+                .collect()
+        }
+
+        fn txid(&self, p: usize) -> Option<String> {
+            match self.payloads[p].kind {
+                Kind::Unverified => None,
+                Kind::Verified(_) | Kind::Transparent => Some(format!("{p:064x}")),
+            }
+        }
+
+        fn tx_bytes(&self, p: usize) -> Vec<u8> {
+            vec![u8::try_from(p).unwrap(); 64 + p]
+        }
+
+        /// What `admission::inspect` would read of the payload. Its
+        /// nullifiers are spread over the three pools.
+        fn inspect(&self, p: usize) -> Inspected {
+            let lane = match self.payloads[p].kind {
+                Kind::Verified(_) => Lane::Proven,
+                Kind::Transparent => Lane::Transparent,
+                Kind::Unverified => Lane::Unverified,
+            };
+            let mut inspected = Inspected::for_test(lane, self.needs_proof(p));
+            inspected.txid = self.txid(p);
+            inspected.expiry = self.payloads[p].expiry;
+            inspected.bundle_keys = self.bundle_keys(p).into_iter().map(bundle_key).collect();
+            for n in self.nullifiers(p) {
+                match n % 3 {
+                    0 => &mut inspected.orchard_nullifiers,
+                    1 => &mut inspected.ironwood_nullifiers,
+                    _ => &mut inspected.sapling_nullifiers,
+                }
+                .push(nullifier(n));
+            }
+            inspected.shielded_cost = u32::from(self.needs_proof(p));
+            inspected
+        }
+    }
+
+    fn universe() -> impl Strategy<Value = Universe> {
+        let proof = btree_set(0..NULLIFIERS, 0..=2);
+        let kind = prop_oneof![
+            3 => btree_set(0..BUNDLE_KEYS, 1..=2).prop_map(Kind::Verified),
+            1 => Just(Kind::Transparent),
+            1 => Just(Kind::Unverified),
+        ];
+        // Tight is refused at the door; soon expires on a requeue after the
+        // tip moves; far survives both.
+        let expiry = prop_oneof![
+            Just(None),
+            Just(Some(TIP + 5)),
+            Just(Some(TIP + 40)),
+            Just(Some(TIP + 1000)),
+        ];
+        let payload = (kind, expiry).prop_map(|(kind, expiry)| Payload {
+            // A payload that does not parse has no expiry.
+            expiry: if matches!(kind, Kind::Unverified) {
+                None
+            } else {
+                expiry
+            },
+            kind,
+        });
+        (vec(proof, BUNDLE_KEYS), vec(payload, PAYLOADS))
+            .prop_map(|(proofs, payloads)| Universe { proofs, payloads })
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// `Inner::screen`, then `Inner::hold` if the screen placed it: the
+        /// second look of `Queue::admit`.
+        Admit(usize),
+        /// `Inner::remove`, as `Queue::drop_expiring` calls it.
+        Remove(usize),
+        /// `Inner::drain`, as `Queue::drain_shuffled` calls it, when no
+        /// flight is open. The entries wait outside the queue, as a
+        /// flight's do.
+        Drain,
+        /// `Inner::begin_flight`, when no flight is open and no drained
+        /// entry waits.
+        BeginFlight,
+        /// `Queue::burn` on one entry outside the queue.
+        Burn(usize),
+        /// `Queue::burn_anchor` on one entry outside the queue.
+        BurnAnchor(usize),
+        /// `Inner::requeue` on the entries outside the queue that `mask`
+        /// picks.
+        Requeue { mask: u8, tip: u32, draining: bool },
+        /// The flight guard drops.
+        EndFlight,
+        /// `Inner::remember_burn` on any payload hash or bundle key.
+        RememberBurn([u8; 32]),
+        /// `Inner::release_notes` on any payload hash.
+        ReleaseNotes(usize),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let burnable = prop_oneof![
+            (0..PAYLOADS).prop_map(payload_key),
+            (0..BUNDLE_KEYS).prop_map(bundle_key),
+        ];
+        prop_oneof![
+            6 => (0..PAYLOADS).prop_map(Op::Admit),
+            1 => (0..PAYLOADS).prop_map(Op::Remove),
+            2 => Just(Op::Drain),
+            3 => Just(Op::BeginFlight),
+            1 => (0..8usize).prop_map(Op::Burn),
+            1 => (0..8usize).prop_map(Op::BurnAnchor),
+            2 => (any::<u8>(), prop_oneof![Just(TIP), Just(TIP + 30)], any::<bool>())
+                .prop_map(|(mask, tip, draining)| Op::Requeue { mask, tip, draining }),
+            2 => Just(Op::EndFlight),
+            1 => burnable.prop_map(Op::RememberBurn),
+            1 => (0..PAYLOADS).prop_map(Op::ReleaseNotes),
+        ]
+    }
+
+    /// Which screen rule decides a candidate, by a scan of the entries, the
+    /// flight and the burns, in the screen's order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Rule {
+        /// The payload hash is resident: `Duplicate`.
+        HeldPayload,
+        /// The payload hash or a bundle key is burned: `Rejected`.
+        BurnedKey,
+        /// A resident entry holds a bundle key: `Duplicate`.
+        HeldBundleKey,
+        /// Only the flight holds a bundle key: `Duplicate`.
+        FlownBundleKey,
+        /// A resident verified entry spends a nullifier: `Rejected`.
+        HeldNote,
+        /// Only an unreleased flight entry spends a nullifier: `Rejected`.
+        FlownNote,
+        /// None of these: admitted, or refused for expiry or room.
+        Other,
+    }
+
+    struct Model {
+        universe: Universe,
+        inner: Inner,
+        /// The entries outside the queue: what `begin_flight` and `drain`
+        /// returned, less what a burn or requeue took. The flight guard's
+        /// drop ends them all.
+        batch: Vec<Entry>,
+        /// The flight's payloads, and whether a burn released its notes.
+        flight: BTreeMap<usize, bool>,
+        /// Every key passed to `remember_burn`.
+        burned: BTreeSet<[u8; 32]>,
+        /// How often each rule decided, and each other state the test must
+        /// reach.
+        seen: BTreeMap<String, usize>,
+    }
+
+    impl Model {
+        fn new(universe: Universe) -> Self {
+            Self {
+                universe,
+                inner: Queue::new().inner.into_inner().unwrap(),
+                batch: Vec::new(),
+                flight: BTreeMap::new(),
+                burned: BTreeSet::new(),
+                seen: BTreeMap::new(),
+            }
+        }
+
+        fn saw(&mut self, what: impl Into<String>) {
+            *self.seen.entry(what.into()).or_default() += 1;
+        }
+
+        fn resident(&self) -> BTreeSet<usize> {
+            self.inner.entries.keys().map(payload_of).collect()
+        }
+
+        fn rule(&self, p: usize) -> (Rule, BTreeSet<Option<String>>) {
+            let u = &self.universe;
+            let resident = self.resident();
+            if resident.contains(&p) {
+                return (Rule::HeldPayload, BTreeSet::from([u.txid(p)]));
+            }
+            let burned = self.burned.contains(&payload_key(p))
+                || u.bundle_keys(p)
+                    .iter()
+                    .any(|b| self.burned.contains(&bundle_key(*b)));
+            if burned {
+                return (Rule::BurnedKey, BTreeSet::new());
+            }
+            // The screen answers for the first held bundle key, in the
+            // candidate's order. A resident holder is looked up first.
+            for b in u.bundle_keys(p) {
+                let held: BTreeSet<_> = resident
+                    .iter()
+                    .filter(|q| u.bundle_keys(**q).contains(&b))
+                    .map(|q| u.txid(*q))
+                    .collect();
+                if !held.is_empty() {
+                    return (Rule::HeldBundleKey, held);
+                }
+                let flown: BTreeSet<_> = self
+                    .flight
+                    .keys()
+                    .filter(|q| u.bundle_keys(**q).contains(&b))
+                    .map(|q| u.txid(*q))
+                    .collect();
+                if !flown.is_empty() {
+                    return (Rule::FlownBundleKey, flown);
+                }
+            }
+            if u.needs_proof(p) {
+                let notes = u.nullifiers(p);
+                let spent_by = |q: &usize| !u.nullifiers(*q).is_disjoint(&notes);
+                if resident.iter().any(spent_by) {
+                    return (Rule::HeldNote, BTreeSet::new());
+                }
+                if self
+                    .flight
+                    .iter()
+                    .any(|(q, released)| !released && spent_by(q))
+                {
+                    return (Rule::FlownNote, BTreeSet::new());
+                }
+            }
+            (Rule::Other, BTreeSet::new())
+        }
+
+        fn admit(&mut self, p: usize) -> Result<(), TestCaseError> {
+            let key = payload_key(p);
+            let inspected = self.universe.inspect(p);
+            let tx_bytes = self.universe.tx_bytes(p);
+            let (rule, txids) = self.rule(p);
+            let screened = self.inner.screen(
+                &key,
+                &inspected,
+                tx_bytes.len(),
+                MAX_QUEUE_BYTES,
+                TIP,
+                INTERVAL,
+                MARGIN,
+            );
+            let answered = match rule {
+                Rule::HeldPayload | Rule::HeldBundleKey | Rule::FlownBundleKey => matches!(
+                    &screened,
+                    Err(Admission::Duplicate { txid }) if txids.contains(txid)
+                ),
+                Rule::BurnedKey | Rule::HeldNote | Rule::FlownNote => {
+                    matches!(screened, Err(Admission::Refused(Refusal::Rejected)))
+                }
+                Rule::Other => !matches!(
+                    screened,
+                    Err(Admission::Duplicate { .. } | Admission::Refused(Refusal::Rejected))
+                ),
+            };
+            prop_assert!(
+                answered,
+                "payload {p} under {rule:?} was screened {screened:?}"
+            );
+            self.saw(format!("rule {rule:?}"));
+            if let Ok(placed) = screened {
+                self.saw("admitted");
+                self.inner.hold(key, inspected, &tx_bytes, TIP, placed);
+            }
+            Ok(())
+        }
+
+        fn take(&mut self, i: usize) -> Option<Entry> {
+            (!self.batch.is_empty()).then(|| self.batch.remove(i % self.batch.len()))
+        }
+
+        fn remember_burn(&mut self, key: [u8; 32]) {
+            let before = self.inner.entries.len();
+            self.inner.remember_burn(key);
+            self.burned.insert(key);
+            if self.inner.entries.len() < before {
+                self.saw("a burn removed a resident entry");
+            }
+        }
+
+        fn release_notes(&mut self, key: [u8; 32]) {
+            self.inner.release_notes(&key);
+            if let Some(released) = self.flight.get_mut(&payload_of(&key)) {
+                *released = true;
+            }
+        }
+
+        fn apply(&mut self, op: &Op) -> Result<(), TestCaseError> {
+            match *op {
+                Op::Admit(p) => self.admit(p)?,
+                Op::Remove(p) => {
+                    self.inner.remove(&payload_key(p));
+                }
+                // A drained batch and a flight never wait together.
+                // `Inner::requeue` checks resident holders only
+                // (`holds_any`), so a drained entry requeued while a flight
+                // is open can spend the note of an unreleased flight entry.
+                // No production code requeues a drained batch:
+                // `drain_shuffled` has test callers only.
+                Op::Drain => {
+                    if self.flight.is_empty() {
+                        let drained = self.inner.drain();
+                        self.batch.extend(drained);
+                    }
+                }
+                Op::BeginFlight => {
+                    if self.flight.is_empty() && self.batch.is_empty() {
+                        let boundary = next_flush_height(TIP, INTERVAL);
+                        let batch = self.inner.begin_flight(TIP, Some(boundary));
+                        self.flight = batch
+                            .iter()
+                            .map(|entry| (payload_of(&entry.key), false))
+                            .collect();
+                        self.batch.extend(batch);
+                    }
+                }
+                Op::Burn(i) => {
+                    if let Some(entry) = self.take(i) {
+                        self.inner.forget_anchor(&entry);
+                        for bundle_key in &entry.bundle_keys {
+                            self.remember_burn(*bundle_key);
+                        }
+                        self.release_notes(entry.key);
+                    }
+                }
+                Op::BurnAnchor(i) => {
+                    if let Some(entry) = self.take(i) {
+                        self.inner.forget_anchor(&entry);
+                        for key in anchor_keys(&entry) {
+                            self.remember_burn(key);
+                        }
+                        self.release_notes(entry.key);
+                    }
+                }
+                Op::Requeue {
+                    mask,
+                    tip,
+                    draining,
+                } => {
+                    let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.batch)
+                        .into_iter()
+                        .enumerate()
+                        .partition(|(i, _)| *i < 8 && mask & (1 << i) != 0);
+                    self.batch = kept.into_iter().map(|(_, entry)| entry).collect();
+                    let back: Vec<Entry> = back.into_iter().map(|(_, entry)| entry).collect();
+                    if back.iter().any(|entry| {
+                        !self.inner.entries.contains_key(&entry.key) && self.inner.holds_any(entry)
+                    }) {
+                        self.saw("a requeue met an entry whose key or note a resident holds");
+                    }
+                    let before = self.resident();
+                    let returning: Vec<usize> =
+                        back.iter().map(|entry| payload_of(&entry.key)).collect();
+                    self.inner.requeue(back, tip, INTERVAL, MARGIN, draining);
+                    let after = self.resident();
+                    if returning.iter().any(|p| {
+                        self.flight.contains_key(p) && !before.contains(p) && after.contains(p)
+                    }) {
+                        self.saw("a requeue put back an entry of an open flight");
+                    }
+                }
+                Op::EndFlight => {
+                    self.inner.in_flight.clear();
+                    self.batch.clear();
+                    self.flight.clear();
+                }
+                Op::RememberBurn(key) => self.remember_burn(key),
+                Op::ReleaseNotes(p) => self.release_notes(payload_key(p)),
+            }
+            Ok(())
+        }
+
+        /// After every operation: the invariant, and the records against
+        /// the universe.
+        fn check(&self) -> Result<(), TestCaseError> {
+            let u = &self.universe;
+            self.inner.well_formed().map_err(TestCaseError::fail)?;
+            let keys = |keys: &[[u8; 32]]| keys.iter().copied().collect::<BTreeSet<_>>();
+            let notes = |p: usize| -> BTreeSet<[u8; 32]> {
+                if u.needs_proof(p) {
+                    u.nullifiers(p).into_iter().map(nullifier).collect()
+                } else {
+                    BTreeSet::new()
+                }
+            };
+            // A resident entry holds its payload's keys if it is verified.
+            for entry in self.inner.entries.values() {
+                let p = payload_of(&entry.key);
+                let bundle_keys: BTreeSet<_> =
+                    u.bundle_keys(p).into_iter().map(bundle_key).collect();
+                prop_assert_eq!(keys(&entry.bundle_keys), bundle_keys);
+                prop_assert_eq!(keys(&entry.nullifiers), notes(p));
+            }
+            // One flight record per payload of the flight, with its notes
+            // until a burn releases them.
+            let flown: BTreeSet<usize> = self.inner.in_flight.keys().map(payload_of).collect();
+            let planned: BTreeSet<usize> = self.flight.keys().copied().collect();
+            prop_assert_eq!(flown, planned);
+            for (p, released) in &self.flight {
+                let record = &self.inner.in_flight[&payload_key(*p)];
+                let want = if *released {
+                    BTreeSet::new()
+                } else {
+                    notes(*p)
+                };
+                prop_assert_eq!(keys(&record.nullifiers), want);
+            }
+            for key in &self.burned {
+                prop_assert!(self.inner.burned.contains(key), "a burn was forgotten");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn every_operation_keeps_the_indexes_and_the_screen_rules() {
+        // As `proptest!` sets it: a failing case is kept in
+        // `hub/proptest-regressions/` and runs first the next time.
+        let config = ProptestConfig {
+            cases: std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|cases| cases.parse().ok())
+                .unwrap_or(CASES),
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        };
+        let cases = config.cases;
+        let seen = RefCell::new(BTreeMap::<String, usize>::new());
+        let result =
+            TestRunner::new(config).run(&(universe(), vec(op(), 1..=64)), |(universe, ops)| {
+                let mut model = Model::new(universe);
+                for op in &ops {
+                    model.apply(op)?;
+                    model.check()?;
+                }
+                for (what, count) in model.seen {
+                    *seen.borrow_mut().entry(what).or_default() += count;
+                }
+                Ok(())
+            });
+        if let Err(failure) = result {
+            panic!("{failure}");
+        }
+        let seen = seen.into_inner();
+        println!("{cases} cases: {seen:#?}");
+        // Each rule decided, and the cases reached the states that matter.
+        let mut want: Vec<String> = [
+            Rule::HeldPayload,
+            Rule::BurnedKey,
+            Rule::HeldBundleKey,
+            Rule::FlownBundleKey,
+            Rule::HeldNote,
+            Rule::FlownNote,
+            Rule::Other,
+        ]
+        .iter()
+        .map(|rule| format!("rule {rule:?}"))
+        .collect();
+        want.extend(
+            [
+                "admitted",
+                "a burn removed a resident entry",
+                "a requeue put back an entry of an open flight",
+                "a requeue met an entry whose key or note a resident holds",
+            ]
+            .map(String::from),
+        );
+        for what in want {
+            assert!(
+                seen.get(&what).is_some_and(|n| *n > 0),
+                "never seen: {what}"
+            );
+        }
     }
 }
 
