@@ -74,9 +74,8 @@ pub const RESYNC_DEPTH: u32 = crate::batcher::REORG_ALLOWANCE;
 
 /// How far below its tip a view keeps each block's height, so that
 /// [`ChainNullifiers::mined_at`] can say which block mined a flushed entry: the
-/// window it is asked after, plus [`RESYNC_DEPTH`] for a late question.
-const HEIGHT_DEPTH: u32 =
-    crate::batcher::MINING_MARGIN + crate::batcher::REORG_ALLOWANCE + RESYNC_DEPTH;
+/// latest it is asked, plus [`RESYNC_DEPTH`] for a view ahead of the tip.
+const HEIGHT_DEPTH: u32 = crate::queue::CONFIRM_DEADLINE_BLOCKS + RESYNC_DEPTH;
 
 /// How often an indexer's task looks for the tracked tip before its first read.
 const FIRST_TIP_POLL: Duration = Duration::from_secs(1);
@@ -499,12 +498,15 @@ impl ChainNullifiers {
 
     /// Where the views saw each of `entries`, each one the nullifier prefixes
     /// of one transaction. The quorum is that of [`Self::any_revealed`]: one
-    /// prefix that every current view holds. `None` when too few views are
-    /// current to judge. Otherwise one item per entry: `None` if the chain has
+    /// prefix that every voting view holds. A view votes only if it is current
+    /// at `tip`, has read through `through`, and is not blind to Ironwood,
+    /// since its missing a prefix is read as the chain missing it. `None` when
+    /// too few views can vote. Otherwise one item per entry: `None` if the chain has
     /// not been seen to hold it, else the height that mined it, if still kept.
     pub(crate) fn mined_at(
         &self,
         entries: &[Vec<[u8; 16]>],
+        through: u32,
         tip: u32,
     ) -> Option<Vec<Option<Option<u32>>>> {
         if self.views.is_empty() {
@@ -514,7 +516,11 @@ impl ChainNullifiers {
         let voting: Vec<&View> = views
             .iter()
             .map(|view| &**view)
-            .filter(|view| view.is_current(tip))
+            .filter(|view| {
+                view.is_current(tip)
+                    && !view.ironwood_blind
+                    && view.live.to.is_some_and(|read| read >= through)
+            })
             .collect();
         if voting.len() < voters_required(views.len()) {
             return None;
@@ -637,7 +643,7 @@ impl ChainNullifiers {
     /// Blind one view to Ironwood. Tests use this; a live view is blinded only
     /// by [`Self::record_blind`].
     #[cfg(test)]
-    fn set_ironwood_blind(&self, endpoint: usize) {
+    pub(crate) fn set_ironwood_blind(&self, endpoint: usize) {
         if let Some(mut view) = self.view(endpoint) {
             view.ironwood_blind = true;
         }

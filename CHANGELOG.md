@@ -10,8 +10,10 @@ changelog under `zero-indexer`.
 
 ### Added
 
-- The hub logs, 22 blocks after each flush, how many of its proven entries
-  were mined and in how many blocks, and logs an error when some were not.
+- The hub logs, 22 blocks or more after each flush, how many of its proven
+  entries were mined and in how many blocks, and logs an error when some were
+  not. It waits until enough indexer views have read those 22 blocks, and logs
+  the result as unknown if they have not by 44.
 
 ### Changed
 

@@ -281,6 +281,10 @@ pub enum Admission {
 /// How many blocks after a flush its entries are looked up on chain.
 const CONFIRM_BLOCKS: u32 = crate::batcher::MINING_MARGIN + crate::batcher::REORG_ALLOWANCE;
 
+/// How many blocks after a flush the hub stops waiting for enough views to
+/// have read its window.
+pub(crate) const CONFIRM_DEADLINE_BLOCKS: u32 = 2 * CONFIRM_BLOCKS;
+
 /// What one flush placed and the chain has yet to be asked about. Nullifier
 /// prefixes only: no bytes and no txid.
 struct Watch {
@@ -291,7 +295,7 @@ struct Watch {
 /// What the chain showed for one flush. Aggregates only.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Confirmation {
-    /// Too few indexer views were current to judge.
+    /// Too few indexer views had read the window by the deadline.
     Unknown { entries: usize },
     Counted {
         confirmed: usize,
@@ -918,32 +922,35 @@ impl Queue {
         }
     }
 
-    /// Judge, once each, the flushes whose window has closed at `tip`.
+    /// Judge, once each, the flushes whose window has closed at `tip`. A
+    /// flush that too few views can judge stays in the list for the next call,
+    /// until [`CONFIRM_DEADLINE_BLOCKS`].
     pub(crate) fn confirmations(&self, tip: u32) -> Vec<Confirmation> {
-        let due: Vec<Watch> = {
-            let mut watches = self.watches();
-            let (due, waiting) = std::mem::take(&mut *watches)
-                .into_iter()
-                .partition(|w| tip >= w.flushed_at.saturating_add(CONFIRM_BLOCKS));
-            *watches = waiting;
-            due
-        };
-        due.into_iter()
-            .map(|watch| match self.revealed.mined_at(&watch.entries, tip) {
-                None => Confirmation::Unknown {
-                    entries: watch.entries.len(),
-                },
-                Some(found) => {
-                    let confirmed = found.iter().flatten().count();
-                    let blocks: HashSet<u32> = found.iter().flatten().flatten().copied().collect();
-                    Confirmation::Counted {
-                        confirmed,
-                        blocks: blocks.len(),
-                        unconfirmed: found.len() - confirmed,
-                    }
+        let mut verdicts = Vec::new();
+        self.watches().retain(|watch| {
+            let through = watch.flushed_at.saturating_add(CONFIRM_BLOCKS);
+            if tip < through {
+                return true;
+            }
+            let Some(found) = self.revealed.mined_at(&watch.entries, through, tip) else {
+                if tip < watch.flushed_at.saturating_add(CONFIRM_DEADLINE_BLOCKS) {
+                    return true;
                 }
-            })
-            .collect()
+                verdicts.push(Confirmation::Unknown {
+                    entries: watch.entries.len(),
+                });
+                return false;
+            };
+            let confirmed = found.iter().flatten().count();
+            let blocks: HashSet<u32> = found.iter().flatten().flatten().copied().collect();
+            verdicts.push(Confirmation::Counted {
+                confirmed,
+                blocks: blocks.len(),
+                unconfirmed: found.len() - confirmed,
+            });
+            false
+        });
+        verdicts
     }
 
     pub fn with_capacity(max_bytes: usize) -> Self {
@@ -1554,6 +1561,7 @@ pub fn survives_flush_at(expiry: Option<u32>, at: u32, mining_margin: u32) -> bo
 mod tests {
     use super::*;
     use crate::chain::HeightNullifiers;
+    use crate::spent::RESYNC_DEPTH;
 
     const N: u32 = 20;
     const MARGIN: u32 = 4;
@@ -2070,13 +2078,52 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_without_current_views_is_counted_unknown() {
+    fn a_flush_waits_for_views_to_read_its_window() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(100, vec![vec![[7; 16]]]);
+        let through = 100 + CONFIRM_BLOCKS;
+        let mined = || vec![(through - 7, HeightNullifiers::shielded(vec![[7u8; 32]]))];
+        revealed.record(0, 1, through, mined());
+        // Current at `through`, but not yet read as far as the mining block.
+        revealed.record(1, 1, through - RESYNC_DEPTH, Vec::new());
+        assert!(q.confirmations(through).is_empty());
+        revealed.record(1, 1, through, mined());
+        assert_eq!(
+            q.confirmations(through + 1),
+            [Confirmation::Counted {
+                confirmed: 1,
+                blocks: 1,
+                unconfirmed: 0
+            }]
+        );
+        assert!(q.confirmations(through + 1).is_empty());
+    }
+
+    #[test]
+    fn a_view_blind_to_ironwood_does_not_judge_a_flush() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(100, vec![vec![[7; 16]]]);
+        let through = 100 + CONFIRM_BLOCKS;
+        let mined = vec![(105, HeightNullifiers::ironwood(vec![[7u8; 32]]))];
+        revealed.record(0, 1, through, mined);
+        revealed.record(1, 1, through, Vec::new());
+        revealed.set_ironwood_blind(1);
+        assert!(q.confirmations(through).is_empty());
+    }
+
+    #[test]
+    fn a_flush_no_view_can_judge_is_counted_unknown_at_the_deadline() {
         let q = Queue::watching(Arc::new(ChainNullifiers::new(2)));
         q.watch(100, vec![vec![[7; 16]]]);
+        let deadline = 100 + CONFIRM_DEADLINE_BLOCKS;
+        assert!(q.confirmations(deadline - 1).is_empty());
         assert_eq!(
-            q.confirmations(100 + CONFIRM_BLOCKS),
+            q.confirmations(deadline),
             [Confirmation::Unknown { entries: 1 }]
         );
+        assert!(q.confirmations(deadline).is_empty());
     }
 
     /// Live views at 100 for `endpoints` indexers.

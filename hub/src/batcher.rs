@@ -654,14 +654,14 @@ async fn run_with_poll_interval(
     }
 }
 
-/// Log what the chain shows for each flush whose window has closed. Aggregates
+/// Log what the chain shows for each flush that can now be judged. Aggregates
 /// only, as for the flush itself.
 fn report_confirmations(queue: &Queue, tip: u32) {
     for confirmation in queue.confirmations(tip) {
         match confirmation {
             Confirmation::Unknown { entries } => tracing::warn!(
                 entries,
-                "flush confirmation unknown: too few indexer views are current"
+                "flush confirmation unknown: too few indexer views read its window"
             ),
             Confirmation::Counted {
                 confirmed,
