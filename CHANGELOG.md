@@ -13,7 +13,10 @@ changelog under `zero-indexer`.
 - The hub logs, 22 blocks or more after each flush, how many of its proven
   entries were mined and in how many blocks, and logs an error when some were
   not. It waits until enough indexer views have read those 22 blocks, and logs
-  the result as unknown if they have not by 44.
+  the result as unknown if they have not by 44. A view that abstains for
+  Ironwood is used for each entry that has an Orchard or Sapling nullifier. An
+  entry with Ironwood nullifiers only is counted as `unknown` at 44 when too
+  few views have read Ironwood.
 
 ### Changed
 

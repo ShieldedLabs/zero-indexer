@@ -667,15 +667,29 @@ fn report_confirmations(queue: &Queue, tip: u32) {
                 confirmed,
                 blocks,
                 unconfirmed: 0,
+                unknown: 0,
             } => tracing::info!(confirmed, blocks, unconfirmed = 0, "flush confirmed"),
             Confirmation::Counted {
                 confirmed,
                 blocks,
+                unconfirmed: 0,
+                unknown,
+            } => tracing::warn!(
+                confirmed,
+                blocks,
+                unknown,
+                "flush confirmation unknown for Ironwood-only entries: too few indexer views read Ironwood"
+            ),
+            Confirmation::Counted {
+                confirmed,
+                blocks,
                 unconfirmed,
+                unknown,
             } => tracing::error!(
                 confirmed,
                 blocks,
                 unconfirmed,
+                unknown,
                 "flushed entries were not seen mined; an indexer may have dropped them"
             ),
         }
@@ -2272,6 +2286,7 @@ mod tests {
                 lane: Lane::Unverified,
                 bundle_keys: Vec::new(),
                 nullifiers: Vec::new(),
+                ironwood_nullifiers: 0..0,
                 transparent_outputs: 0,
                 has_child: false,
                 spends: Vec::new(),

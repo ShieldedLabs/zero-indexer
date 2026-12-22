@@ -60,6 +60,7 @@ use zebra_chain::parameters::constants::activation_heights;
 use crate::batcher::TipTracker;
 use crate::chain::{ChainClient, HeightNullifiers};
 use crate::config::Network;
+use crate::queue::Watched;
 use zero_indexer_proto::service::PoolType;
 
 /// How often the set catches up with the tip. A block every 25 s since NU7,
@@ -109,6 +110,17 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// `min(2, configured endpoints)` views are not full and current. The hub logs
 /// a full view at error, once. A full view clears when a reorg retreats it.
 pub const MAX_NULLIFIERS_PER_INDEXER: usize = 1 << 22;
+
+/// What the views show for one flushed entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Mined, at this height if a view still keeps it.
+    Mined(Option<u32>),
+    /// The views that vote on its prefixes do not all hold one of them.
+    Absent,
+    /// It has Ironwood prefixes only, and too few voting views read Ironwood.
+    Unknown,
+}
 
 /// A nullifier as a view holds it: its first 16 bytes. Half the memory of the
 /// full 32. A false match needs every indexer to report a chain nullifier that
@@ -496,45 +508,69 @@ impl ChainNullifiers {
         }
     }
 
-    /// Where the views saw each of `entries`, each one the nullifier prefixes
-    /// of one transaction. The quorum is that of [`Self::any_revealed`]: one
-    /// prefix that every voting view holds. A view votes only if it is current
-    /// at `tip`, has read through `through`, and is not blind to Ironwood,
-    /// since its missing a prefix is read as the chain missing it. `None` when
-    /// too few views can vote. Otherwise one item per entry: `None` if the chain has
-    /// not been seen to hold it, else the height that mined it, if still kept.
+    /// What the views show for each of `entries`. The quorum is that of
+    /// [`Self::any_revealed`] and [`Self::any_ironwood_revealed`]: one prefix
+    /// that every voting view holds. A view votes only if it is current at
+    /// `tip` and has read through `through`, since its missing a prefix is
+    /// read as the chain missing it. A view blind to Ironwood votes on the
+    /// Orchard and Sapling prefixes and abstains for the Ironwood ones. `None`
+    /// when too few views can vote. Otherwise one item per entry.
     pub(crate) fn mined_at(
         &self,
-        entries: &[Vec<[u8; 16]>],
+        entries: &[Watched],
         through: u32,
         tip: u32,
-    ) -> Option<Vec<Option<Option<u32>>>> {
+    ) -> Option<Vec<Seen>> {
         if self.views.is_empty() {
             return None;
         }
         let views = self.locked();
+        let required = voters_required(views.len());
         let voting: Vec<&View> = views
             .iter()
             .map(|view| &**view)
-            .filter(|view| {
-                view.is_current(tip)
-                    && !view.ironwood_blind
-                    && view.live.to.is_some_and(|read| read >= through)
-            })
+            .filter(|view| view.is_current(tip) && view.live.to.is_some_and(|read| read >= through))
             .collect();
-        if voting.len() < voters_required(views.len()) {
+        if voting.len() < required {
             return None;
         }
+        let sighted: Vec<&View> = voting
+            .iter()
+            .copied()
+            .filter(|view| !view.ironwood_blind)
+            .collect();
+        let ironwood_judged = sighted.len() >= required;
         Some(
             entries
                 .iter()
-                .map(|prefixes| {
-                    let seen = prefixes.iter().map(|p| Held::from_le_bytes(*p)).find(|p| {
-                        voting
-                            .iter()
-                            .all(|view| view.holds(p) || view.holds_ironwood(p))
-                    })?;
-                    Some(voting.iter().find_map(|view| view.height_of(seen)))
+                .map(|entry| {
+                    let shielded = entry
+                        .shielded
+                        .iter()
+                        .copied()
+                        .map(Held::from_le_bytes)
+                        .find(|p| voting.iter().all(|view| view.holds(p)));
+                    if let Some(p) = shielded {
+                        return Seen::Mined(voting.iter().find_map(|view| view.height_of(p)));
+                    }
+                    if !ironwood_judged {
+                        // A mined entry shows every nullifier it has, so it is
+                        // judged by an Orchard or Sapling prefix alone.
+                        return if entry.shielded.is_empty() {
+                            Seen::Unknown
+                        } else {
+                            Seen::Absent
+                        };
+                    }
+                    entry
+                        .ironwood
+                        .iter()
+                        .copied()
+                        .map(Held::from_le_bytes)
+                        .find(|p| sighted.iter().all(|view| view.holds_ironwood(p)))
+                        .map_or(Seen::Absent, |p| {
+                            Seen::Mined(sighted.iter().find_map(|view| view.height_of(p)))
+                        })
                 })
                 .collect(),
         )
