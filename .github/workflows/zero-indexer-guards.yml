@@ -411,10 +411,48 @@ jobs:
         working-directory: shim
         run: cargo kani --lib
 
+  # Whether a push or pull request changes what `kani-wire` proves: the wire
+  # crate, or this file, which pins Kani. `run` is `false` only when the diff
+  # from the base commit touches neither. Without a base (a new branch, a
+  # manual run) the answer is `true`. So is it for a push to main, whose own
+  # diff is not enough: a second push cancels the first one's run, and its diff
+  # leaves out what the first one changed.
+  kani-wire-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Diff against the base
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || (github.ref != 'refs/heads/main' && github.event.before) || '' }}
+        run: |
+          run=true
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" 2>/dev/null \
+            && git diff --quiet "$BASE" HEAD -- wire .github/workflows/zero-indexer-guards.yml; then
+            run=false
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   # Wire-crate Kani harnesses. Same pin and cache key as `kani`. Own 16-vcpu
   # runner so the FRAME_BYTES proofs (`decode_lookup_reply_never_panics`,
   # `decode_submit_never_panics`) do not share an 8-vcpu box with the hub.
+  # The wire crate depends on `wire/` and on the Kani pin alone, so this job
+  # runs only on a push to main or when `kani-wire-scope` finds a change there:
+  # about 560 s of it is `decode_lookup_reply_never_panics`, and no other solver
+  # brings it near the 41 s of the next slowest harness.
+  # A skipped job counts as a pass for a required check. If the scope job
+  # fails, this job runs.
   kani-wire:
+    needs: kani-wire-scope
+    if: ${{ !cancelled() && needs.kani-wire-scope.outputs.run != 'false' }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 45
     permissions:
