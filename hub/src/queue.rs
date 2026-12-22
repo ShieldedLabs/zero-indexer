@@ -281,45 +281,56 @@ pub enum Admission {
 /// One queued migration.
 ///
 /// Note what is absent: any identifier of who submitted it. See the module docs.
+///
+/// Every field is crate-private, so code outside the crate can neither build
+/// an entry nor alter one between a flush and its requeue.
 pub struct Entry {
     /// `sha256(tx_bytes)`. The dedup identity, unforgeable by the submitter.
-    pub key: [u8; 32],
+    pub(crate) key: [u8; 32],
     /// Computed by the hub from the bytes. `None` when the payload did not
     /// parse, which is queued and published like any other.
-    pub txid: Option<String>,
+    pub(crate) txid: Option<String>,
     /// `None` means NO expiry, i.e. infinitely far away. Never fold this to 0:
     /// under an `expiry >= bound` test that would reject every legal no-expiry
     /// transaction, and under an `expiry <= bound` test it would pin the hub
     /// into permanent early flush.
-    pub expiry: Option<u32>,
+    pub(crate) expiry: Option<u32>,
     /// Wiped on drop: the hub holds migrations in plaintext and a freed copy
     /// lingering in enclave memory is exactly what attestation cannot excuse.
-    pub tx_bytes: Zeroizing<Vec<u8>>,
+    pub(crate) tx_bytes: Zeroizing<Vec<u8>>,
     /// How many flushes have offered this entry to the network without getting
     /// a verdict. Zero on admission, incremented on every requeue, and the
     /// backstop bound for a payload that has no expiry.
-    pub attempts: u32,
-    /// The tip when this was admitted. Drives the confirmation deadline.
-    pub received_height: u32,
+    pub(crate) attempts: u32,
+    /// The tip when this was admitted. Nothing reads it: the hub has no
+    /// confirmation deadline (`REVIEW.md`).
+    #[expect(dead_code)]
+    pub(crate) received_height: u32,
     /// Which share of the entry cap this holds.
-    pub lane: Lane,
+    pub(crate) lane: Lane,
     /// One per verified proof: per Orchard or Ironwood bundle, and per Sapling
     /// description (see [`crate::admission`]). Indexed while the entry is
     /// held, burned once the network has judged it.
-    pub bundle_keys: Vec<[u8; 32]>,
+    pub(crate) bundle_keys: Vec<[u8; 32]>,
     /// The Orchard, Ironwood and Sapling nullifiers of a verified entry, padding
     /// actions included; empty for other entries. Indexed while the entry is
     /// held. The burn set keeps bundle keys and payload hashes only.
-    pub nullifiers: Vec<[u8; 32]>,
+    pub(crate) nullifiers: Vec<[u8; 32]>,
     /// How many transparent outputs this entry has for a second leg to spend.
-    pub transparent_outputs: usize,
+    pub(crate) transparent_outputs: usize,
     /// Whether a second leg already rides on this entry's proofs.
-    pub has_child: bool,
+    pub(crate) has_child: bool,
     /// The outpoints a transparent-only spend consumes, so a parent that
     /// arrives or returns after it knows a leg already spends it.
-    pub spends: Vec<OutPoint>,
+    pub(crate) spends: Vec<OutPoint>,
     /// The ZIP 218 shielded cost, from [`Inspected::shielded_cost`].
-    pub shielded_cost: u32,
+    pub(crate) shielded_cost: u32,
+}
+
+impl Entry {
+    pub fn lane(&self) -> Lane {
+        self.lane
+    }
 }
 
 /// What a drained entry still spends of the budget while its flush runs, and
@@ -329,9 +340,14 @@ struct InFlight {
     lane: Lane,
     bytes: usize,
     bundle_keys: Vec<[u8; 32]>,
-    /// Cleared when a burn judges the entry, so the note is free again.
     nullifiers: Vec<[u8; 32]>,
+    /// Set when a burn judges the entry: `nullifiers` no longer count as
+    /// held, so the note is free again.
+    released: bool,
     txid: Option<String>,
+    /// The id of the flight that holds the entry, from
+    /// [`Inner::begin_flight`].
+    flight: u64,
 }
 
 struct Inner {
@@ -353,9 +369,13 @@ struct Inner {
     /// observed height is above the mark. A later `Accepted` does not remove a
     /// key. A burn does.
     anchored: AnchorMarks,
-    /// The batch of the flush that runs now, by payload hash. Filled in
-    /// [`Queue::begin_flight`] and cleared when its [`FlightGuard`] drops.
+    /// The batch of the open flight, by payload hash. Filled in
+    /// [`Queue::begin_flight`], which takes nothing until the flight's
+    /// [`FlightGuard`] drops and its records go.
     in_flight: HashMap<[u8; 32], InFlight>,
+    /// The id of the last flight begun. Each [`FlightGuard`] carries the id
+    /// of its own flight.
+    flights: u64,
     /// The tip the holdoff counts from. `None` until the cadence binds the
     /// queue and the tip is ready, or a flush starts.
     hold_from: Option<u32>,
@@ -372,6 +392,11 @@ struct Inner {
     proven_budget: u32,
     /// The cost cap of the unverified lane.
     unverified_budget: u32,
+}
+
+/// The key of an entry with these bytes.
+pub(crate) fn payload_hash(tx_bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(tx_bytes).into()
 }
 
 /// Keys an anchor mark tracks. A keyless entry uses the hash of its bytes.
@@ -428,6 +453,52 @@ impl Inner {
         self.entries.insert(entry.key, entry);
     }
 
+    /// Hold a candidate that [`Self::screen`] placed, and return its txid.
+    /// The tail of [`Queue::admit`], under the lock that screened it.
+    fn hold(
+        &mut self,
+        key: [u8; 32],
+        inspected: Inspected,
+        tx_bytes: &[u8],
+        tip: u32,
+        (lane, parent): (Lane, Option<[u8; 32]>),
+    ) -> Option<String> {
+        if let Some(parent) = parent.and_then(|parent| self.entries.get_mut(&parent)) {
+            parent.has_child = true;
+        }
+        // Only a verified proof is held and burned by its keys, and only a
+        // verified proof holds its notes.
+        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
+            let nullifiers = inspected
+                .orchard_nullifiers
+                .iter()
+                .chain(&inspected.ironwood_nullifiers)
+                .chain(&inspected.sapling_nullifiers)
+                .copied()
+                .collect();
+            (inspected.bundle_keys, nullifiers)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let txid = inspected.txid;
+        self.insert(Entry {
+            key,
+            txid: txid.clone(),
+            expiry: inspected.expiry,
+            tx_bytes: Zeroizing::new(tx_bytes.to_vec()),
+            attempts: 0,
+            received_height: tip,
+            lane,
+            bundle_keys,
+            nullifiers,
+            transparent_outputs: inspected.transparent_outputs,
+            has_child: false,
+            spends: inspected.spends,
+            shielded_cost: inspected.shielded_cost,
+        });
+        txid
+    }
+
     /// Take every entry and release the counts they held.
     fn drain(&mut self) -> Vec<Entry> {
         let batch = self.entries.drain().map(|(_, entry)| entry).collect();
@@ -436,6 +507,67 @@ impl Inner {
         self.bundle_keys.clear();
         self.nullifiers.clear();
         batch
+    }
+
+    /// The locked body of [`Queue::begin_flight`]: spend `boundary`, drain,
+    /// and record a non-empty batch in flight, with the holdoff from
+    /// `hold_at`. The batch is not shuffled. Returns the batch and the id of
+    /// its flight.
+    fn begin_flight(&mut self, hold_at: u32, boundary: Option<u32>) -> (Vec<Entry>, u64) {
+        self.flights += 1;
+        let flight = self.flights;
+        if let Some(boundary) = boundary {
+            self.spend(boundary);
+        }
+        // One flight at a time. Admission takes a keyless resend of bytes in
+        // flight, and `in_flight` has one record per payload hash, so a
+        // second flight's record would replace the first's.
+        if !self.in_flight.is_empty() {
+            return (Vec::new(), flight);
+        }
+        let batch = self.drain();
+        if !batch.is_empty() {
+            self.hold_from = Some(hold_at);
+            for entry in &batch {
+                self.in_flight.insert(
+                    entry.key,
+                    InFlight {
+                        cost: entry.shielded_cost,
+                        lane: entry.lane,
+                        bytes: entry.tx_bytes.len(),
+                        bundle_keys: entry.bundle_keys.clone(),
+                        nullifiers: entry.nullifiers.clone(),
+                        released: false,
+                        txid: entry.txid.clone(),
+                        flight,
+                    },
+                );
+            }
+        }
+        (batch, flight)
+    }
+
+    /// Whether flight `flight` holds the entry with payload hash `key`.
+    fn flies_in(&self, key: &[u8; 32], flight: u64) -> bool {
+        self.in_flight
+            .get(key)
+            .is_some_and(|held| held.flight == flight)
+    }
+
+    /// Whether `entry` has the bundle keys and nullifiers of its flight
+    /// record, which [`Self::insert`] indexes. The other fields are not
+    /// compared. Only this crate can change them, and a hash of the bytes
+    /// here would run under the queue lock.
+    fn is_as_flown(&self, entry: &Entry) -> bool {
+        self.in_flight.get(&entry.key).is_some_and(|held| {
+            held.bundle_keys == entry.bundle_keys && held.nullifiers == entry.nullifiers
+        })
+    }
+
+    /// The locked body of [`FlightGuard`]'s drop: forget the records of
+    /// flight `flight` and of no other.
+    fn end_flight(&mut self, flight: u64) {
+        self.in_flight.retain(|_, held| held.flight != flight);
     }
 
     /// Undo [`Self::insert`].
@@ -458,12 +590,12 @@ impl Inner {
         }
     }
 
-    /// Clear the nullifiers of a burned entry still in flight. The burn set
+    /// Free the notes of a burned entry still in flight. The burn set
     /// holds bundle keys and payload hashes, so a new proof of the note is
     /// admitted.
     fn release_notes(&mut self, key: &[u8; 32]) {
         if let Some(flight) = self.in_flight.get_mut(key) {
-            flight.nullifiers.clear();
+            flight.released = true;
         }
     }
 
@@ -504,6 +636,156 @@ impl Inner {
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
     }
 
+    /// The locked body of [`FlightGuard::requeue`], for flight `flight`.
+    /// `draining` is read under the same lock.
+    fn requeue(
+        &mut self,
+        flight: u64,
+        entries: Vec<Entry>,
+        tip: u32,
+        flush_interval: u32,
+        mining_margin: u32,
+        draining: bool,
+    ) -> Requeued {
+        // The observed tip, not the spent boundary. An entry already
+        // acknowledged is not dropped because the cadence recorded a
+        // boundary ahead of the chain.
+        let at = self.flush_at(tip, flush_interval, draining, false);
+
+        let mut out = Requeued::default();
+        for mut entry in entries {
+            // This flight's batch only. Another entry, such as a drained one,
+            // can spend the note of an unreleased in-flight entry, and
+            // `holds_any` reads resident holders only. Another flight's
+            // entry is that flight's to take back.
+            if !self.flies_in(&entry.key, flight) {
+                out.dropped_foreign += 1;
+                continue;
+            }
+            // `insert` indexes an entry's keys and nullifiers. One that this
+            // crate altered while it was out never passed the screen.
+            if !self.is_as_flown(&entry) {
+                out.dropped_foreign += 1;
+                continue;
+            }
+            if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
+                continue;
+            }
+            // Burned while this entry was out, through another signing judged
+            // in the same window: the burn set refuses these proofs.
+            if anchor_keys(&entry)
+                .iter()
+                .any(|key| self.burned.contains(key))
+            {
+                continue;
+            }
+
+            entry.attempts = entry.attempts.saturating_add(1);
+
+            // Bounded, and this bound is what makes biasing every ambiguous
+            // publish failure toward "retry" safe rather than reckless. Without
+            // it, "retry" means "forever": a transaction the network will never
+            // accept would be re-offered at every flush for the life of the
+            // process, and each re-offer is another emission on a throttled lane
+            // and another timing signal about one transaction.
+            //
+            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
+            // migration expires a month or more out, and a payload that does not
+            // parse has no expiry.
+            if !survives_flush_at(entry.expiry, at, mining_margin) {
+                out.dropped_expired += 1;
+                continue;
+            }
+            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
+                // Dropped, never burned. A burn is a unanimous AlreadyMined or
+                // Rejected, or a later unanimous Anchor once the tip is fresh
+                // and the observed height is above the mark. A split Rejected
+                // is put back, and so is an Anchor that is not yet due. A
+                // resend starts clean.
+                out.dropped_exhausted += 1;
+                continue;
+            }
+
+            self.insert(entry);
+            out.held += 1;
+        }
+        out
+    }
+
+    /// The index invariant. [`Self::screen`] and [`Self::requeue`] read the
+    /// indexes, not the entries, so their answers are right only while it
+    /// holds:
+    /// - every resident entry is filed under its own payload hash;
+    /// - each index maps exactly the bundle keys, or the nullifiers, of the
+    ///   resident entries to the entry that holds them, so no two resident
+    ///   entries hold one;
+    /// - the byte and lane counts are those of the resident entries;
+    /// - a nullifier of an in-flight entry that no burn has released is held
+    ///   under no other payload hash, resident or in flight.
+    ///
+    /// `Err` names the first part that fails.
+    #[cfg(test)]
+    fn well_formed(&self) -> Result<(), String> {
+        fn file(
+            index: &mut HashMap<[u8; 32], [u8; 32]>,
+            keys: &[[u8; 32]],
+            holder: [u8; 32],
+            what: &str,
+        ) -> Result<(), String> {
+            for key in keys {
+                if index.insert(*key, holder).is_some_and(|had| had != holder) {
+                    return Err(format!("two resident entries hold one {what}"));
+                }
+            }
+            Ok(())
+        }
+        let mut bundle_keys = HashMap::new();
+        let mut nullifiers = HashMap::new();
+        let mut bytes = 0usize;
+        let mut lanes = [0usize; 3];
+        for (key, entry) in &self.entries {
+            if *key != entry.key {
+                return Err("an entry is filed under another payload hash".into());
+            }
+            file(
+                &mut bundle_keys,
+                &entry.bundle_keys,
+                entry.key,
+                "bundle key",
+            )?;
+            file(&mut nullifiers, &entry.nullifiers, entry.key, "nullifier")?;
+            bytes += entry.tx_bytes.len();
+            lanes[lane_index(entry.lane)] += 1;
+        }
+        if bundle_keys != self.bundle_keys {
+            return Err("the bundle-key index is not the resident entries' bundle keys".into());
+        }
+        if nullifiers != self.nullifiers {
+            return Err("the nullifier index is not the resident entries' nullifiers".into());
+        }
+        if bytes != self.bytes || lanes != self.lanes {
+            return Err("the byte or lane counts are not the resident entries'".into());
+        }
+        let unreleased = || self.in_flight.iter().filter(|(_, flown)| !flown.released);
+        for (key, flight) in unreleased() {
+            for nullifier in &flight.nullifiers {
+                if self
+                    .nullifiers
+                    .get(nullifier)
+                    .is_some_and(|holder| holder != key)
+                {
+                    return Err("another resident entry holds an unreleased flight's note".into());
+                }
+                if unreleased()
+                    .any(|(other, flown)| other != key && flown.nullifiers.contains(nullifier))
+                {
+                    return Err("two in-flight entries hold one unreleased note".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a verified entry, resident or in flight, spends one of these
     /// nullifiers.
     fn spends_held_note<'a>(&self, mut nullifiers: impl Iterator<Item = &'a [u8; 32]>) -> bool {
@@ -512,7 +794,7 @@ impl Inner {
                 || self
                     .in_flight
                     .values()
-                    .any(|flight| flight.nullifiers.contains(nullifier))
+                    .any(|flight| !flight.released && flight.nullifiers.contains(nullifier))
         })
     }
 
@@ -801,6 +1083,9 @@ pub struct Requeued {
     pub dropped_expired: usize,
     /// Dropped: out of attempts. On a stale hub the expiry may have passed.
     pub dropped_exhausted: usize,
+    /// Dropped: from outside the flight, or altered while it was out. `flush`
+    /// passes back its own batch unchanged, so a count here is a defect.
+    pub dropped_foreign: usize,
 }
 
 /// The in-memory batching queue.
@@ -874,6 +1159,7 @@ impl Queue {
                 burned: Burned::default(),
                 anchored: AnchorMarks::default(),
                 in_flight: HashMap::new(),
+                flights: 0,
                 hold_from: None,
                 hold_span: HOLDOFF_BLOCKS,
                 spent_boundary: None,
@@ -918,6 +1204,13 @@ impl Queue {
         inner.proven_budget = proven_budget;
         inner.unverified_budget = unverified_budget;
         self
+    }
+
+    /// Hold `entry` as built, unscreened, so a test can start from an entry
+    /// that no committed fixture gives.
+    #[cfg(test)]
+    pub(crate) fn hold_unscreened(&self, entry: Entry) {
+        self.lock().insert(entry);
     }
 
     /// Start the holdoff at `height`. The tip tracker calls this when it
@@ -1041,7 +1334,7 @@ impl Queue {
             return Admission::Refused(Refusal::Rejected);
         }
 
-        let key: [u8; 32] = Sha256::digest(tx_bytes).into();
+        let key = payload_hash(tx_bytes);
 
         // First look: a duplicate, a burned proof, a tight expiry or a full
         // lane is answered before any proof is verified.
@@ -1083,7 +1376,7 @@ impl Queue {
         if self.is_draining() {
             return Admission::Refused(Refusal::Draining);
         }
-        let (lane, parent) = match inner.screen(
+        let placed = match inner.screen(
             &key,
             &inspected,
             tx_bytes.len(),
@@ -1095,39 +1388,7 @@ impl Queue {
             Ok(placed) => placed,
             Err(decided) => return decided,
         };
-        if let Some(parent) = parent.and_then(|parent| inner.entries.get_mut(&parent)) {
-            parent.has_child = true;
-        }
-        // Only a verified proof is held and burned by its keys, and only a
-        // verified proof holds its notes.
-        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
-            let nullifiers = inspected
-                .orchard_nullifiers
-                .iter()
-                .chain(&inspected.ironwood_nullifiers)
-                .chain(&inspected.sapling_nullifiers)
-                .copied()
-                .collect();
-            (inspected.bundle_keys, nullifiers)
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let txid = inspected.txid;
-        inner.insert(Entry {
-            key,
-            txid: txid.clone(),
-            expiry: inspected.expiry,
-            tx_bytes: Zeroizing::new(tx_bytes.to_vec()),
-            attempts: 0,
-            received_height: tip,
-            lane,
-            bundle_keys,
-            nullifiers,
-            transparent_outputs: inspected.transparent_outputs,
-            has_child: false,
-            spends: inspected.spends,
-            shielded_cost: inspected.shielded_cost,
-        });
+        let txid = inner.hold(key, inspected, tx_bytes, tip, placed);
 
         Admission::Admitted { txid }
     }
@@ -1166,37 +1427,25 @@ impl Queue {
     /// is empty: the epoch is spent whether or not anything was held. A
     /// non-empty batch also starts the holdoff at `hold_at` and counts
     /// against the budget until the returned guard drops.
+    ///
+    /// One flight is open at a time. Until the guard of a non-empty batch
+    /// drops, a second call takes nothing: it spends `boundary`, returns an
+    /// empty batch, and the entries held wait for the next flush.
     pub fn begin_flight(
         &self,
         hold_at: u32,
         boundary: Option<u32>,
     ) -> (Vec<Entry>, FlightGuard<'_>) {
-        let mut inner = self.lock();
-        let mut batch = inner.drain();
-        if let Some(boundary) = boundary {
-            inner.spend(boundary);
-        }
+        let (mut batch, flight) = self.lock().begin_flight(hold_at, boundary);
         let armed = !batch.is_empty();
-        if armed {
-            inner.hold_from = Some(hold_at);
-            for entry in &batch {
-                inner.in_flight.insert(
-                    entry.key,
-                    InFlight {
-                        cost: entry.shielded_cost,
-                        lane: entry.lane,
-                        bytes: entry.tx_bytes.len(),
-                        bundle_keys: entry.bundle_keys.clone(),
-                        nullifiers: entry.nullifiers.clone(),
-                        txid: entry.txid.clone(),
-                    },
-                );
-            }
-        }
-        drop(inner);
 
         batch.shuffle(&mut rand::rng());
-        (batch, FlightGuard { queue: self, armed })
+        let guard = FlightGuard {
+            queue: self,
+            flight,
+            armed,
+        };
+        (batch, guard)
     }
 
     /// Remove each entry that a flush at `at` cannot get mined in time, and
@@ -1264,9 +1513,10 @@ impl Queue {
         })
     }
 
-    /// Record a unanimous `Anchor` at `height`. Called before [`Self::requeue`],
-    /// so a returning copy dropped because a resend is already resident still
-    /// leaves its keys here. A key already recorded keeps its height.
+    /// Record a unanimous `Anchor` at `height`. Called before
+    /// [`FlightGuard::requeue`], so a returning copy dropped because a resend
+    /// is already resident still leaves its keys here. A key already recorded
+    /// keeps its height.
     pub fn note_anchor<'a>(&self, entries: impl IntoIterator<Item = &'a Entry>, height: u32) {
         let mut inner = self.lock();
         for entry in entries {
@@ -1274,78 +1524,6 @@ impl Queue {
                 inner.anchored.insert(key, height);
             }
         }
-    }
-
-    /// Put back entries a flush drained but could not get a verdict on, so the
-    /// next flush offers them again. Returns how many were reinserted.
-    ///
-    /// The byte budget and the lane counts are charged again. For a batch from
-    /// [`begin_flight`](Self::begin_flight) they stay within their caps:
-    /// admission during the flight charged that batch (see
-    /// `Inner::flight_load`), so the queue refilled only into the room the
-    /// batch left. A batch from [`drain_shuffled`](Self::drain_shuffled) is
-    /// not charged, and can overrun them.
-    ///
-    /// Same bytes or same proofs already resident (a shim resent during the
-    /// window) win, and the returning copy is dropped, so no key is ever counted
-    /// twice.
-    pub fn requeue(
-        &self,
-        entries: Vec<Entry>,
-        tip: u32,
-        flush_interval: u32,
-        mining_margin: u32,
-    ) -> Requeued {
-        let mut inner = self.lock();
-        // The observed tip, not the spent boundary. An entry already
-        // acknowledged is not dropped because the cadence recorded a
-        // boundary ahead of the chain.
-        let at = inner.flush_at(tip, flush_interval, self.is_draining(), false);
-
-        let mut out = Requeued::default();
-        for mut entry in entries {
-            if inner.entries.contains_key(&entry.key) || inner.holds_any(&entry) {
-                continue;
-            }
-            // Burned while this entry was out, through another signing judged
-            // in the same window: the burn set refuses these proofs.
-            if anchor_keys(&entry)
-                .iter()
-                .any(|key| inner.burned.contains(key))
-            {
-                continue;
-            }
-
-            entry.attempts = entry.attempts.saturating_add(1);
-
-            // Bounded, and this bound is what makes biasing every ambiguous
-            // publish failure toward "retry" safe rather than reckless. Without
-            // it, "retry" means "forever": a transaction the network will never
-            // accept would be re-offered at every flush for the life of the
-            // process, and each re-offer is another emission on a throttled lane
-            // and another timing signal about one transaction.
-            //
-            // Expiry ends a tight one. The attempt count ends the rest: a ZIP 318
-            // migration expires a month or more out, and a payload that does not
-            // parse has no expiry.
-            if !survives_flush_at(entry.expiry, at, mining_margin) {
-                out.dropped_expired += 1;
-                continue;
-            }
-            if entry.attempts > MAX_REQUEUE_ATTEMPTS {
-                // Dropped, never burned. A burn is a unanimous AlreadyMined or
-                // Rejected, or a later unanimous Anchor once the tip is fresh
-                // and the observed height is above the mark. A split Rejected
-                // is put back, and so is an Anchor that is not yet due. A
-                // resend starts clean.
-                out.dropped_exhausted += 1;
-                continue;
-            }
-
-            inner.insert(entry);
-            out.held += 1;
-        }
-        out
     }
 
     /// Number of entries currently held. For the hub operator's own metrics
@@ -1397,15 +1575,56 @@ impl Queue {
 
 /// Holds a flush's batch against the budget. Dropping it clears the flight,
 /// also when the `flush` future is dropped part way.
+///
+/// Each guard carries the id of its own flight. One flight is open at a time
+/// (see [`Queue::begin_flight`]), so the guard of a call that took nothing
+/// puts back and clears nothing of the open flight.
 pub struct FlightGuard<'a> {
     queue: &'a Queue,
+    flight: u64,
     armed: bool,
+}
+
+impl FlightGuard<'_> {
+    /// Put back entries of this flight that got no verdict, so the next
+    /// flush offers them again. Returns how many were reinserted.
+    ///
+    /// Only this flight's batch comes back. Any other entry, such as one from
+    /// [`Queue::drain_shuffled`] or another flight's batch, is dropped. So is
+    /// an entry whose bundle keys or nullifiers are not those the flight
+    /// took. [`Requeued::dropped_foreign`] counts both.
+    ///
+    /// The byte budget and the lane counts are charged again, and stay within
+    /// their caps: admission during the flight charged the batch (see
+    /// `Inner::flight_load`), so the queue refilled only into the room the
+    /// batch left.
+    ///
+    /// An entry whose bytes, proofs or notes are resident again (a shim
+    /// resent during the window) is dropped, so no key is ever counted twice.
+    pub fn requeue(
+        &self,
+        entries: Vec<Entry>,
+        tip: u32,
+        flush_interval: u32,
+        mining_margin: u32,
+    ) -> Requeued {
+        let mut inner = self.queue.lock();
+        let draining = self.queue.is_draining();
+        inner.requeue(
+            self.flight,
+            entries,
+            tip,
+            flush_interval,
+            mining_margin,
+            draining,
+        )
+    }
 }
 
 impl Drop for FlightGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.queue.lock().in_flight.clear();
+            self.queue.lock().end_flight(self.flight);
         }
     }
 }
@@ -2083,11 +2302,14 @@ mod tests {
     fn a_requeue_drops_an_entry_whose_proofs_were_burned_meanwhile() {
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
+        let (out, flight) = q.begin_flight(100, None);
         // Another signing of the same proofs, judged while the first was out.
-        assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
-        q.burn(&q.drain_shuffled());
-        assert_eq!(q.requeue(out, 100, N, MARGIN).held, 0);
+        // The flight refuses that signing at the door, so its burn is
+        // recorded directly.
+        for key in admission::inspect(PROVEN_A_RESIGNED).bundle_keys {
+            q.lock().remember_burn(key);
+        }
+        assert_eq!(flight.requeue(out, 100, N, MARGIN).held, 0);
         assert!(q.is_empty());
     }
 
@@ -2099,7 +2321,8 @@ mod tests {
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
         let mut last = Requeued::default();
         for _ in 0..=MAX_REQUEUE_ATTEMPTS {
-            last = q.requeue(q.drain_shuffled(), 100, N, MARGIN);
+            let (batch, flight) = q.begin_flight(100, None);
+            last = flight.requeue(batch, 100, N, MARGIN);
         }
         assert_eq!(last.dropped_exhausted, 1);
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
@@ -2107,13 +2330,18 @@ mod tests {
 
     #[test]
     fn a_requeue_drops_a_copy_whose_proofs_are_held_again() {
-        // A shim resent a re-signing while the batch was out. Both carry the same
-        // proofs, so one entry is all they may hold.
+        // A re-signing is resident when the batch comes back. Both carry the
+        // same proofs, so one entry is all they may hold. The flight refuses
+        // the re-signing at the door, so it is inserted directly.
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let batch = q.drain_shuffled();
-        assert!(admitted(q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        let (batch, flight) = q.begin_flight(100, None);
+        let resigned = Queue::new();
+        assert!(admitted(resigned.admit(PROVEN_A_RESIGNED, 100, N, MARGIN)));
+        for entry in resigned.drain_shuffled() {
+            q.lock().insert(entry);
+        }
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
     }
 
@@ -2125,7 +2353,7 @@ mod tests {
     /// own: a re-proof of the same notes.
     fn note_holder(nullifiers: Vec<[u8; 32]>) -> Entry {
         Entry {
-            key: [7; 32],
+            key: payload_hash(&[0; 8]),
             txid: Some("held".into()),
             expiry: None,
             tx_bytes: Zeroizing::new(vec![0; 8]),
@@ -2186,7 +2414,9 @@ mod tests {
                 bytes: 0,
                 bundle_keys: vec![[0xEE; 32]],
                 nullifiers: admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers,
+                released: false,
                 txid: Some("held".into()),
+                flight: 1,
             },
         );
         assert_eq!(
@@ -2219,14 +2449,127 @@ mod tests {
 
     #[test]
     fn a_requeue_drops_an_entry_whose_note_is_held_again() {
-        // A re-proof of the same note was admitted while the batch was out.
+        // A re-proof of the same note is resident when the batch comes back.
+        // The flight refuses it at the door, so it is inserted directly.
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
         q.lock().insert(note_holder(spent));
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
         assert_eq!(q.len(), 1);
+    }
+
+    #[test]
+    fn a_drained_entry_cannot_take_back_a_note_in_flight() {
+        // The sequence `state_machine` found: an entry drained outside any
+        // flight, a re-proof of its note admitted and flown, and the drained
+        // entry requeued during that flight. `holds_any` reads resident
+        // holders only, so the requeue held the note a second time beside the
+        // unreleased flight entry. No fixture re-proves the note, so the
+        // re-proof is inserted directly.
+        let q = Queue::new();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let drained = q.drain_shuffled();
+        let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
+        q.lock().insert(note_holder(spent));
+        let (batch, flight) = q.begin_flight(100, None);
+        let foreign = Requeued {
+            dropped_foreign: 1,
+            ..Requeued::default()
+        };
+        assert_eq!(flight.requeue(drained, 100, N, MARGIN), foreign);
+        assert!(q.is_empty());
+        assert_eq!(q.lock().well_formed(), Ok(()));
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
+    }
+
+    #[test]
+    fn a_flush_during_a_flight_takes_nothing() {
+        // The cadence runs one flush at a time, but `flush` and
+        // `begin_flight` are public. The second call spends its boundary and
+        // takes nothing, and its guard neither takes back nor clears the open
+        // flight's batch.
+        let q = Queue::new();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
+        let (first, open) = q.begin_flight(100, Some(100));
+        assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+        let (second, refused) = q.begin_flight(119, Some(120));
+        assert!(second.is_empty());
+        assert_eq!(q.len(), 1, "the second flush's entry waits");
+        assert_eq!(q.hold_from(), Some(100));
+        assert_eq!(q.lock().spent_boundary, Some(120));
+
+        let foreign = Requeued {
+            dropped_foreign: 1,
+            ..Requeued::default()
+        };
+        assert_eq!(refused.requeue(first, 100, N, MARGIN), foreign);
+        drop(refused);
+        assert_eq!(q.lock().in_flight.len(), 1);
+        drop(open);
+        let (next, _flight) = q.begin_flight(120, None);
+        assert_eq!(next.len(), 1, "the next flush takes it");
+    }
+
+    #[test]
+    fn a_keyless_resend_during_a_flight_waits_for_it_to_end() {
+        // Admission takes the resend, because a keyless entry has no bundle
+        // key for the flight record to hold. A second flight with the same
+        // bytes would replace the first one's record.
+        let q = Queue::new();
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        let (batch, flight) = q.begin_flight(100, None);
+        let key = batch[0].key;
+        assert!(admitted(q.admit(&junk(1), 100, N, MARGIN)));
+        assert!(q.begin_flight(100, None).0.is_empty());
+        assert!(q.lock().entries.contains_key(&key));
+        assert!(q.lock().flies_in(&key, flight.flight));
+
+        // The resident copy is the one held, so the returning copy goes.
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
+        drop(flight);
+        let (next, _flight) = q.begin_flight(100, None);
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].key, key);
+    }
+
+    #[test]
+    fn a_requeue_drops_an_entry_altered_while_it_was_out() {
+        // Code in this crate can alter an entry. Each alteration keeps the
+        // key, so the flight check passes. The verified entry has every field
+        // set; the keyless one has no bundle keys or nullifiers of its own. A
+        // record whose notes a burn released refuses them too.
+        type Alter = fn(&mut Entry);
+        let alterations: [(&str, Alter); 3] = [
+            ("nothing", |_| {}),
+            ("bundle keys", |entry| entry.bundle_keys.push([0xEE; 32])),
+            ("nullifiers", |entry| entry.nullifiers.push([0xEE; 32])),
+        ];
+        let keyless = junk(1);
+        for (tx, released) in [
+            (V6_ORCHARD_ONLY, false),
+            (&keyless, false),
+            (&keyless, true),
+        ] {
+            for (what, alter) in alterations {
+                let q = Queue::new();
+                assert!(admitted(q.admit(tx, 100, N, MARGIN)));
+                let (mut batch, flight) = q.begin_flight(100, None);
+                if released {
+                    q.burn(&batch);
+                }
+                alter(&mut batch[0]);
+                let held = usize::from(what == "nothing");
+                let want = Requeued {
+                    held,
+                    dropped_foreign: 1 - held,
+                    ..Requeued::default()
+                };
+                assert_eq!(flight.requeue(batch, 100, N, MARGIN), want, "{what}");
+                assert_eq!(q.len(), held, "{what}");
+            }
+        }
     }
 
     #[test]
@@ -2260,7 +2603,7 @@ mod tests {
                 let inner = q.lock();
                 assert_eq!(inner.entries.len(), 1);
                 assert!(
-                    inner.entries.contains_key(&[7; 32]),
+                    inner.entries.contains_key(&payload_hash(&[0; 8])),
                     "the first insert holds the note"
                 );
             } else {
@@ -2283,7 +2626,7 @@ mod tests {
             let (batch, flight) = q.begin_flight(100, None);
             assert!(q.lock().nullifiers.is_empty());
             if requeued {
-                assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 1);
+                assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
             }
             drop(flight);
             assert_eq!(
@@ -2323,9 +2666,10 @@ mod tests {
 
         let q = Queue::new();
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
-        let out = q.drain_shuffled();
+        let (out, flight) = q.begin_flight(100, None);
         assert!(admitted(q.admit(&first, 100, N, MARGIN)));
-        assert_eq!(q.requeue(out, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(out, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(&other, 100, N, MARGIN)));
         let lanes: Vec<Lane> = q
             .drain_shuffled()
@@ -2399,13 +2743,14 @@ mod tests {
             N,
             MARGIN
         )));
-        let parent: Vec<Entry> = q
-            .drain_shuffled()
+        let (batch, flight) = q.begin_flight(100, None);
+        let parent: Vec<Entry> = batch
             .into_iter()
             .filter(|entry| !entry.bundle_keys.is_empty())
             .collect();
         assert!(parent[0].has_child);
-        assert_eq!(q.requeue(parent, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(parent, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(
             &second_leg(V6_ORCHARD_ONLY, 2000),
             100,
@@ -2442,14 +2787,15 @@ mod tests {
             N,
             MARGIN
         )));
-        let (parent, leg): (Vec<Entry>, Vec<Entry>) = q
-            .drain_shuffled()
+        let (batch, flight) = q.begin_flight(100, None);
+        let (parent, leg): (Vec<Entry>, Vec<Entry>) = batch
             .into_iter()
             .partition(|entry| !entry.bundle_keys.is_empty());
         let mut parent = parent;
         parent[0].has_child = false;
-        assert_eq!(q.requeue(parent, 100, N, MARGIN).held, 1);
-        assert_eq!(q.requeue(leg, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(parent, 100, N, MARGIN).held, 1);
+        assert_eq!(flight.requeue(leg, 100, N, MARGIN).held, 1);
+        drop(flight);
         assert!(admitted(q.admit(
             &second_leg(V6_ORCHARD_ONLY, 2000),
             100,
@@ -2680,10 +3026,11 @@ mod tests {
         let _ = q.admit(&junk(1), 100, N, MARGIN);
         let _ = q.admit(&junk(2), 100, N, MARGIN);
         let _ = q.admit(&junk(3), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         assert!(q.is_empty());
 
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 3);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 3);
+        drop(flight);
         assert_eq!(q.len(), 3);
         assert_eq!(
             q.admit(&junk(4), 100, N, MARGIN),
@@ -2705,44 +3052,15 @@ mod tests {
         // entry resident already; the returning copy is dropped, not stacked.
         let q = Queue::with_capacity(200);
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 0);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 0);
+        drop(flight);
         assert_eq!(q.len(), 1);
         // 64 held, so two more 64-byte entries fit under 200 and a third does not.
         let _ = q.admit(&junk(2), 100, N, MARGIN);
         let _ = q.admit(&junk(3), 100, N, MARGIN);
         assert_eq!(q.len(), 3, "only one copy of the resent bytes was charged");
-    }
-
-    #[test]
-    fn an_uncharged_requeue_may_overrun_the_budget_and_admit_then_refuses_until_a_flush() {
-        // `drain_shuffled` charges no flight, so the queue refilled while the
-        // batch was out. Both sets were admitted,
-        // both admissions were promises; the older one is honoured by holding
-        // it, the door refuses until the next flush clears the overrun.
-        let q = Queue::with_capacity(200);
-        let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let _ = q.admit(&junk(2), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
-        let _ = q.admit(&junk(3), 100, N, MARGIN);
-        let _ = q.admit(&junk(4), 100, N, MARGIN);
-        let _ = q.admit(&junk(5), 100, N, MARGIN);
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
-        assert_eq!(
-            q.len(),
-            5,
-            "an admitted entry is never evicted, from either side"
-        );
-        assert_eq!(
-            q.admit(&junk(6), 100, N, MARGIN),
-            Admission::Refused(Refusal::Full)
-        );
-        assert_eq!(q.drain_shuffled().len(), 5);
-        assert!(matches!(
-            q.admit(&junk(6), 100, N, MARGIN),
-            Admission::Admitted { .. }
-        ));
     }
 
     #[test]
@@ -2899,12 +3217,12 @@ mod tests {
         // exactly the entries the ordered shutdown exists to protect.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
         assert_eq!(batch.len(), 1);
 
         q.begin_draining();
         assert_eq!(
-            q.requeue(batch, 100, N, MARGIN).held,
+            flight.requeue(batch, 100, N, MARGIN).held,
             1,
             "a drain closes the door to NEW work, not to work already promised"
         );
@@ -2923,7 +3241,7 @@ mod tests {
         // make this test pass without exercising the branch it is named for.
         let q = Queue::new();
         let entry = Entry {
-            key: [0xA1; 32],
+            key: payload_hash(&[7; 64]),
             txid: Some("a1".repeat(32)),
             expiry: Some(150),
             tx_bytes: Zeroizing::new(vec![7u8; 64]),
@@ -2940,13 +3258,13 @@ mod tests {
 
         // Tip 200 is past the entry's expiry of 150, so no future flush can
         // publish it.
-        let outcome = q.requeue(vec![entry], 200, N, MARGIN);
+        let (batch, flight) = flown(&q, vec![entry], 100);
+        let outcome = flight.requeue(batch, 200, N, MARGIN);
         assert_eq!(
             outcome,
             Requeued {
-                held: 0,
                 dropped_expired: 1,
-                dropped_exhausted: 0
+                ..Requeued::default()
             },
             "an entry that cannot survive its next flush is given up on, not held"
         );
@@ -2964,21 +3282,20 @@ mod tests {
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
 
-        // Round-trip it through drain/requeue until the attempts run out. Each
-        // pass is one flush that failed to place it.
+        // Round-trip it through a flight and a requeue until the attempts run
+        // out. Each pass is one flush that failed to place it.
         let mut last = Requeued::default();
         for _ in 0..MAX_REQUEUE_ATTEMPTS + 1 {
-            let batch = q.drain_shuffled();
+            let (batch, flight) = q.begin_flight(100, None);
             assert_eq!(batch.len(), 1);
-            last = q.requeue(batch, 100, N, MARGIN);
+            last = flight.requeue(batch, 100, N, MARGIN);
         }
 
         assert_eq!(
             last,
             Requeued {
-                held: 0,
-                dropped_expired: 0,
-                dropped_exhausted: 1
+                dropped_exhausted: 1,
+                ..Requeued::default()
             },
             "a no-expiry payload must still stop being retried"
         );
@@ -3237,8 +3554,8 @@ mod tests {
         // the boundary at 120 (124) and misses 141 + 4.
         let q = Queue::new();
         assert!(admitted(q.admit(&expiring_at(125), 100, N, MARGIN)));
-        let (batch, _flight) = q.begin_flight(119, None);
-        let out = q.requeue(batch, 119, N, MARGIN);
+        let (batch, flight) = q.begin_flight(119, None);
+        let out = flight.requeue(batch, 119, N, MARGIN);
         assert_eq!(out.dropped_expired, 1);
         assert!(q.is_empty());
     }
@@ -3250,16 +3567,25 @@ mod tests {
         // deadline is 144, which drops both. These never pass admission at
         // tip 120; they are already out with a flush.
         let q = Queue::new();
-        q.note_hold(100);
+        let (batch, flight) = flown(&q, vec![returning(1, 126), returning(2, 125)], 100);
         q.begin_draining();
-        let out = q.requeue(vec![returning(1, 126), returning(2, 125)], 120, N, MARGIN);
+        let out = flight.requeue(batch, 120, N, MARGIN);
         assert_eq!(out.held, 1);
         assert_eq!(out.dropped_expired, 1);
     }
 
+    /// Hold `entries` as built, then take them in a flight whose hold starts
+    /// at `hold_at`, as a flush does.
+    fn flown(q: &Queue, entries: Vec<Entry>, hold_at: u32) -> (Vec<Entry>, FlightGuard<'_>) {
+        for entry in entries {
+            q.hold_unscreened(entry);
+        }
+        q.begin_flight(hold_at, None)
+    }
+
     fn returning(seed: u8, expiry: u32) -> Entry {
         Entry {
-            key: [seed; 32],
+            key: payload_hash(&[seed; 64]),
             txid: None,
             expiry: Some(expiry),
             tx_bytes: Zeroizing::new(vec![seed; 64]),
@@ -3359,15 +3685,14 @@ mod tests {
         // briefly unreachable, and that entry must survive to the next flush.
         let q = Queue::new();
         let _ = q.admit(&junk(1), 100, N, MARGIN);
-        let batch = q.drain_shuffled();
+        let (batch, flight) = q.begin_flight(100, None);
 
-        let outcome = q.requeue(batch, 100, N, MARGIN);
+        let outcome = flight.requeue(batch, 100, N, MARGIN);
         assert_eq!(
             outcome,
             Requeued {
                 held: 1,
-                dropped_expired: 0,
-                dropped_exhausted: 0
+                ..Requeued::default()
             }
         );
         assert_eq!(q.len(), 1);
@@ -3388,7 +3713,7 @@ mod tests {
             Admission::Refused(Refusal::Full),
             "the bytes in flight count against the budget"
         );
-        assert_eq!(q.requeue(batch, 100, N, MARGIN).held, 2);
+        assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 2);
         drop(flight);
         assert_eq!(q.lock().bytes, budget);
     }
@@ -3408,7 +3733,7 @@ mod tests {
             q.admit(&junk(0xfe), 100, N, MARGIN),
             Admission::Refused(Refusal::Full)
         );
-        q.requeue(batch, 100, N, MARGIN);
+        flight.requeue(batch, 100, N, MARGIN);
         drop(flight);
         assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
     }
@@ -3433,7 +3758,7 @@ mod tests {
                     break;
                 }
             }
-            q.requeue(batch, 100, N, MARGIN);
+            flight.requeue(batch, 100, N, MARGIN);
             drop(flight);
             let lanes = q.lock().lanes;
             assert!(
@@ -3446,6 +3771,780 @@ mod tests {
             );
         }
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
+    }
+}
+
+/// A state-machine property test of the queue's indexes and its screen.
+///
+/// Each case draws a universe of six payloads. A payload hash is the `sha256`
+/// of its bytes, and fixes the content. Bundle keys come from a pool of six and
+/// nullifiers from a pool of four, so re-signings (a shared bundle key) and
+/// re-proofs (a shared nullifier) are common. The case then runs up to 64
+/// operations on [`Inner`]: those of admission, of `batcher::flush`, and of
+/// `Queue::drain_shuffled` and `Queue::drop_expiring`. Admissions, burns,
+/// requeues and further flushes fall anywhere in a flight; a flush during a
+/// flight takes nothing. A requeue offers any entries outside the queue:
+/// drained or flown, from the open flight or an earlier one, and only the
+/// open flight's come back, through its own guard. A requeue may alter a
+/// bundle key or a nullifier of what it offers, and an altered entry does not
+/// come back. The requeue counts every entry that either rule drops. After
+/// every operation, [`Inner::well_formed`] holds. On every candidate, the
+/// screen answers as a scan of the entries, the flight and the burns says it
+/// must.
+/// `PROPTEST_CASES` overrides the case count.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod state_machine {
+    use super::*;
+    use proptest::collection::{btree_set, vec};
+    use proptest::prelude::*;
+    use proptest::test_runner::TestRunner;
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::LazyLock;
+
+    const CASES: u32 = 4096;
+    const PAYLOADS: usize = 6;
+    const BUNDLE_KEYS: usize = 6;
+    const NULLIFIERS: usize = 4;
+    const TIP: u32 = 100;
+    const INTERVAL: u32 = 10;
+    const MARGIN: u32 = 2;
+
+    /// A requeue offered an entry from outside the open flight that spends
+    /// the note of an unreleased flight entry, and that every other check of
+    /// the requeue passes.
+    const GAP: &str = "a requeue refused an entry that spends a flight entry's note";
+    /// A requeue offered a flight entry while a resident held one of its
+    /// bundle keys or notes.
+    const MET: &str = "a requeue met a flight entry whose key or note a resident holds";
+    /// A flush began during a flight while the queue held an entry whose
+    /// payload is in that flight.
+    const RESENT: &str = "a flush during a flight left a resend of its bytes in the queue";
+    /// The guard of a refused flush offered back an entry of the open flight.
+    const REFUSED: &str = "a refused flush's guard offered an entry of the open flight";
+    /// A requeue offered an altered entry of its own flight that every other
+    /// check of the requeue passes.
+    const ALTERED: &str = "a requeue refused an altered entry";
+
+    fn key(pool: u8, index: usize) -> [u8; 32] {
+        let mut key = [0; 32];
+        key[0] = pool;
+        key[31] = u8::try_from(index).unwrap();
+        key
+    }
+
+    fn tx_bytes(p: usize) -> Vec<u8> {
+        vec![u8::try_from(p).unwrap(); 64 + p]
+    }
+
+    static PAYLOAD_KEYS: LazyLock<[[u8; 32]; PAYLOADS]> =
+        LazyLock::new(|| std::array::from_fn(|p| payload_hash(&tx_bytes(p))));
+
+    fn payload_key(p: usize) -> [u8; 32] {
+        PAYLOAD_KEYS[p]
+    }
+
+    fn bundle_key(b: usize) -> [u8; 32] {
+        key(b'b', b)
+    }
+
+    fn nullifier(n: usize) -> [u8; 32] {
+        key(b'n', n)
+    }
+
+    fn payload_of(key: &[u8; 32]) -> usize {
+        PAYLOAD_KEYS
+            .iter()
+            .position(|payload| payload == key)
+            .expect("not a payload hash")
+    }
+
+    #[derive(Clone, Debug)]
+    enum Kind {
+        /// Proofs to verify, by bundle key.
+        Verified(BTreeSet<usize>),
+        Transparent,
+        Unverified,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Payload {
+        kind: Kind,
+        expiry: Option<u32>,
+    }
+
+    #[derive(Clone, Debug)]
+    struct Universe {
+        /// The nullifiers each bundle key's proof spends.
+        proofs: Vec<BTreeSet<usize>>,
+        payloads: Vec<Payload>,
+    }
+
+    impl Universe {
+        fn bundle_keys(&self, p: usize) -> BTreeSet<usize> {
+            match &self.payloads[p].kind {
+                Kind::Verified(keys) => keys.clone(),
+                Kind::Transparent | Kind::Unverified => BTreeSet::new(),
+            }
+        }
+
+        fn needs_proof(&self, p: usize) -> bool {
+            matches!(self.payloads[p].kind, Kind::Verified(_))
+        }
+
+        fn nullifiers(&self, p: usize) -> BTreeSet<usize> {
+            self.bundle_keys(p)
+                .iter()
+                .flat_map(|b| self.proofs[*b].iter().copied())
+                .collect()
+        }
+
+        fn txid(&self, p: usize) -> Option<String> {
+            match self.payloads[p].kind {
+                Kind::Unverified => None,
+                Kind::Verified(_) | Kind::Transparent => Some(format!("{p:064x}")),
+            }
+        }
+
+        /// What `admission::inspect` would read of the payload. Its
+        /// nullifiers are spread over the three pools.
+        fn inspect(&self, p: usize) -> Inspected {
+            let lane = match self.payloads[p].kind {
+                Kind::Verified(_) => Lane::Proven,
+                Kind::Transparent => Lane::Transparent,
+                Kind::Unverified => Lane::Unverified,
+            };
+            let mut inspected = Inspected::for_test(lane, self.needs_proof(p));
+            inspected.txid = self.txid(p);
+            inspected.expiry = self.payloads[p].expiry;
+            inspected.bundle_keys = self.bundle_keys(p).into_iter().map(bundle_key).collect();
+            for n in self.nullifiers(p) {
+                match n % 3 {
+                    0 => &mut inspected.orchard_nullifiers,
+                    1 => &mut inspected.ironwood_nullifiers,
+                    _ => &mut inspected.sapling_nullifiers,
+                }
+                .push(nullifier(n));
+            }
+            inspected.shielded_cost = u32::from(self.needs_proof(p));
+            inspected
+        }
+    }
+
+    fn universe() -> impl Strategy<Value = Universe> {
+        let proof = btree_set(0..NULLIFIERS, 0..=2);
+        let kind = prop_oneof![
+            3 => btree_set(0..BUNDLE_KEYS, 1..=2).prop_map(Kind::Verified),
+            1 => Just(Kind::Transparent),
+            1 => Just(Kind::Unverified),
+        ];
+        // Tight is refused at the door; soon expires on a requeue after the
+        // tip moves; far survives both.
+        let expiry = prop_oneof![
+            Just(None),
+            Just(Some(TIP + 5)),
+            Just(Some(TIP + 40)),
+            Just(Some(TIP + 1000)),
+        ];
+        let payload = (kind, expiry).prop_map(|(kind, expiry)| Payload {
+            // A payload that does not parse has no expiry.
+            expiry: if matches!(kind, Kind::Unverified) {
+                None
+            } else {
+                expiry
+            },
+            kind,
+        });
+        (vec(proof, BUNDLE_KEYS), vec(payload, PAYLOADS))
+            .prop_map(|(proofs, payloads)| Universe { proofs, payloads })
+    }
+
+    /// One change to an entry outside the queue that keeps its key. A bundle
+    /// key or nullifier the entry has is removed, and one it lacks is added.
+    #[derive(Clone, Copy, Debug)]
+    enum Alter {
+        BundleKey(usize),
+        Nullifier(usize),
+    }
+
+    impl Alter {
+        fn apply(self, entry: &mut Entry) {
+            fn toggle(keys: &mut Vec<[u8; 32]>, key: [u8; 32]) {
+                match keys.iter().position(|had| *had == key) {
+                    Some(i) => {
+                        keys.remove(i);
+                    }
+                    None => keys.push(key),
+                }
+            }
+            match self {
+                Self::BundleKey(b) => toggle(&mut entry.bundle_keys, bundle_key(b)),
+                Self::Nullifier(n) => toggle(&mut entry.nullifiers, nullifier(n)),
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    enum Op {
+        /// `Inner::screen`, then `Inner::hold` if the screen placed it: the
+        /// second look of `Queue::admit`.
+        Admit(usize),
+        /// `Inner::remove`, as `Queue::drop_expiring` calls it.
+        Remove(usize),
+        /// `Inner::drain`, as `Queue::drain_shuffled` calls it. The entries
+        /// wait outside the queue beside a flight's.
+        Drain,
+        /// `Inner::begin_flight`. During a flight it takes nothing.
+        BeginFlight,
+        /// `Queue::burn` on one entry outside the queue.
+        Burn(usize),
+        /// `Queue::burn_anchor` on one entry outside the queue.
+        BurnAnchor(usize),
+        /// `Inner::requeue`, the body of `FlightGuard::requeue`, on the
+        /// entries outside the queue that `mask` picks, each with `alter`
+        /// applied. `refused` calls it on the guard of the last flush that a
+        /// flight refused, if there is one.
+        Requeue {
+            mask: u8,
+            tip: u32,
+            draining: bool,
+            refused: bool,
+            alter: Option<Alter>,
+        },
+        /// The flight guard drops. The entries outside the queue stay, as a
+        /// `Vec<Entry>` can outlive its guard.
+        EndFlight,
+        /// `Inner::end_flight` for the last flush that a flight refused.
+        EndRefused,
+        /// `Inner::remember_burn` on any payload hash or bundle key.
+        RememberBurn([u8; 32]),
+        /// `Inner::release_notes` on one payload in flight.
+        ReleaseNotes(usize),
+    }
+
+    fn op() -> impl Strategy<Value = Op> {
+        let burnable = prop_oneof![
+            (0..PAYLOADS).prop_map(payload_key),
+            (0..BUNDLE_KEYS).prop_map(bundle_key),
+        ];
+        let alter = prop_oneof![
+            (0..BUNDLE_KEYS).prop_map(Alter::BundleKey),
+            (0..NULLIFIERS).prop_map(Alter::Nullifier),
+        ];
+        prop_oneof![
+            6 => (0..PAYLOADS).prop_map(Op::Admit),
+            1 => (0..PAYLOADS).prop_map(Op::Remove),
+            2 => Just(Op::Drain),
+            3 => Just(Op::BeginFlight),
+            1 => (0..8usize).prop_map(Op::Burn),
+            1 => (0..8usize).prop_map(Op::BurnAnchor),
+            4 => (
+                any::<u8>(),
+                prop_oneof![Just(TIP), Just(TIP + 30)],
+                any::<bool>(),
+                prop_oneof![3 => Just(false), 1 => Just(true)],
+                prop_oneof![3 => Just(None), 1 => alter.prop_map(Some)],
+            )
+                .prop_map(|(mask, tip, draining, refused, alter)| Op::Requeue {
+                    mask,
+                    tip,
+                    draining,
+                    refused,
+                    alter,
+                }),
+            2 => Just(Op::EndFlight),
+            1 => Just(Op::EndRefused),
+            1 => burnable.prop_map(Op::RememberBurn),
+            2 => (0..PAYLOADS).prop_map(Op::ReleaseNotes),
+        ]
+    }
+
+    /// Which screen rule decides a candidate, by a scan of the entries, the
+    /// flight and the burns, in the screen's order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Rule {
+        /// The payload hash is resident: `Duplicate`.
+        HeldPayload,
+        /// The payload hash or a bundle key is burned: `Rejected`.
+        BurnedKey,
+        /// A resident entry holds a bundle key: `Duplicate`.
+        HeldBundleKey,
+        /// Only the flight holds a bundle key: `Duplicate`.
+        FlownBundleKey,
+        /// A resident verified entry spends a nullifier: `Rejected`.
+        HeldNote,
+        /// Only an unreleased flight entry spends a nullifier: `Rejected`.
+        FlownNote,
+        /// None of these: admitted, or refused for expiry or room.
+        Other,
+    }
+
+    struct Model {
+        universe: Universe,
+        inner: Inner,
+        /// The entries outside the queue: what `begin_flight` and `drain`
+        /// returned, less what a burn or requeue took.
+        batch: Vec<Entry>,
+        /// The flight's payloads, and whether a burn released its notes.
+        flight: BTreeMap<usize, bool>,
+        /// The id that the flight guard carries, from the last
+        /// `begin_flight` that no flight refused; 0 before the first.
+        guard: u64,
+        /// The id that the guard of the last refused `begin_flight` carries.
+        refused: Option<u64>,
+        /// Every key passed to `remember_burn`.
+        burned: BTreeSet<[u8; 32]>,
+        /// How often each rule decided, and each other state the test must
+        /// reach.
+        seen: BTreeMap<String, usize>,
+    }
+
+    impl Model {
+        fn new(universe: Universe) -> Self {
+            Self {
+                universe,
+                inner: Queue::new().inner.into_inner().unwrap(),
+                batch: Vec::new(),
+                flight: BTreeMap::new(),
+                guard: 0,
+                refused: None,
+                burned: BTreeSet::new(),
+                seen: BTreeMap::new(),
+            }
+        }
+
+        fn saw(&mut self, what: impl Into<String>) {
+            *self.seen.entry(what.into()).or_default() += 1;
+        }
+
+        fn resident(&self) -> BTreeSet<usize> {
+            self.inner.entries.keys().map(payload_of).collect()
+        }
+
+        fn rule(&self, p: usize) -> (Rule, BTreeSet<Option<String>>) {
+            let u = &self.universe;
+            let resident = self.resident();
+            if resident.contains(&p) {
+                return (Rule::HeldPayload, BTreeSet::from([u.txid(p)]));
+            }
+            let burned = self.burned.contains(&payload_key(p))
+                || u.bundle_keys(p)
+                    .iter()
+                    .any(|b| self.burned.contains(&bundle_key(*b)));
+            if burned {
+                return (Rule::BurnedKey, BTreeSet::new());
+            }
+            // The screen answers for the first held bundle key, in the
+            // candidate's order. A resident holder is looked up first.
+            for b in u.bundle_keys(p) {
+                let held: BTreeSet<_> = resident
+                    .iter()
+                    .filter(|q| u.bundle_keys(**q).contains(&b))
+                    .map(|q| u.txid(*q))
+                    .collect();
+                if !held.is_empty() {
+                    return (Rule::HeldBundleKey, held);
+                }
+                let flown: BTreeSet<_> = self
+                    .flight
+                    .keys()
+                    .filter(|q| u.bundle_keys(**q).contains(&b))
+                    .map(|q| u.txid(*q))
+                    .collect();
+                if !flown.is_empty() {
+                    return (Rule::FlownBundleKey, flown);
+                }
+            }
+            if u.needs_proof(p) {
+                let notes = u.nullifiers(p);
+                let spent_by = |q: &usize| !u.nullifiers(*q).is_disjoint(&notes);
+                if resident.iter().any(spent_by) {
+                    return (Rule::HeldNote, BTreeSet::new());
+                }
+                if self
+                    .flight
+                    .iter()
+                    .any(|(q, released)| !released && spent_by(q))
+                {
+                    return (Rule::FlownNote, BTreeSet::new());
+                }
+            }
+            (Rule::Other, BTreeSet::new())
+        }
+
+        fn admit(&mut self, p: usize) -> Result<(), TestCaseError> {
+            let key = payload_key(p);
+            let inspected = self.universe.inspect(p);
+            let tx_bytes = tx_bytes(p);
+            let (rule, txids) = self.rule(p);
+            let screened = self.inner.screen(
+                &key,
+                &inspected,
+                tx_bytes.len(),
+                MAX_QUEUE_BYTES,
+                TIP,
+                INTERVAL,
+                MARGIN,
+            );
+            let answered = match rule {
+                Rule::HeldPayload | Rule::HeldBundleKey | Rule::FlownBundleKey => matches!(
+                    &screened,
+                    Err(Admission::Duplicate { txid }) if txids.contains(txid)
+                ),
+                Rule::BurnedKey | Rule::HeldNote | Rule::FlownNote => {
+                    matches!(screened, Err(Admission::Refused(Refusal::Rejected)))
+                }
+                Rule::Other => !matches!(
+                    screened,
+                    Err(Admission::Duplicate { .. } | Admission::Refused(Refusal::Rejected))
+                ),
+            };
+            prop_assert!(
+                answered,
+                "payload {p} under {rule:?} was screened {screened:?}"
+            );
+            self.saw(format!("rule {rule:?}"));
+            if let Ok(placed) = screened {
+                self.saw("admitted");
+                self.inner.hold(key, inspected, &tx_bytes, TIP, placed);
+            }
+            Ok(())
+        }
+
+        /// Whether an unreleased in-flight entry spends one of `entry`'s
+        /// notes.
+        fn spends_flown_note(&self, entry: &Entry) -> bool {
+            self.inner.in_flight.values().any(|flight| {
+                !flight.released
+                    && flight
+                        .nullifiers
+                        .iter()
+                        .any(|nullifier| entry.nullifiers.contains(nullifier))
+            })
+        }
+
+        fn take(&mut self, i: usize) -> Option<Entry> {
+            (!self.batch.is_empty()).then(|| self.batch.remove(i % self.batch.len()))
+        }
+
+        fn remember_burn(&mut self, key: [u8; 32]) {
+            let before = self.inner.entries.len();
+            self.inner.remember_burn(key);
+            self.burned.insert(key);
+            if self.inner.entries.len() < before {
+                self.saw("a burn removed a resident entry");
+            }
+        }
+
+        fn release_notes(&mut self, key: [u8; 32]) {
+            self.inner.release_notes(&key);
+            if let Some(released) = self.flight.get_mut(&payload_of(&key)) {
+                *released = true;
+            }
+        }
+
+        fn apply(&mut self, op: &Op) -> Result<(), TestCaseError> {
+            match *op {
+                Op::Admit(p) => self.admit(p)?,
+                Op::Remove(p) => {
+                    self.inner.remove(&payload_key(p));
+                }
+                // A drained batch and a flight wait together. Before requeue
+                // was narrowed, this test found a gap: Admit(P0), Drain,
+                // Admit(P1) with P1 a re-proof of P0's note, BeginFlight,
+                // Requeue(P0). `holds_any` reads resident holders only, so
+                // the requeue held the note a second time beside the
+                // unreleased flight entry. That path is closed:
+                // `Inner::requeue` takes back only entries of the open flight,
+                // and `FlightGuard::requeue` is the one way to call it.
+                Op::Drain => {
+                    let drained = self.inner.drain();
+                    self.batch.extend(drained);
+                }
+                Op::BeginFlight => {
+                    let boundary = next_flush_height(TIP, INTERVAL);
+                    let before = self.resident();
+                    let (batch, guard) = self.inner.begin_flight(TIP, Some(boundary));
+                    if !self.flight.is_empty() {
+                        prop_assert!(batch.is_empty(), "a flush during a flight took entries");
+                        prop_assert_eq!(self.resident(), before.clone());
+                        self.refused = Some(guard);
+                        if before.iter().any(|p| self.flight.contains_key(p)) {
+                            self.saw(RESENT);
+                        }
+                    } else {
+                        self.guard = guard;
+                        self.flight = batch
+                            .iter()
+                            .map(|entry| (payload_of(&entry.key), false))
+                            .collect();
+                        self.batch.extend(batch);
+                    }
+                }
+                Op::Burn(i) => {
+                    if let Some(entry) = self.take(i) {
+                        self.inner.forget_anchor(&entry);
+                        for bundle_key in &entry.bundle_keys {
+                            self.remember_burn(*bundle_key);
+                        }
+                        self.release_notes(entry.key);
+                    }
+                }
+                Op::BurnAnchor(i) => {
+                    if let Some(entry) = self.take(i) {
+                        self.inner.forget_anchor(&entry);
+                        for key in anchor_keys(&entry) {
+                            self.remember_burn(key);
+                        }
+                        self.release_notes(entry.key);
+                    }
+                }
+                Op::Requeue {
+                    mask,
+                    tip,
+                    draining,
+                    refused,
+                    alter,
+                } => {
+                    let guard = match self.refused {
+                        Some(id) if refused => id,
+                        _ => self.guard,
+                    };
+                    let (back, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.batch)
+                        .into_iter()
+                        .enumerate()
+                        .partition(|(i, _)| *i < 8 && mask & (1 << i) != 0);
+                    self.batch = kept.into_iter().map(|(_, entry)| entry).collect();
+                    let mut back: Vec<Entry> = back.into_iter().map(|(_, entry)| entry).collect();
+                    if let Some(alter) = alter {
+                        back.iter_mut().for_each(|entry| alter.apply(entry));
+                    }
+                    for entry in &back {
+                        let resident = self.inner.entries.contains_key(&entry.key);
+                        let held = !resident && self.inner.holds_any(entry);
+                        let burned = anchor_keys(entry)
+                            .iter()
+                            .any(|key| self.inner.burned.contains(key));
+                        if self.inner.flies_in(&entry.key, guard) {
+                            if alter.is_some() {
+                                if !resident && !held && !burned {
+                                    self.saw(ALTERED);
+                                }
+                            } else if held {
+                                self.saw(MET);
+                            }
+                        } else if self.inner.flies_in(&entry.key, self.guard) {
+                            self.saw(REFUSED);
+                        } else if alter.is_none()
+                            && !resident
+                            && !held
+                            && !burned
+                            && self.spends_flown_note(entry)
+                        {
+                            self.saw(GAP);
+                        }
+                    }
+                    let foreign = back
+                        .iter()
+                        .filter(|entry| {
+                            alter.is_some()
+                                || guard != self.guard
+                                || !self.flight.contains_key(&payload_of(&entry.key))
+                        })
+                        .count();
+                    let before = self.resident();
+                    let out = self
+                        .inner
+                        .requeue(guard, back, tip, INTERVAL, MARGIN, draining);
+                    prop_assert_eq!(out.dropped_foreign, foreign);
+                    let after = self.resident();
+                    for p in after.difference(&before) {
+                        prop_assert!(
+                            alter.is_none(),
+                            "a requeue put back payload {p} with {alter:?}"
+                        );
+                        prop_assert!(
+                            guard == self.guard && self.flight.contains_key(p),
+                            "guard {guard} put back payload {p}, which is not in its flight"
+                        );
+                        self.saw("a requeue put back an entry of an open flight");
+                    }
+                }
+                Op::EndFlight => {
+                    self.inner.end_flight(self.guard);
+                    self.flight.clear();
+                }
+                Op::EndRefused => {
+                    if let Some(id) = self.refused {
+                        self.inner.end_flight(id);
+                    }
+                }
+                Op::RememberBurn(key) => self.remember_burn(key),
+                Op::ReleaseNotes(i) => {
+                    let flown = self.flight.keys().copied().cycle().nth(i);
+                    if let Some(p) = flown {
+                        self.release_notes(payload_key(p));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        /// After every operation: the invariant, and the records against
+        /// the universe.
+        fn check(&self) -> Result<(), TestCaseError> {
+            let u = &self.universe;
+            self.inner.well_formed().map_err(TestCaseError::fail)?;
+            let keys = |keys: &[[u8; 32]]| keys.iter().copied().collect::<BTreeSet<_>>();
+            let notes = |p: usize| -> BTreeSet<[u8; 32]> {
+                if u.needs_proof(p) {
+                    u.nullifiers(p).into_iter().map(nullifier).collect()
+                } else {
+                    BTreeSet::new()
+                }
+            };
+            // A resident entry holds its payload's keys if it is verified.
+            for entry in self.inner.entries.values() {
+                let p = payload_of(&entry.key);
+                let bundle_keys: BTreeSet<_> =
+                    u.bundle_keys(p).into_iter().map(bundle_key).collect();
+                prop_assert_eq!(&*entry.tx_bytes, &tx_bytes(p));
+                prop_assert_eq!(keys(&entry.bundle_keys), bundle_keys);
+                prop_assert_eq!(keys(&entry.nullifiers), notes(p));
+            }
+            // One flight record per payload of the flight, with its notes,
+            // released once a burn judges it.
+            let flown: BTreeSet<usize> = self.inner.in_flight.keys().map(payload_of).collect();
+            let planned: BTreeSet<usize> = self.flight.keys().copied().collect();
+            prop_assert_eq!(flown, planned);
+            for (p, released) in &self.flight {
+                let record = &self.inner.in_flight[&payload_key(*p)];
+                prop_assert_eq!(record.flight, self.guard);
+                prop_assert_eq!(record.released, *released);
+                prop_assert_eq!(keys(&record.nullifiers), notes(*p));
+            }
+            for key in &self.burned {
+                prop_assert!(self.inner.burned.contains(key), "a burn was forgotten");
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn every_operation_keeps_the_indexes_and_the_screen_rules() {
+        // As `proptest!` sets it: a failing case is kept in
+        // `hub/proptest-regressions/` and runs first the next time.
+        let config = ProptestConfig {
+            cases: std::env::var("PROPTEST_CASES")
+                .ok()
+                .and_then(|cases| cases.parse().ok())
+                .unwrap_or(CASES),
+            source_file: Some(file!()),
+            ..ProptestConfig::default()
+        };
+        let cases = config.cases;
+        let seen = RefCell::new(BTreeMap::<String, usize>::new());
+        let result =
+            TestRunner::new(config).run(&(universe(), vec(op(), 1..=64)), |(universe, ops)| {
+                let mut model = Model::new(universe);
+                for op in &ops {
+                    model.apply(op)?;
+                    model.check()?;
+                }
+                for (what, count) in model.seen {
+                    *seen.borrow_mut().entry(what).or_default() += count;
+                }
+                Ok(())
+            });
+        if let Err(failure) = result {
+            panic!("{failure}");
+        }
+        let seen = seen.into_inner();
+        println!("{cases} cases: {seen:#?}");
+        // Each rule decided, and the cases reached the states that matter.
+        let mut want: Vec<String> = [
+            Rule::HeldPayload,
+            Rule::BurnedKey,
+            Rule::HeldBundleKey,
+            Rule::FlownBundleKey,
+            Rule::HeldNote,
+            Rule::FlownNote,
+            Rule::Other,
+        ]
+        .iter()
+        .map(|rule| format!("rule {rule:?}"))
+        .collect();
+        want.extend(
+            [
+                "admitted",
+                "a burn removed a resident entry",
+                "a requeue put back an entry of an open flight",
+                GAP,
+                RESENT,
+                REFUSED,
+                ALTERED,
+            ]
+            .map(String::from),
+        );
+        for what in want {
+            assert!(
+                seen.get(&what).is_some_and(|n| *n > 0),
+                "never seen: {what}"
+            );
+        }
+    }
+
+    /// Two requeues, each in a universe where payloads 0 and 1 spend one note
+    /// under bundle keys of their own:
+    /// - [`GAP`], the sequence in the comment in `Model::apply`. The flight
+    ///   check refuses the drained P0.
+    /// - [`MET`], which the random cases reach a few times a run: a flight
+    ///   entry's notes released with no burn, and a re-proof admitted
+    ///   meanwhile. `holds_any` refuses P0. In production only a burn
+    ///   releases notes, and a burned entry is not requeued.
+    #[test]
+    fn the_rare_requeues_put_back_nothing() {
+        let universe = Universe {
+            proofs: vec![BTreeSet::from([0]), BTreeSet::from([0])],
+            payloads: [0, 1]
+                .map(|b| Payload {
+                    kind: Kind::Verified(BTreeSet::from([b])),
+                    expiry: None,
+                })
+                .to_vec(),
+        };
+        let requeue_first = Op::Requeue {
+            mask: 1,
+            tip: TIP,
+            draining: false,
+            refused: false,
+            alter: None,
+        };
+        let cases = [
+            (
+                GAP,
+                [Op::Admit(0), Op::Drain, Op::Admit(1), Op::BeginFlight],
+            ),
+            (
+                MET,
+                [
+                    Op::Admit(0),
+                    Op::BeginFlight,
+                    Op::ReleaseNotes(0),
+                    Op::Admit(1),
+                ],
+            ),
+        ];
+        for (what, ops) in cases {
+            let mut model = Model::new(universe.clone());
+            for op in ops.iter().chain([&requeue_first]) {
+                model.apply(op).unwrap();
+                model.check().unwrap();
+            }
+            assert_eq!(model.seen.get(what), Some(&1), "{what}");
+            assert!(!model.resident().contains(&0), "{what}");
+        }
     }
 }
 

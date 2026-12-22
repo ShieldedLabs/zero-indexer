@@ -185,6 +185,10 @@ rustls = { version = "0.23", default-features = false, features = ["tls12"] }
 # embeds the two verifying keys, about 1.5 KB each.
 wagyu-zcash-parameters = "0.2"
 
+# The queue's state-machine property test (`queue::state_machine`). Only
+# `std`: the default features add forked test processes and timeouts.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
 # The admission tests verify real Halo2 proofs, and building the verifying key
 # alone takes minutes at opt-level 0. The release build is unaffected.
 [profile.dev.package.halo2_proofs]

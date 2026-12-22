@@ -680,6 +680,8 @@ fn hold_over(queue: &Queue, tip: &TipTracker, params: BatchParams) -> bool {
 /// the flush actually delivered. A unanimous `AlreadyMined` or `Rejected`, and
 /// a unanimous `Anchor` once the tip is fresh and the observed height is above
 /// the mark, are gone. Anything else is back in the queue.
+/// A flush that starts while another is out takes nothing and returns 0; what
+/// is held waits for the next one.
 /// Public so the cadence is not the only thing that can exercise it: a
 /// flush is the security-critical operation here and it must be testable
 /// directly.
@@ -790,13 +792,13 @@ pub async fn flush(
     // publishing can take the whole call budget, and expiry is judged on the
     // height after it.
     let height = tip.observed_height();
-    let requeued = queue.requeue(
+    let requeued = flight.requeue(
         unplaced,
         height,
         params.flush_interval,
         params.mining_margin,
     );
-    let anchored = queue.requeue(anchors, height, params.flush_interval, params.mining_margin);
+    let anchored = flight.requeue(anchors, height, params.flush_interval, params.mining_margin);
     // The flight ends here. Every returning entry is resident again.
     drop(flight);
 
@@ -860,18 +862,26 @@ pub async fn flush(
     // A wallet was told these were on their way and nothing else holds a copy,
     // so a non-zero count here is the signal that someone has lost a migration,
     // not routine housekeeping.
-    if requeued.dropped_expired > 0 || requeued.dropped_exhausted > 0 {
+    if requeued.dropped_expired > 0
+        || requeued.dropped_exhausted > 0
+        || requeued.dropped_foreign > 0
+    {
         tracing::error!(
             dropped_expired = requeued.dropped_expired,
             dropped_exhausted = requeued.dropped_exhausted,
+            dropped_foreign = requeued.dropped_foreign,
             reason = sample_failure.as_deref().unwrap_or(SPLIT_VERDICT),
             "gave up on migrations that could not be placed; they exist nowhere else"
         );
     }
-    if anchored.dropped_expired > 0 || anchored.dropped_exhausted > 0 {
+    if anchored.dropped_expired > 0
+        || anchored.dropped_exhausted > 0
+        || anchored.dropped_foreign > 0
+    {
         tracing::error!(
             dropped_expired = anchored.dropped_expired,
             dropped_exhausted = anchored.dropped_exhausted,
+            dropped_foreign = anchored.dropped_foreign,
             "gave up on an unknown anchor; it exists nowhere else"
         );
     }
@@ -2225,27 +2235,21 @@ mod tests {
         let mock = spawn_mock_indexer(vec![Answer::Status("14")], Duration::ZERO).await;
         mock.height.store(u64::from(TIP - 5), Ordering::SeqCst);
         let queue = Arc::new(Queue::new());
-        let seeded = queue.requeue(
-            vec![crate::queue::Entry {
-                key: [7; 32],
-                txid: None,
-                expiry: Some(TIP - 5 + REORG_ALLOWANCE + 2 * MARGIN),
-                tx_bytes: zeroize::Zeroizing::new(junk(7)),
-                attempts: 0,
-                received_height: TIP - 5,
-                lane: Lane::Unverified,
-                bundle_keys: Vec::new(),
-                nullifiers: Vec::new(),
-                transparent_outputs: 0,
-                has_child: false,
-                spends: Vec::new(),
-                shielded_cost: 0,
-            }],
-            TIP - 5,
-            N,
-            MARGIN,
-        );
-        assert_eq!(seeded.held, 1, "precondition: the entry is in the queue");
+        queue.hold_unscreened(crate::queue::Entry {
+            key: crate::queue::payload_hash(&junk(7)),
+            txid: None,
+            expiry: Some(TIP - 5 + REORG_ALLOWANCE + 2 * MARGIN),
+            tx_bytes: zeroize::Zeroizing::new(junk(7)),
+            attempts: 0,
+            received_height: TIP - 5,
+            lane: Lane::Unverified,
+            bundle_keys: Vec::new(),
+            nullifiers: Vec::new(),
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+        });
 
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
