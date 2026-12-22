@@ -862,18 +862,26 @@ pub async fn flush(
     // A wallet was told these were on their way and nothing else holds a copy,
     // so a non-zero count here is the signal that someone has lost a migration,
     // not routine housekeeping.
-    if requeued.dropped_expired > 0 || requeued.dropped_exhausted > 0 {
+    if requeued.dropped_expired > 0
+        || requeued.dropped_exhausted > 0
+        || requeued.dropped_foreign > 0
+    {
         tracing::error!(
             dropped_expired = requeued.dropped_expired,
             dropped_exhausted = requeued.dropped_exhausted,
+            dropped_foreign = requeued.dropped_foreign,
             reason = sample_failure.as_deref().unwrap_or(SPLIT_VERDICT),
             "gave up on migrations that could not be placed; they exist nowhere else"
         );
     }
-    if anchored.dropped_expired > 0 || anchored.dropped_exhausted > 0 {
+    if anchored.dropped_expired > 0
+        || anchored.dropped_exhausted > 0
+        || anchored.dropped_foreign > 0
+    {
         tracing::error!(
             dropped_expired = anchored.dropped_expired,
             dropped_exhausted = anchored.dropped_exhausted,
+            dropped_foreign = anchored.dropped_foreign,
             "gave up on an unknown anchor; it exists nowhere else"
         );
     }

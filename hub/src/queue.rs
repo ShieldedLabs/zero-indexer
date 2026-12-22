@@ -659,11 +659,13 @@ impl Inner {
             // `holds_any` reads resident holders only. Another flight's
             // entry is that flight's to take back.
             if !self.flies_in(&entry.key, flight) {
+                out.dropped_foreign += 1;
                 continue;
             }
             // `insert` indexes an entry's keys and nullifiers. One that this
             // crate altered while it was out never passed the screen.
             if !self.is_as_flown(&entry) {
+                out.dropped_foreign += 1;
                 continue;
             }
             if self.entries.contains_key(&entry.key) || self.holds_any(&entry) {
@@ -1081,6 +1083,9 @@ pub struct Requeued {
     pub dropped_expired: usize,
     /// Dropped: out of attempts. On a stale hub the expiry may have passed.
     pub dropped_exhausted: usize,
+    /// Dropped: from outside the flight, or altered while it was out. `flush`
+    /// passes back its own batch unchanged, so a count here is a defect.
+    pub dropped_foreign: usize,
 }
 
 /// The in-memory batching queue.
@@ -1587,7 +1592,7 @@ impl FlightGuard<'_> {
     /// Only this flight's batch comes back. Any other entry, such as one from
     /// [`Queue::drain_shuffled`] or another flight's batch, is dropped. So is
     /// an entry whose bytes, bundle keys or nullifiers are not those the
-    /// flight took.
+    /// flight took. [`Requeued::dropped_foreign`] counts both.
     ///
     /// The byte budget and the lane counts are charged again, and stay within
     /// their caps: admission during the flight charged the batch (see
@@ -2469,7 +2474,11 @@ mod tests {
         let spent = admission::inspect(V6_ORCHARD_ONLY).orchard_nullifiers;
         q.lock().insert(note_holder(spent));
         let (batch, flight) = q.begin_flight(100, None);
-        assert_eq!(flight.requeue(drained, 100, N, MARGIN).held, 0);
+        let foreign = Requeued {
+            dropped_foreign: 1,
+            ..Requeued::default()
+        };
+        assert_eq!(flight.requeue(drained, 100, N, MARGIN), foreign);
         assert!(q.is_empty());
         assert_eq!(q.lock().well_formed(), Ok(()));
         assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, 1);
@@ -2491,7 +2500,11 @@ mod tests {
         assert_eq!(q.hold_from(), Some(100));
         assert_eq!(q.lock().spent_boundary, Some(120));
 
-        assert_eq!(refused.requeue(first, 100, N, MARGIN).held, 0);
+        let foreign = Requeued {
+            dropped_foreign: 1,
+            ..Requeued::default()
+        };
+        assert_eq!(refused.requeue(first, 100, N, MARGIN), foreign);
         drop(refused);
         assert_eq!(q.lock().in_flight.len(), 1);
         drop(open);
@@ -2549,7 +2562,12 @@ mod tests {
                 }
                 alter(&mut batch[0]);
                 let held = usize::from(what == "nothing");
-                assert_eq!(flight.requeue(batch, 100, N, MARGIN).held, held, "{what}");
+                let want = Requeued {
+                    held,
+                    dropped_foreign: 1 - held,
+                    ..Requeued::default()
+                };
+                assert_eq!(flight.requeue(batch, 100, N, MARGIN), want, "{what}");
                 assert_eq!(q.len(), held, "{what}");
             }
         }
@@ -3246,9 +3264,8 @@ mod tests {
         assert_eq!(
             outcome,
             Requeued {
-                held: 0,
                 dropped_expired: 1,
-                dropped_exhausted: 0
+                ..Requeued::default()
             },
             "an entry that cannot survive its next flush is given up on, not held"
         );
@@ -3278,9 +3295,8 @@ mod tests {
         assert_eq!(
             last,
             Requeued {
-                held: 0,
-                dropped_expired: 0,
-                dropped_exhausted: 1
+                dropped_exhausted: 1,
+                ..Requeued::default()
             },
             "a no-expiry payload must still stop being retried"
         );
@@ -3677,8 +3693,7 @@ mod tests {
             outcome,
             Requeued {
                 held: 1,
-                dropped_expired: 0,
-                dropped_exhausted: 0
+                ..Requeued::default()
             }
         );
         assert_eq!(q.len(), 1);
@@ -3773,7 +3788,8 @@ mod tests {
 /// drained or flown, from the open flight or an earlier one, and only the
 /// open flight's come back, through its own guard. A requeue may alter the
 /// bytes, a bundle key or a nullifier of what it offers, and an altered entry
-/// does not come back. After every operation,
+/// does not come back. The requeue counts every entry that either rule drops.
+/// After every operation,
 /// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
 /// scan of the entries, the flight and the burns says it must.
 /// `PROPTEST_CASES` overrides the case count.
@@ -4333,9 +4349,19 @@ mod state_machine {
                             self.saw(GAP);
                         }
                     }
+                    let foreign = back
+                        .iter()
+                        .filter(|entry| {
+                            alter.is_some()
+                                || guard != self.guard
+                                || !self.flight.contains_key(&payload_of(&entry.key))
+                        })
+                        .count();
                     let before = self.resident();
-                    self.inner
+                    let out = self
+                        .inner
                         .requeue(guard, back, tip, INTERVAL, MARGIN, draining);
+                    prop_assert_eq!(out.dropped_foreign, foreign);
                     let after = self.resident();
                     for p in after.difference(&before) {
                         prop_assert!(
