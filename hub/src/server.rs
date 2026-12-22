@@ -101,8 +101,16 @@ const MAX_QUERY_BYTES: usize = 64 * 1024;
 /// query is refused, as a lookup is. Inside it, each query also waits for one of
 /// the indexer slots it shares with every lookup
 /// (`chain::MAX_LOOKUP_AND_QUERY_CALLS`), so publishes, lookups and queries
-/// together stay inside Zinder's 32.
+/// together stay inside Zinder's 32. A slot frees when the indexer answers, so
+/// a client that is slow to read its reply holds none.
 const MAX_CONCURRENT_HTTP_QUERIES: usize = 8;
+
+/// Bytes of address-query replies the hub holds while it sends them. Each
+/// reply holds its length here until hyper has taken its last chunk or dropped
+/// it, and a reply that does not fit is refused `503`, so slow readers cannot
+/// pile up replies once their query slots are free. 64 MiB holds 16
+/// maximum-size replies.
+const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Header carrying the gRPC status on a `200` address-query reply: `0` with
 /// the indexer's reply messages in the body, or a non-zero status with no body.
@@ -587,9 +595,10 @@ const ACCEPT_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100
 /// The longest an inbound connection stays open: a body read
 /// ([`BODY_READ_TIMEOUT`], 30 s), an address query's indexer budget (12 s), and
 /// about 48 s to send a 4 MiB reply. Past it the connection is dropped, which
-/// closes the socket and frees its reply and the query slot the reply holds, so
-/// a client that stops reading cannot keep a slot. It also ends a keep-alive
-/// connection that would re-arm `header_read_timeout` forever.
+/// closes the socket and frees its reply and the reply's share of
+/// [`MAX_REPLY_BYTES`], so a client that stops reading cannot keep them. It
+/// also ends a keep-alive connection that would re-arm `header_read_timeout`
+/// forever.
 const CONNECTION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(90);
 
 /// Serve one connection until it ends or `deadline` passes.
@@ -654,6 +663,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
     // an operator who could raise it could re-open the hole.
     let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_LOOKUPS));
     let queries = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_QUERIES));
+    let replies = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_REPLY_BYTES));
     let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CONNECTIONS));
     tracing::info!(
         local = ?listener.local_addr().ok(),
@@ -699,6 +709,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
         let options = options.clone();
         let lookups = lookups.clone();
         let queries = queries.clone();
+        let replies = replies.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let io = TokioIo::new(stream);
@@ -718,6 +729,7 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
                             options.clone(),
                             lookups.clone(),
                             queries.clone(),
+                            replies.clone(),
                         )
                     }),
                 );
@@ -750,9 +762,10 @@ async fn handle(
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
     queries: std::sync::Arc<tokio::sync::Semaphore>,
+    replies: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<Reply>, Infallible> {
     let mut held = None;
-    let response = route(req, hub, options, lookups, queries, &mut held).await?;
+    let response = route(req, hub, options, lookups, queries, replies, &mut held).await?;
     let (parts, body) = response.into_parts();
     let rest = match body.collect().await {
         Ok(collected) => collected.to_bytes(),
@@ -763,11 +776,12 @@ async fn handle(
 
 /// How much of a reply hyper takes at a time. Hyper asks for the next chunk
 /// only when its write buffer has room, so a slow reader holds at most about
-/// this much past the slot a reply releases.
+/// this much past the charge a reply returns.
 const REPLY_CHUNK_BYTES: usize = 64 * 1024;
 
-/// A reply body, sent in [`REPLY_CHUNK_BYTES`] chunks, and the address-query
-/// slot it holds until hyper has taken its last chunk or dropped it.
+/// A reply body, sent in [`REPLY_CHUNK_BYTES`] chunks, and an address-query
+/// reply's share of [`MAX_REPLY_BYTES`], held until hyper has taken its last
+/// chunk or dropped it.
 pub struct Reply {
     rest: Bytes,
     held: Option<tokio::sync::OwnedSemaphorePermit>,
@@ -799,14 +813,15 @@ impl hyper::body::Body for Reply {
     }
 }
 
-/// [`handle`]'s routing. An address query puts its slot in `held`, for the
-/// reply body to keep.
+/// [`handle`]'s routing. An address query puts its reply's charge in `held`,
+/// for the reply body to keep.
 async fn route(
     req: Request<Incoming>,
     hub: Hub,
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
     queries: std::sync::Arc<tokio::sync::Semaphore>,
+    replies: std::sync::Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     // Cloned up front: the handlers below consume `req`, so the method cannot
@@ -846,7 +861,7 @@ async fn route(
             Method::POST => {
                 let name = path[QUERY_PATH_PREFIX.len()..].to_owned();
                 if AddressQuery::knows(&name) {
-                    address_query(req, hub, &name, &queries, held).await
+                    address_query(req, hub, &name, &queries, &replies, held).await
                 } else {
                     Ok(text(StatusCode::NOT_FOUND, "unknown path"))
                 }
@@ -950,13 +965,13 @@ fn found(tx_bytes: &[u8], height: u64) -> Response<Full<Bytes>> {
 /// indexer's error message can echo the address.
 ///
 /// The query slot is taken after the body is read and decoded, so a stalled
-/// or undecodable body holds none, and goes into `held` for the reply body to
-/// keep until it is sent.
+/// or undecodable body holds none.
 async fn address_query(
     req: Request<Incoming>,
     hub: Hub,
     method: &str,
     queries: &Arc<tokio::sync::Semaphore>,
+    replies: &Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let read = Limited::new(req.into_body(), MAX_QUERY_BYTES).collect();
@@ -975,26 +990,51 @@ async fn address_query(
         Some(Err(_)) => return Ok(text(StatusCode::BAD_REQUEST, "query does not decode")),
         None => return Ok(text(StatusCode::NOT_FOUND, "unknown path")),
     };
-    let Ok(permit) = queries.clone().try_acquire_owned() else {
+    let answer = hub.chain.address_query(&query, || hub.tip.admission_tip());
+    Ok(answer_in_slot(answer, queries, replies, held).await)
+}
+
+/// Await `answer`, the indexer's answer to one address query, in a query slot,
+/// and shape it as the reply. The slot frees when the indexer answers. The
+/// reply's bytes are charged to `replies` and the charge goes into `held`, for
+/// the reply body to keep until it is sent.
+async fn answer_in_slot<E>(
+    answer: impl std::future::Future<Output = Result<AddressAnswer, E>>,
+    queries: &Arc<tokio::sync::Semaphore>,
+    replies: &Arc<tokio::sync::Semaphore>,
+    held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
+) -> Response<Full<Bytes>> {
+    let Ok(slot) = queries.clone().try_acquire_owned() else {
         tracing::warn!(
             limit = MAX_CONCURRENT_HTTP_QUERIES,
             "address query refused: every query slot is held"
         );
-        return Ok(text(
+        return text(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many address queries in flight",
-        ));
+        );
     };
-    *held = Some(permit);
+    let answer = answer.await;
+    drop(slot);
 
-    match hub
-        .chain
-        .address_query(&query, || hub.tip.admission_tip())
-        .await
-    {
+    match answer {
         Ok(AddressAnswer::Messages(body)) => {
+            let charge = u32::try_from(body.len())
+                .ok()
+                .and_then(|bytes| replies.clone().try_acquire_many_owned(bytes).ok());
+            let Some(charge) = charge else {
+                tracing::warn!(
+                    limit = MAX_REPLY_BYTES,
+                    "address query refused: the reply budget is spent"
+                );
+                return text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "too many address-query replies waiting to be sent",
+                );
+            };
+            *held = Some(charge);
             tracing::debug!(source = "indexer", "address query answered");
-            Ok(address_answer(0, body))
+            address_answer(0, body)
         }
         Ok(AddressAnswer::Status(code)) => {
             tracing::debug!(
@@ -1002,11 +1042,11 @@ async fn address_query(
                 code,
                 "address query answered with a status"
             );
-            Ok(address_answer(code, Bytes::new()))
+            address_answer(code, Bytes::new())
         }
         Err(_) => {
             tracing::debug!(source = "indexer_error", "address query failed");
-            Ok(text(StatusCode::BAD_GATEWAY, "indexer unavailable"))
+            text(StatusCode::BAD_GATEWAY, "indexer unavailable")
         }
     }
 }
@@ -1149,19 +1189,65 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_reply_holds_its_slot_until_its_last_chunk_is_taken() {
-        let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    async fn a_reply_holds_its_charge_until_its_last_chunk_is_taken() {
+        let budget = Arc::new(tokio::sync::Semaphore::new(3 * REPLY_CHUNK_BYTES));
         let mut reply = Reply {
             rest: Bytes::from(vec![0u8; 3 * REPLY_CHUNK_BYTES]),
-            held: Some(slots.clone().try_acquire_owned().unwrap()),
+            held: Some(
+                budget
+                    .clone()
+                    .try_acquire_many_owned(3 * REPLY_CHUNK_BYTES as u32)
+                    .unwrap(),
+            ),
         };
         for _ in 0..3 {
             let frame = reply.frame().await.unwrap().unwrap();
             assert_eq!(frame.into_data().unwrap().len(), REPLY_CHUNK_BYTES);
-            assert_eq!(slots.available_permits(), 0);
+            assert_eq!(budget.available_permits(), 0);
         }
         assert!(reply.frame().await.is_none());
-        assert_eq!(slots.available_permits(), 1);
+        assert_eq!(budget.available_permits(), 3 * REPLY_CHUNK_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_query_slot_frees_when_the_indexer_answers_and_the_reply_holds_its_bytes() {
+        let queries = Arc::new(tokio::sync::Semaphore::new(1));
+        let replies = Arc::new(tokio::sync::Semaphore::new(100));
+        let answer = |len: usize| {
+            let queries = queries.clone();
+            async move {
+                assert_eq!(
+                    queries.available_permits(),
+                    0,
+                    "the indexer call holds the slot"
+                );
+                Ok::<_, Infallible>(AddressAnswer::Messages(Bytes::from(vec![0u8; len])))
+            }
+        };
+
+        let mut held = None;
+        let unsent = answer_in_slot(answer(60), &queries, &replies, &mut held).await;
+        assert_eq!(unsent.status(), StatusCode::OK);
+        assert_eq!(
+            queries.available_permits(),
+            1,
+            "free before the reply is sent"
+        );
+        assert_eq!(replies.available_permits(), 40);
+
+        let mut none = None;
+        let refused = answer_in_slot(answer(60), &queries, &replies, &mut none).await;
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(none.is_none(), "a refused reply holds nothing");
+        assert_eq!(queries.available_permits(), 1);
+        assert_eq!(replies.available_permits(), 40);
+
+        let mut reply = Reply {
+            rest: unsent.into_body().collect().await.unwrap().to_bytes(),
+            held,
+        };
+        while reply.frame().await.is_some() {}
+        assert_eq!(replies.available_permits(), 100);
     }
 
     #[test]

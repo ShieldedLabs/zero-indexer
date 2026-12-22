@@ -77,24 +77,38 @@ use crate::BoxError;
 pub struct Diversion {
     pub hub: HubTransport,
     /// [`MAX_ADDRESS_QUERIES_IN_FLIGHT`]: held from the hub call until the reply
-    /// is charged to the body budget.
+    /// is charged to `replies`.
     address_queries: Semaphore,
+    /// [`REPLY_BUDGET_BYTES`], for the hub's address-query replies.
+    replies: BodyBudget,
 }
 
 impl Diversion {
     pub fn new(hub: HubTransport) -> Self {
+        Self::with_reply_budget(hub, BodyBudget::with_bytes(REPLY_BUDGET_BYTES))
+    }
+
+    fn with_reply_budget(hub: HubTransport, replies: BodyBudget) -> Self {
         Self {
             hub,
             address_queries: Semaphore::new(MAX_ADDRESS_QUERIES_IN_FLIGHT),
+            replies,
         }
     }
 }
 
 /// How many address queries may wait on the hub at once. A reply is buffered
-/// whole, up to 4 MiB, before it is charged to the body budget, so this bounds
-/// the buffers outside it. The hub answers 8 queries at once and refuses the
-/// rest, so a ninth would be refused there anyway.
-const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 8;
+/// whole, up to 4 MiB, before it is charged to [`REPLY_BUDGET_BYTES`], so this
+/// bounds the buffers outside it. Half the hub's 8, so that one shim cannot
+/// hold every query slot of a hub that serves several.
+const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 4;
+
+/// Bytes of address-query replies the shim holds at once, apart from
+/// [`BODY_BUDGET_BYTES`]. A wallet that does not read a reply keeps its charge
+/// until the response is dropped, so replies on the request budget let slow
+/// readers starve `SendTransaction` bodies. 64 MiB holds 16 maximum-size
+/// replies. A reply over the budget is answered UNAVAILABLE.
+const REPLY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -135,7 +149,7 @@ pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// 30 s. One connection pinned about 800 MiB, and three exceeded the 2048 MB
 /// enclave (external report, @ouicate).
 ///
-/// Every buffered body draws on this one budget as its bytes arrive and returns
+/// Every buffered request body draws on this one budget as its bytes arrive and returns
 /// them when its handler returns. A forwarded body returns them when the
 /// upstream has taken its bytes or ended the stream. A request over the budget
 /// is answered UNAVAILABLE (503 on `/attestation`), which a wallet retries, and
@@ -287,15 +301,7 @@ fn header_list_size(headers: &HeaderMap) -> usize {
 /// [`BUDGET_WARN_INTERVAL_SECS`].
 pub(crate) fn warn_budget_spent() {
     static LAST_WARN: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let last = LAST_WARN.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= BUDGET_WARN_INTERVAL_SECS
-        && LAST_WARN
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
+    if due(&LAST_WARN) {
         tracing::warn!(
             budget_bytes = BODY_BUDGET_BYTES,
             interval_secs = BUDGET_WARN_INTERVAL_SECS,
@@ -303,6 +309,33 @@ pub(crate) fn warn_budget_spent() {
              interval"
         );
     }
+}
+
+/// Warn that the address-reply budget is spent, at most once per
+/// [`BUDGET_WARN_INTERVAL_SECS`].
+fn warn_reply_budget_spent() {
+    static LAST_WARN: AtomicU64 = AtomicU64::new(0);
+    if due(&LAST_WARN) {
+        tracing::warn!(
+            budget_bytes = REPLY_BUDGET_BYTES,
+            interval_secs = BUDGET_WARN_INTERVAL_SECS,
+            "address query refused: the address-reply budget is spent. Logged at most once per \
+             interval"
+        );
+    }
+}
+
+/// Whether a warning last logged at `last` may log again, and if so, record
+/// now as its last time.
+fn due(last: &AtomicU64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let then = last.load(Ordering::Relaxed);
+    now.saturating_sub(then) >= BUDGET_WARN_INTERVAL_SECS
+        && last
+            .compare_exchange(then, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// The answer when the shared body budget is spent. UNAVAILABLE, because a
@@ -920,7 +953,7 @@ pub(crate) async fn address_query(
             status: 0,
             messages,
         }) => match check_reply(method, &messages) {
-            Ok(()) => Ok(charged_reply(messages, &budget)),
+            Ok(()) => Ok(charged_reply(messages, &diversion.replies)),
             Err(reason) => {
                 tracing::warn!(
                     target: "zis::classify",
@@ -1086,14 +1119,20 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     grpc_messages(Bytes::from(framed), Charge::default())
 }
 
-/// The hub's address-query reply, charged to `budget` until the response is
-/// dropped, or the budget refusal. A wallet can hold a reply unread long after
-/// the hub has answered.
-fn charged_reply(messages: Bytes, budget: &BodyBudget) -> Response<ProxyBody> {
+/// The hub's address-query reply, charged to `replies` until the response is
+/// dropped, or UNAVAILABLE when that budget is spent. A wallet can hold a
+/// reply unread long after the hub has answered.
+fn charged_reply(messages: Bytes, replies: &BodyBudget) -> Response<ProxyBody> {
     let mut charge = Charge::default();
-    match charge.add(budget, messages.len()) {
+    match charge.add(replies, messages.len()) {
         Ok(()) => grpc_messages(messages, charge),
-        Err(BudgetSpent) => budget_spent(),
+        Err(BudgetSpent) => {
+            warn_reply_budget_spent();
+            grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: too many address-query replies held",
+            )
+        }
     }
 }
 
@@ -1625,6 +1664,82 @@ mod tests {
         let refused = charged_reply(Bytes::from(vec![0u8; 100]), &small);
         assert_eq!(small.0.available_permits(), 50);
         assert_eq!(refused.headers().get("grpc-status").unwrap(), "14");
+    }
+
+    /// A clearnet hub that answers every query `200` with `x-grpc-status: 0`
+    /// and `messages`.
+    async fn hub_answering(messages: Bytes) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let messages = messages.clone();
+                let service =
+                    hyper::service::service_fn(move |_: Request<hyper::body::Incoming>| {
+                        let mut resp = Response::new(http_body_util::Full::new(messages.clone()));
+                        resp.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/octet-stream"),
+                        );
+                        resp.headers_mut()
+                            .insert("x-grpc-status", HeaderValue::from_static("0"));
+                        async move { Ok::<_, std::convert::Infallible>(resp) }
+                    });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                );
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn address_replies_draw_on_their_own_budget_and_leave_request_bodies_theirs() {
+        let balance = Balance { value_zat: 50_000 }.encode_to_vec();
+        let mut messages = vec![0];
+        messages.extend_from_slice(&(balance.len() as u32).to_be_bytes());
+        messages.extend_from_slice(&balance);
+        let hub = hub_answering(Bytes::from(messages.clone())).await;
+        let diversion = Arc::new(Diversion::with_reply_budget(
+            crate::hub::HubClient::new(hub, None).into(),
+            BodyBudget::with_bytes(messages.len()),
+        ));
+        let requests = BodyBudget::with_bytes(1024);
+        let pool = Arc::new(UpstreamPool::new(hub.into()));
+        let list = AddressList {
+            addresses: vec!["t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_owned()],
+        }
+        .encode_to_vec();
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&list);
+        let frame: &'static [u8] = Box::leak(frame.into_boxed_slice());
+        let ask = || {
+            address_query(
+                Request::new(inbound(&[frame], None)),
+                pool.clone(),
+                Some(diversion.clone()),
+                requests.clone(),
+                AddressMethod::TaddressBalance,
+            )
+        };
+
+        let unread = ask().await.unwrap();
+        assert!(unread.headers().get("grpc-status").is_none(), "answered");
+        assert_eq!(diversion.replies.0.available_permits(), 0);
+        assert_eq!(
+            requests.0.available_permits(),
+            1024,
+            "an unread reply holds none of the request budget"
+        );
+
+        let refused = ask().await.unwrap();
+        assert_eq!(grpc_status(&refused), "14", "the reply budget is spent");
+        assert_eq!(requests.0.available_permits(), 1024);
+
+        drop(unread);
+        assert_eq!(diversion.replies.0.available_permits(), messages.len());
     }
 
     #[test]

@@ -103,7 +103,7 @@ const TIP_STALE_AFTER: Duration = Duration::from_secs(TIP_STALE_BLOCKS as u64 * 
 const NOMINAL_BLOCK_SECS: u64 = crate::tip_guard::TARGET_BLOCK_SECS;
 
 /// How often the tip is polled.
-const POLL_INTERVAL: Duration = Duration::from_secs(30);
+pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(30);
 
 /// The scheduling parameters, validated against the wallet expiry ceiling,
 /// the holdoff and the block's shielded budget.

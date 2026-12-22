@@ -501,25 +501,25 @@ async fn queries_past_the_in_flight_bound_fail_closed_without_reaching_the_hub()
     let shim = spawn_shim(backend, HubClient::new(hub, None).into(), false).await;
     let (method, body, ..) = cases().remove(0);
 
-    for _ in 0..8 {
+    for _ in 0..4 {
         let body = body.clone();
         tokio::spawn(async move { call(shim, method, body).await });
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while seen.lock().unwrap().len() < 8 {
+        while seen.lock().unwrap().len() < 4 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("eight queries reach the hub");
+    .expect("four queries reach the hub");
 
     let reply = call(shim, method, body).await;
 
     assert_eq!(reply.status, 14);
     assert_eq!(
         seen.lock().unwrap().len(),
-        8,
-        "the ninth never reached the hub"
+        4,
+        "the fifth never reached the hub"
     );
     assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
 }

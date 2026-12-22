@@ -23,10 +23,16 @@ changelog under `zero-indexer`.
   gets them. A wallet checks each TEX address it paid within about a day, and
   that check had tied the wallet to the TEX payment's first leg. The hub
   answers from its indexer at `POST /query/<method>`, behind
-  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight. A Nym shim answers the
-  six `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a
-  shim of this release in front of an older hub answers the six
-  `UNAVAILABLE`.
+  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight and 64 MiB of replies
+  waiting to be sent. A shim sends at most 4 at once and holds at most 64 MiB
+  of replies, apart from its request-body budget. A Nym shim answers the six
+  `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
+  this release in front of an older hub answers the six `UNAVAILABLE`.
+- Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose
+  history passes 4 MiB gets `RESOURCE_EXHAUSTED` on every history query that
+  covers it (`GetTaddressTxids`, `GetTaddressTransactions`, and the UTXO
+  queries once its UTXOs pass 4 MiB), and dust payments from anyone can push
+  an address there.
 
 ### Changed
 

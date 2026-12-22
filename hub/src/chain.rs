@@ -87,9 +87,9 @@ const INDEXER_RECEIVE_SLOTS: usize = 32;
 /// nullifier sync, which makes one call per indexer at a time.
 const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
 
-/// How far an endpoint's tip may sit from the tip the hub accepted, either
-/// side, and still answer an address query: one poll's worth of blocks
-/// arriving at different moments.
+/// How far an endpoint's tip may sit below the tip the hub accepted and still
+/// answer an address query: one poll's worth of blocks arriving at different
+/// moments.
 const FRESHNESS_MARGIN: u32 = 2;
 
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
@@ -112,6 +112,11 @@ const GET_ADDRESS_UTXOS_STREAM: &str =
 /// stays under the shim's 15 s query timeout, so the shim reads the hub's
 /// answer rather than its own timeout.
 const ADDRESS_QUERY_BUDGET: Duration = Duration::from_secs(12);
+
+/// Ceiling on one transaction lookup, the wait for an indexer slot and the
+/// calls together. It stays under the shim's 15 s lookup timeout, so the shim
+/// reads the hub's answer rather than its own timeout.
+const LOOKUP_BUDGET: Duration = Duration::from_secs(12);
 
 /// Orchard actions one block can hold: a 2 MB block over the ~820 bytes of one
 /// action description is about 2 500, an upper bound that leaves out each
@@ -434,13 +439,15 @@ impl ChainClient {
     }
 
     /// The endpoints, in configured order, fit to answer an address query: those
-    /// whose tip in the last [`Self::tip_heights`] round is within
-    /// [`FRESHNESS_MARGIN`] of `accepted`, the tip the hub's `TipTracker`
-    /// accepted. A lagging indexer cannot hand a wallet stale balances or UTXOs,
-    /// and one whose tip the tracker refused, far ahead, cannot push the honest
-    /// ones out. An endpoint that did not answer that round is left out, and
-    /// none is fit while the accepted tip is stale (`None`). Every endpoint
-    /// before the first round.
+    /// whose tip in the last [`Self::tip_heights`] round is at most
+    /// [`FRESHNESS_MARGIN`] below `accepted`, the tip the hub's `TipTracker`
+    /// accepted, and at most the climb the tracker accepts in one poll above
+    /// it. A lagging indexer cannot hand a wallet stale balances or UTXOs, an
+    /// indexer that saw new blocks first stays in, and one whose tip the
+    /// tracker would refuse, far ahead, cannot push the honest ones out. An
+    /// endpoint that did not answer that round is left out, and none is fit
+    /// while the accepted tip is stale (`None`). Every endpoint before the
+    /// first round.
     fn fresh_endpoints(&self, accepted: Option<u32>) -> Vec<SocketAddr> {
         let last = self.last_tips.lock().unwrap_or_else(|e| e.into_inner());
         let Some(tips) = last.as_ref() else {
@@ -449,8 +456,8 @@ impl ChainClient {
         let Some(accepted) = accepted else {
             return Vec::new();
         };
-        let near =
-            accepted.saturating_sub(FRESHNESS_MARGIN)..=accepted.saturating_add(FRESHNESS_MARGIN);
+        let ahead = crate::tip_guard::max_new_blocks(crate::batcher::POLL_INTERVAL);
+        let near = accepted.saturating_sub(FRESHNESS_MARGIN)..=accepted.saturating_add(ahead);
         self.endpoints
             .iter()
             .zip(tips)
@@ -602,8 +609,16 @@ impl ChainClient {
     /// `Found` wins, `NotFound` only if every endpoint that answered said so, and
     /// an error only if none answered. A single endpoint returning NOT_FOUND does
     /// not mask another that has the transaction. An OK answer with no body, at
-    /// any height, counts as that endpoint failing, not as `Found`.
+    /// any height, counts as that endpoint failing, not as `Found`. The whole
+    /// lookup, the slot wait included, runs within [`LOOKUP_BUDGET`].
     pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+        tokio::time::timeout(LOOKUP_BUDGET, self.lookup_in_slot(wire_hash))
+            .await
+            .map_err(|_| -> BoxError { "transaction lookup exceeded its budget".into() })?
+    }
+
+    /// [`Self::get_transaction`] without its budget.
+    async fn lookup_in_slot(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
         let _slot = self.lookup_or_query_slot().await?;
         let calls = self.endpoints.iter().map(|addr| {
             let filter = TxFilter {
@@ -2119,6 +2134,12 @@ mod tests {
         assert_eq!(chain.fresh_endpoints(Some(100)), vec![a, b]);
         set(vec![Some(90), None, Some(100)]);
         assert_eq!(chain.fresh_endpoints(Some(100)), vec![c]);
+        // Ahead as far as the tracker climbs in one poll, 9 blocks, and no
+        // further.
+        let ahead = crate::tip_guard::max_new_blocks(crate::batcher::POLL_INTERVAL);
+        assert_eq!(ahead, 9);
+        set(vec![Some(100 + ahead), Some(101 + ahead), Some(103)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![a, c]);
         // A tip the tracker refused does not push the honest endpoints out.
         set(vec![Some(u32::MAX), Some(100), Some(99)]);
         assert_eq!(chain.fresh_endpoints(Some(100)), vec![b, c]);
@@ -2168,6 +2189,40 @@ mod tests {
 
         let err = waiting.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("current tip"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_whose_slot_comes_late_fails_inside_its_budget() {
+        // An indexer that takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let chain = Arc::new(ChainClient::new(vec![addr], None).unwrap());
+        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
+            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
+            .collect();
+        let start = tokio::time::Instant::now();
+        let lookup = {
+            let chain = chain.clone();
+            tokio::spawn(async move { chain.get_transaction(&[0; 32]).await })
+        };
+        // The slot frees just inside its own wait, so the call alone would run
+        // the lookup past the shim's 15 s.
+        tokio::time::sleep(RPC_TIMEOUT - Duration::from_secs(1)).await;
+        drop(held);
+
+        let err = lookup.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= LOOKUP_BUDGET && elapsed < LOOKUP_BUDGET + Duration::from_millis(10),
+            "{elapsed:?}"
+        );
     }
 
     #[test]

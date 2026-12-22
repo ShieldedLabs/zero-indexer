@@ -67,7 +67,7 @@ const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
 /// as gone.
 const NOT_FOUND_BODY: &[u8] = b"transaction not found";
 
-/// Ceiling on a lookup: above the hub's own 10 s indexer timeout, so the hub's
+/// Ceiling on a lookup: above the hub's 12 s lookup budget, so the hub's
 /// 404/502 verdict usually arrives before this fires.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
