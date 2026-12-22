@@ -77,6 +77,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use hashlink::LinkedHashMap;
@@ -86,7 +87,7 @@ use zeroize::Zeroizing;
 
 use crate::admission::{self, Inspected, Lane};
 use crate::config::Network;
-use crate::spent::ChainNullifiers;
+use crate::spent::{ChainNullifiers, Seen};
 use zebra_chain::block::Height;
 use zebra_chain::parameters::constants::activation_heights;
 use zebra_chain::parameters::{Network as ChainNetwork, NetworkUpgrade};
@@ -278,6 +279,65 @@ pub enum Admission {
     Refused(Refusal),
 }
 
+/// How many blocks after a flush its entries are looked up on chain.
+const CONFIRM_BLOCKS: u32 = crate::batcher::MINING_MARGIN + crate::batcher::REORG_ALLOWANCE;
+
+/// How many blocks after a flush the hub stops waiting for enough views to
+/// have read its window.
+pub(crate) const CONFIRM_DEADLINE_BLOCKS: u32 = 2 * CONFIRM_BLOCKS;
+
+/// What one flush placed and the chain has yet to be asked about. Nullifier
+/// prefixes only: no bytes and no txid.
+struct Watch {
+    flushed_at: u32,
+    entries: Vec<Watched>,
+}
+
+/// The nullifier prefixes of one flushed entry, in the two sets a view keeps.
+pub(crate) struct Watched {
+    /// Orchard and Sapling.
+    pub(crate) shielded: Vec<[u8; 16]>,
+    pub(crate) ironwood: Vec<[u8; 16]>,
+}
+
+/// What the chain showed for one flush. Aggregates only.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Confirmation {
+    /// Too few indexer views had read the window by the deadline.
+    Unknown { entries: usize },
+    Counted {
+        confirmed: usize,
+        /// Distinct blocks the confirmed entries were mined in.
+        blocks: usize,
+        unconfirmed: usize,
+        /// Entries with Ironwood nullifiers only, where too few of the views
+        /// that read the window had read Ironwood by the deadline.
+        unknown: usize,
+    },
+}
+
+/// The nullifier prefixes to watch `entry` by, or `None` outside the proven
+/// lane, which carries no nullifier to look for.
+pub(crate) fn watch_prefixes(entry: &Entry) -> Option<Watched> {
+    if entry.lane != Lane::Proven || entry.nullifiers.is_empty() {
+        return None;
+    }
+    let mut watched = Watched {
+        shielded: Vec::new(),
+        ironwood: Vec::new(),
+    };
+    for (index, nullifier) in entry.nullifiers.iter().enumerate() {
+        let mut prefix = [0; 16];
+        prefix.copy_from_slice(&nullifier[..16]);
+        if entry.ironwood_nullifiers.contains(&index) {
+            watched.ironwood.push(prefix);
+        } else {
+            watched.shielded.push(prefix);
+        }
+    }
+    Some(watched)
+}
+
 /// One queued migration.
 ///
 /// Note what is absent: any identifier of who submitted it. See the module docs.
@@ -316,6 +376,9 @@ pub struct Entry {
     /// actions included; empty for other entries. Indexed while the entry is
     /// held. The burn set keeps bundle keys and payload hashes only.
     pub(crate) nullifiers: Vec<[u8; 32]>,
+    /// Where the Ironwood nullifiers are in `nullifiers`. An indexer view
+    /// holds those in a set of their own.
+    pub(crate) ironwood_nullifiers: Range<usize>,
     /// How many transparent outputs this entry has for a second leg to spend.
     pub(crate) transparent_outputs: usize,
     /// Whether a second leg already rides on this entry's proofs.
@@ -468,7 +531,7 @@ impl Inner {
         }
         // Only a verified proof is held and burned by its keys, and only a
         // verified proof holds its notes.
-        let (bundle_keys, nullifiers) = if inspected.needs_proof() {
+        let (bundle_keys, nullifiers, ironwood_nullifiers) = if inspected.needs_proof() {
             let nullifiers = inspected
                 .orchard_nullifiers
                 .iter()
@@ -476,9 +539,15 @@ impl Inner {
                 .chain(&inspected.sapling_nullifiers)
                 .copied()
                 .collect();
-            (inspected.bundle_keys, nullifiers)
+            let ironwood_from = inspected.orchard_nullifiers.len();
+            let ironwood_to = ironwood_from + inspected.ironwood_nullifiers.len();
+            (
+                inspected.bundle_keys,
+                nullifiers,
+                ironwood_from..ironwood_to,
+            )
         } else {
-            (Vec::new(), Vec::new())
+            (Vec::new(), Vec::new(), 0..0)
         };
         let txid = inspected.txid;
         self.insert(Entry {
@@ -491,6 +560,7 @@ impl Inner {
             lane,
             bundle_keys,
             nullifiers,
+            ironwood_nullifiers,
             transparent_outputs: inspected.transparent_outputs,
             has_child: false,
             spends: inspected.spends,
@@ -1104,6 +1174,8 @@ pub struct Queue {
     /// The nullifiers the chain has revealed. A queue built by `new` holds no
     /// views, so its check is off.
     revealed: Arc<ChainNullifiers>,
+    /// Flushes waiting for their confirmation window to close.
+    watches: Mutex<Vec<Watch>>,
     /// NU8's activation height on the hub's network, from which ZIP 219
     /// closes the Sapling pool to new value. `None`, as in a queue built by
     /// `new`, turns that check off.
@@ -1147,6 +1219,64 @@ impl Queue {
         }
     }
 
+    fn watches(&self) -> std::sync::MutexGuard<'_, Vec<Watch>> {
+        match self.watches.lock() {
+            Ok(watches) => watches,
+            Err(poison) => poison.into_inner(),
+        }
+    }
+
+    /// Remember what a flush at `flushed_at` placed, to look for it later.
+    pub(crate) fn watch(&self, flushed_at: u32, entries: Vec<Watched>) {
+        if !entries.is_empty() {
+            self.watches().push(Watch {
+                flushed_at,
+                entries,
+            });
+        }
+    }
+
+    /// Judge, once each, the flushes whose window has closed at `tip`. A
+    /// flush with an entry that too few views can judge stays in the list for
+    /// the next call, until [`CONFIRM_DEADLINE_BLOCKS`].
+    pub(crate) fn confirmations(&self, tip: u32) -> Vec<Confirmation> {
+        let mut verdicts = Vec::new();
+        self.watches().retain(|watch| {
+            let through = watch.flushed_at.saturating_add(CONFIRM_BLOCKS);
+            if tip < through {
+                return true;
+            }
+            let waiting = tip < watch.flushed_at.saturating_add(CONFIRM_DEADLINE_BLOCKS);
+            let Some(found) = self.revealed.mined_at(&watch.entries, through, tip) else {
+                if waiting {
+                    return true;
+                }
+                verdicts.push(Confirmation::Unknown {
+                    entries: watch.entries.len(),
+                });
+                return false;
+            };
+            let unknown = found.iter().filter(|seen| **seen == Seen::Unknown).count();
+            if waiting && unknown > 0 {
+                return true;
+            }
+            let mined = found.iter().filter_map(|seen| match seen {
+                Seen::Mined(height) => Some(*height),
+                Seen::Absent | Seen::Unknown => None,
+            });
+            let confirmed = mined.clone().count();
+            let blocks: HashSet<u32> = mined.flatten().collect();
+            verdicts.push(Confirmation::Counted {
+                confirmed,
+                blocks: blocks.len(),
+                unconfirmed: found.len() - confirmed - unknown,
+                unknown,
+            });
+            false
+        });
+        verdicts
+    }
+
     pub fn with_capacity(max_bytes: usize) -> Self {
         Self {
             inner: Mutex::new(Inner {
@@ -1172,6 +1302,7 @@ impl Queue {
             #[cfg(test)]
             after_verify: None,
             revealed: Arc::new(ChainNullifiers::new(0)),
+            watches: Mutex::new(Vec::new()),
             sapling_closed_from: None,
         }
     }
@@ -1688,6 +1819,7 @@ pub fn survives_flush_at(expiry: Option<u32>, at: u32, mining_margin: u32) -> bo
 mod tests {
     use super::*;
     use crate::chain::HeightNullifiers;
+    use crate::spent::RESYNC_DEPTH;
 
     const N: u32 = 20;
     const MARGIN: u32 = 4;
@@ -1948,6 +2080,7 @@ mod tests {
             lane: Lane::Proven,
             bundle_keys: held.bundle_keys,
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -2027,6 +2160,7 @@ mod tests {
             lane: Lane::Proven,
             bundle_keys: vec![marked],
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -2061,6 +2195,7 @@ mod tests {
             lane: Lane::Proven,
             bundle_keys: vec![[8u8; 32]],
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -2169,6 +2304,185 @@ mod tests {
     const SAPLING_TO_IRONWOOD: &[u8] = admission::tests::SAPLING_TO_IRONWOOD;
     /// The bundle of [`SAPLING_TO_IRONWOOD`] with new signatures.
     const SAPLING_TO_IRONWOOD_RESIGNED: &[u8] = admission::tests::SAPLING_TO_IRONWOOD_RESIGNED;
+
+    /// A flushed entry with one Orchard or Sapling prefix.
+    fn shielded(prefix: [u8; 16]) -> Watched {
+        Watched {
+            shielded: vec![prefix],
+            ironwood: Vec::new(),
+        }
+    }
+
+    /// A flushed entry with one Ironwood prefix.
+    fn ironwood(prefix: [u8; 16]) -> Watched {
+        Watched {
+            shielded: Vec::new(),
+            ironwood: vec![prefix],
+        }
+    }
+
+    #[test]
+    fn a_flushed_entry_is_watched_by_pool() {
+        let inspected = admission::inspect(SAPLING_TO_IRONWOOD);
+        let prefixes = |nullifiers: &[[u8; 32]]| -> Vec<[u8; 16]> {
+            nullifiers
+                .iter()
+                .map(|nullifier| nullifier[..16].try_into().unwrap())
+                .collect()
+        };
+        assert!(!inspected.sapling_nullifiers.is_empty());
+        assert!(!inspected.ironwood_nullifiers.is_empty());
+        let q = Queue::new();
+        assert!(admitted(q.admit(SAPLING_TO_IRONWOOD, 100, N, MARGIN)));
+        let watched = watch_prefixes(&q.drain_shuffled()[0]).unwrap();
+        assert_eq!(watched.shielded, prefixes(&inspected.sapling_nullifiers));
+        assert_eq!(watched.ironwood, prefixes(&inspected.ironwood_nullifiers));
+    }
+
+    #[test]
+    fn a_flush_is_counted_once_when_its_window_closes() {
+        let (mined, dropped) = ([7u8; 32], [8u8; 32]);
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(
+            100,
+            vec![
+                shielded([7; 16]),
+                shielded([7; 16]),
+                shielded(dropped[..16].try_into().unwrap()),
+            ],
+        );
+        for endpoint in 0..2 {
+            revealed.record(
+                endpoint,
+                1,
+                100 + CONFIRM_BLOCKS,
+                vec![(105, HeightNullifiers::shielded(vec![mined]))],
+            );
+        }
+        assert!(q.confirmations(100 + CONFIRM_BLOCKS - 1).is_empty());
+        assert_eq!(
+            q.confirmations(100 + CONFIRM_BLOCKS),
+            [Confirmation::Counted {
+                confirmed: 2,
+                blocks: 1,
+                unconfirmed: 1,
+                unknown: 0
+            }]
+        );
+        assert!(q.confirmations(100 + CONFIRM_BLOCKS).is_empty());
+    }
+
+    #[test]
+    fn a_flush_waits_for_views_to_read_its_window() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(100, vec![shielded([7; 16])]);
+        let through = 100 + CONFIRM_BLOCKS;
+        let mined = || vec![(through - 7, HeightNullifiers::shielded(vec![[7u8; 32]]))];
+        revealed.record(0, 1, through, mined());
+        // Current at `through`, but not yet read as far as the mining block.
+        revealed.record(1, 1, through - RESYNC_DEPTH, Vec::new());
+        assert!(q.confirmations(through).is_empty());
+        revealed.record(1, 1, through, mined());
+        assert_eq!(
+            q.confirmations(through + 1),
+            [Confirmation::Counted {
+                confirmed: 1,
+                blocks: 1,
+                unconfirmed: 0,
+                unknown: 0
+            }]
+        );
+        assert!(q.confirmations(through + 1).is_empty());
+    }
+
+    #[test]
+    fn a_view_blind_to_ironwood_does_not_judge_an_ironwood_only_entry() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        q.watch(100, vec![ironwood([7; 16]), shielded([8; 16])]);
+        let deadline = 100 + CONFIRM_DEADLINE_BLOCKS;
+        let mined = || {
+            vec![(
+                105,
+                HeightNullifiers {
+                    shielded: vec![[8; 32]],
+                    ironwood: vec![[7; 32]],
+                },
+            )]
+        };
+        revealed.record(0, 1, deadline, mined());
+        revealed.record(1, 1, deadline, mined());
+        revealed.set_ironwood_blind(1);
+        // The flush waits for a second view that reads Ironwood.
+        assert!(q.confirmations(deadline - 1).is_empty());
+        assert_eq!(
+            q.confirmations(deadline),
+            [Confirmation::Counted {
+                confirmed: 1,
+                blocks: 1,
+                unconfirmed: 0,
+                unknown: 1
+            }]
+        );
+        assert!(q.confirmations(deadline).is_empty());
+    }
+
+    #[test]
+    fn a_view_blind_to_ironwood_judges_an_orchard_entry() {
+        let revealed = Arc::new(ChainNullifiers::new(2));
+        let q = Queue::watching(revealed.clone());
+        let migration = Watched {
+            shielded: vec![[7; 16]],
+            ironwood: vec![[9; 16]],
+        };
+        q.watch(100, vec![migration, shielded([8; 16])]);
+        let through = 100 + CONFIRM_BLOCKS;
+        revealed.record(
+            0,
+            1,
+            through,
+            vec![(
+                105,
+                HeightNullifiers {
+                    shielded: vec![[7; 32]],
+                    ironwood: vec![[9; 32]],
+                },
+            )],
+        );
+        // The blind view stored the same block without its Ironwood nullifiers.
+        revealed.record(
+            1,
+            1,
+            through,
+            vec![(105, HeightNullifiers::shielded(vec![[7; 32]]))],
+        );
+        revealed.set_ironwood_blind(1);
+        assert_eq!(
+            q.confirmations(through),
+            [Confirmation::Counted {
+                confirmed: 1,
+                blocks: 1,
+                unconfirmed: 1,
+                unknown: 0
+            }]
+        );
+        assert!(q.confirmations(through).is_empty());
+    }
+
+    #[test]
+    fn a_flush_no_view_can_judge_is_counted_unknown_at_the_deadline() {
+        let q = Queue::watching(Arc::new(ChainNullifiers::new(2)));
+        q.watch(100, vec![shielded([7; 16])]);
+        let deadline = 100 + CONFIRM_DEADLINE_BLOCKS;
+        assert!(q.confirmations(deadline - 1).is_empty());
+        assert_eq!(
+            q.confirmations(deadline),
+            [Confirmation::Unknown { entries: 1 }]
+        );
+        assert!(q.confirmations(deadline).is_empty());
+    }
 
     /// Live views at 100 for `endpoints` indexers.
     fn live_views(endpoints: usize, mined: &[[u8; 32]]) -> Arc<ChainNullifiers> {
@@ -2362,6 +2676,7 @@ mod tests {
             lane: Lane::Proven,
             bundle_keys: vec![[0xEE; 32]],
             nullifiers,
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -3250,6 +3565,7 @@ mod tests {
             lane: Lane::Unverified,
             bundle_keys: Vec::new(),
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -3433,6 +3749,7 @@ mod tests {
             lane: Lane::Proven,
             bundle_keys: vec![keys[1]],
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
@@ -3594,6 +3911,7 @@ mod tests {
             lane: Lane::Unverified,
             bundle_keys: Vec::new(),
             nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
             transparent_outputs: 0,
             has_child: false,
             spends: Vec::new(),
