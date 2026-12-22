@@ -47,6 +47,8 @@ struct Answer {
     status: &'static str,
     /// The status in the reply's headers, with no trailers.
     in_headers: bool,
+    /// With `in_headers`, trailers that carry no status.
+    stray_trailers: bool,
 }
 
 impl Answer {
@@ -55,6 +57,7 @@ impl Answer {
             messages,
             status: "0",
             in_headers: false,
+            stray_trailers: false,
         }
     }
 
@@ -63,6 +66,7 @@ impl Answer {
             messages: Vec::new(),
             status,
             in_headers: false,
+            stray_trailers: false,
         }
     }
 
@@ -72,6 +76,7 @@ impl Answer {
             messages,
             status: "",
             in_headers: false,
+            stray_trailers: false,
         }
     }
 
@@ -81,6 +86,7 @@ impl Answer {
             messages,
             status: "0",
             in_headers: true,
+            stray_trailers: false,
         }
     }
 }
@@ -132,11 +138,20 @@ fn framed(messages: &[Vec<u8>]) -> Vec<u8> {
 
 fn grpc_reply(answer: &Answer) -> Response<BoxBody<Bytes, Infallible>> {
     if answer.in_headers {
+        let body = Full::new(Bytes::from(framed(&answer.messages)));
+        let body = if answer.stray_trailers {
+            let mut trailers = HeaderMap::new();
+            trailers.insert("x-stray", "1".parse().unwrap());
+            body.with_trailers(async move { Some(Ok(trailers)) })
+                .boxed()
+        } else {
+            body.boxed()
+        };
         return Response::builder()
             .status(200)
             .header("content-type", "application/grpc")
             .header("grpc-status", answer.status)
-            .body(Full::new(Bytes::from(framed(&answer.messages))).boxed())
+            .body(body)
             .unwrap();
     }
     let mut trailers = HeaderMap::new();
@@ -447,9 +462,19 @@ async fn the_query_paths_are_closed_with_the_clearnet_hop() {
 }
 
 #[tokio::test]
-async fn a_stream_with_its_status_only_in_the_headers_needs_an_empty_body() {
+async fn a_stream_with_its_status_only_in_the_headers_needs_no_body_and_no_trailers() {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let indexer = spawn_indexer(Answer::status_in_headers(vec![raw_tx(1, 7)]), seen.clone()).await;
+    let hub = spawn_hub(vec![indexer], true).await;
+    let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
+    assert_eq!(reply.status, StatusCode::BAD_GATEWAY);
+
+    // No body, but trailers without a status: not a trailers-only reply.
+    let answer = Answer {
+        stray_trailers: true,
+        ..Answer::status_in_headers(Vec::new())
+    };
+    let indexer = spawn_indexer(answer, seen.clone()).await;
     let hub = spawn_hub(vec![indexer], true).await;
     let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
     assert_eq!(reply.status, StatusCode::BAD_GATEWAY);

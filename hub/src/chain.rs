@@ -919,8 +919,9 @@ where
         .and_then(|value| value.to_str().ok())
         .map(|value| value.to_owned());
     // A stream must end with its status. A status in the headers stands for it
-    // only on a trailers-only reply, which carries no body.
-    if require_status && trailer_status.is_none() && !(body.is_empty() && header_status.is_some()) {
+    // only on a trailers-only reply, which carries no body and no trailers.
+    let trailers_only = body.is_empty() && trailers.is_none();
+    if require_status && trailer_status.is_none() && !(trailers_only && header_status.is_some()) {
         return Err("a streaming reply ended without a grpc-status".into());
     }
     let status = trailer_status.or(header_status);
