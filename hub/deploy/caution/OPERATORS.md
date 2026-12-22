@@ -60,6 +60,16 @@ is a single-hub procedure, and failover is the wrong design.
   those prefixes are absent. An empty 200, and a pool the indexer rejected,
   are not read again outside the 10-block reorg window, so an indexer that
   starts returning Ironwood later does not fill those heights in.
+- **Counts each flush on chain.** From 22 blocks after a flush, once enough
+  views have read those blocks, the hub logs one line for the flush. The line
+  is `flush confirmed` with `confirmed` and `blocks`, or an error with
+  `unconfirmed` when some proven entries were not seen mined. A view that
+  abstains for Ironwood is used for each entry that has an Orchard or Sapling
+  nullifier. An entry with Ironwood nullifiers only needs two views that read
+  Ironwood, or the single view with one indexer. The hub waits for them up to
+  44 blocks after the flush. Then such entries are counted in the line as
+  `unknown`, at warn when `unconfirmed` is 0. A flush whose blocks too few
+  views have read by then is logged at warn with `entries` only.
 - **Carries the pinned Sapling nullifiers.** A Sapling proof from any year
   still verifies, so the hub needs the Sapling history. The binary carries the
   mainnet and testnet Sapling nullifiers from Sapling activation up to NU6.3.
