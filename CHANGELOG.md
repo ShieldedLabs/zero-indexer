@@ -8,6 +8,26 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Added
+
+- The hub logs, 22 blocks or more after each flush, how many of its proven
+  entries were mined and in how many blocks, and logs an error when some were
+  not. It waits until enough indexer views have read those 22 blocks, and logs
+  the result as unknown if they have not by 44. A view that abstains for
+  Ironwood is used for each entry that has an Orchard or Sapling nullifier. An
+  entry with Ironwood nullifiers only is counted as `unknown` at 44 when too
+  few views have read Ironwood.
+- With a hub, the shim sends `GetTaddressTxids`, `GetTaddressTransactions`,
+  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+  `GetAddressUtxosStream` to the hub, and the operator's indexer no longer
+  gets them. A wallet checks each TEX address it paid within about a day, and
+  that check had tied the wallet to the TEX payment's first leg. The hub
+  answers from its indexer at `POST /query/<method>`, behind
+  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight. A Nym shim answers the
+  six `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a
+  shim of this release in front of an older hub answers the six
+  `UNAVAILABLE`.
+
 ### Changed
 
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
@@ -28,19 +48,6 @@ changelog under `zero-indexer`.
 - The shim's `/nym-status` gains `diversion_transport`: `"clearnet"`
   (`--hub`), `"nym"` (`--hub-nym`) or `null` (forward-only). It is
   configuration, set once at startup.
-
-### Added
-
-- With a hub, the shim sends `GetTaddressTxids`, `GetTaddressTransactions`,
-  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
-  `GetAddressUtxosStream` to the hub, and the operator's indexer no longer
-  gets them. A wallet checks each TEX address it paid within about a day, and
-  that check had tied the wallet to the TEX payment's first leg. The hub
-  answers from its indexer at `POST /query/<method>`, behind
-  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight. A Nym shim answers the
-  six `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a
-  shim of this release in front of an older hub answers the six
-  `UNAVAILABLE`.
 
 ### Fixed
 
