@@ -554,14 +554,14 @@ impl Inner {
             .is_some_and(|held| held.flight == flight)
     }
 
-    /// Whether `entry` has the bytes, bundle keys and nullifiers it was
-    /// admitted with, by its key and its flight record. The other fields are
-    /// not compared. Only this crate can change them.
+    /// Whether `entry` has the bundle keys and nullifiers of its flight
+    /// record, which [`Self::insert`] indexes. The other fields are not
+    /// compared. Only this crate can change them, and a hash of the bytes
+    /// here would run under the queue lock.
     fn is_as_flown(&self, entry: &Entry) -> bool {
-        payload_hash(&entry.tx_bytes) == entry.key
-            && self.in_flight.get(&entry.key).is_some_and(|held| {
-                held.bundle_keys == entry.bundle_keys && held.nullifiers == entry.nullifiers
-            })
+        self.in_flight.get(&entry.key).is_some_and(|held| {
+            held.bundle_keys == entry.bundle_keys && held.nullifiers == entry.nullifiers
+        })
     }
 
     /// The locked body of [`FlightGuard`]'s drop: forget the records of
@@ -1591,8 +1591,8 @@ impl FlightGuard<'_> {
     ///
     /// Only this flight's batch comes back. Any other entry, such as one from
     /// [`Queue::drain_shuffled`] or another flight's batch, is dropped. So is
-    /// an entry whose bytes, bundle keys or nullifiers are not those the
-    /// flight took. [`Requeued::dropped_foreign`] counts both.
+    /// an entry whose bundle keys or nullifiers are not those the flight
+    /// took. [`Requeued::dropped_foreign`] counts both.
     ///
     /// The byte budget and the lane counts are charged again, and stay within
     /// their caps: admission during the flight charged the batch (see
@@ -2541,9 +2541,8 @@ mod tests {
         // set; the keyless one has no bundle keys or nullifiers of its own. A
         // record whose notes a burn released refuses them too.
         type Alter = fn(&mut Entry);
-        let alterations: [(&str, Alter); 4] = [
+        let alterations: [(&str, Alter); 3] = [
             ("nothing", |_| {}),
-            ("bytes", |entry| entry.tx_bytes[0] ^= 1),
             ("bundle keys", |entry| entry.bundle_keys.push([0xEE; 32])),
             ("nullifiers", |entry| entry.nullifiers.push([0xEE; 32])),
         ];
@@ -3786,12 +3785,12 @@ mod tests {
 /// requeues and further flushes fall anywhere in a flight; a flush during a
 /// flight takes nothing. A requeue offers any entries outside the queue:
 /// drained or flown, from the open flight or an earlier one, and only the
-/// open flight's come back, through its own guard. A requeue may alter the
-/// bytes, a bundle key or a nullifier of what it offers, and an altered entry
-/// does not come back. The requeue counts every entry that either rule drops.
-/// After every operation,
-/// [`Inner::well_formed`] holds. On every candidate, the screen answers as a
-/// scan of the entries, the flight and the burns says it must.
+/// open flight's come back, through its own guard. A requeue may alter a
+/// bundle key or a nullifier of what it offers, and an altered entry does not
+/// come back. The requeue counts every entry that either rule drops. After
+/// every operation, [`Inner::well_formed`] holds. On every candidate, the
+/// screen answers as a scan of the entries, the flight and the burns says it
+/// must.
 /// `PROPTEST_CASES` overrides the case count.
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -3965,7 +3964,6 @@ mod state_machine {
     /// key or nullifier the entry has is removed, and one it lacks is added.
     #[derive(Clone, Copy, Debug)]
     enum Alter {
-        Bytes,
         BundleKey(usize),
         Nullifier(usize),
     }
@@ -3981,7 +3979,6 @@ mod state_machine {
                 }
             }
             match self {
-                Self::Bytes => entry.tx_bytes[0] ^= 0x80,
                 Self::BundleKey(b) => toggle(&mut entry.bundle_keys, bundle_key(b)),
                 Self::Nullifier(n) => toggle(&mut entry.nullifiers, nullifier(n)),
             }
@@ -4032,7 +4029,6 @@ mod state_machine {
             (0..BUNDLE_KEYS).prop_map(bundle_key),
         ];
         let alter = prop_oneof![
-            Just(Alter::Bytes),
             (0..BUNDLE_KEYS).prop_map(Alter::BundleKey),
             (0..NULLIFIERS).prop_map(Alter::Nullifier),
         ];
