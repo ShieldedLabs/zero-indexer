@@ -75,6 +75,7 @@ tar -xpf "$STAGE/shim.tar" -C "$DEST"
 # Keep it in the reproduce workflow's `paths:` filter alongside the crate itself.
 # The two webpki-roots copies are [patch.crates-io] targets under the same rule.
 git -C "$ZERO_ROOT" archive HEAD -o "$STAGE/vendor.tar" \
+	vendor/nym-sphinx-chunking \
 	vendor/nym-upgrade-mode-check \
 	vendor/webpki-roots-0.24.0 \
 	vendor/webpki-roots-0.25.4

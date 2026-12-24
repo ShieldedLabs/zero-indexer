@@ -93,7 +93,8 @@ async fn main() -> Result<(), BoxError> {
     );
     let queue = Arc::new(
         Queue::watching(revealed.clone())
-            .closing_sapling_from(queue::nu8_activation(config.network)),
+            .closing_sapling_from(queue::nu8_activation(config.network))
+            .judging_branch_on(queue::branch_network(config.network)),
     );
     queue.set_schedule(params.flush_budget, params.hold_span());
     let tip = Arc::new(TipTracker::new(guard));

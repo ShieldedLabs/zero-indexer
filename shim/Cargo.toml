@@ -151,6 +151,9 @@ zebra-chain = { version = "=20.0.0", features = ["proptest-impl"] }
 # The bundle and amount types those helpers take. Already in the tree through
 # zebra-chain.
 orchard = "=0.17.0"
+# The fragment reconstructor nym-sdk receives with, for tests/nym_fragments.rs.
+# The [patch] below binds it to vendor/nym-sphinx-chunking in every test build.
+nym-sphinx-chunking = { git = "https://github.com/nymtech/nym", tag = "nym-binaries-v2026.15-bydgoszcz" }
 zcash_protocol = "=0.12.0"
 hex = "0.4"
 # Encodes and decodes grpc-web-text bodies in tests/grpc_web.rs. Already in the
@@ -194,6 +197,9 @@ anyhow = "1"
 # mixnet-driver feature resolves it.
 [patch."https://github.com/nymtech/nym"]
 nym-upgrade-mode-check = { path = "../vendor/nym-upgrade-mode-check" }
+# Caps the SDK's incomplete fragment sets; see
+# vendor/nym-sphinx-chunking/Cargo.toml.
+nym-sphinx-chunking = { path = "../vendor/nym-sphinx-chunking" }
 
 # nym-sdk's tungstenite 0.20 stack pins webpki-roots 0.24 and 0.25, which still
 # trust the two roots behind the compromised eMudhra intermediates. These copies

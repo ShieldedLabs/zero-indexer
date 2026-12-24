@@ -33,7 +33,7 @@ async fn a_full_batch_leaves_headroom_in_zinders_receive_pool() {
     let chain = ChainClient::new(vec![addr], None).unwrap();
 
     let txs: Vec<Vec<u8>> = (0..TRANSPARENT_LANE_ENTRIES)
-        .map(|i| vec![u8::try_from(i).unwrap(); 64])
+        .map(|i| i.to_le_bytes().repeat(8))
         .collect();
     let outcomes = chain.broadcast_batch(&txs).await;
 

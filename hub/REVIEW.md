@@ -115,8 +115,8 @@ changes are in `src/admission.rs` and `src/queue.rs`:
 - The anchor, the nullifiers and each other check that needs chain state stay
   with the node. Thus a proof against the sender's own tree verifies here. It
   still costs the sender a proof, and that is the purpose.
-- The entry cap has three lanes, by the cost to forge an entry: proven (896),
-  transparent-only (112) and unverified (16). The unverified lane holds
+- The entry cap has three lanes, by the cost to forge an entry: proven (448),
+  transparent-only (560) and unverified (16). The unverified lane holds
   unparseable bytes, an unknown circuit era and a class that no honest shim
   sends.
 
@@ -170,8 +170,10 @@ operator-controlled parser in the enclave.
 **Status.** Implemented in a different shape. The hub has no `Confirmed`
 message. The shim holds no state and sends every `GetTransaction` to the hub.
 The hub answers from its queue (found, height 0, no body) or from its own
-indexers (`Hub::lookup` in `src/server.rs`). The shim passes other queries,
-for example `GetTaddressTxids`, to the operator. `THREAT-MODEL.md` lists that
+indexers (`Hub::lookup` in `src/server.rs`). The shim also sends the six
+transparent-address methods to the hub, which answers them from its indexers
+(`address_query` in `src/server.rs`). The shim passes other queries, for
+example `GetMempoolTx`, to the operator. `THREAT-MODEL.md` lists that
 exposure.
 
 ### 8. Rewrite tip acquisition: query all nodes concurrently and take the MAX of the successes; enforce monotonicity with a small reorg allowance; record `last_advance` wall-clock. Declare the tip stale only when no node has advanced for 15 minutes. On a stale tip, stop admitting (typed `Unavailable`, wired into the shim's failover predicate) and keep the cadence running off a free-running wall-clock clock at 75 s/block from the last known good height. Never flush early because the tip is stale.

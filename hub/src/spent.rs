@@ -60,6 +60,7 @@ use zebra_chain::parameters::constants::activation_heights;
 use crate::batcher::TipTracker;
 use crate::chain::{ChainClient, HeightNullifiers};
 use crate::config::Network;
+use crate::queue::Watched;
 use zero_indexer_proto::service::PoolType;
 
 /// How often the set catches up with the tip. A block every 25 s since NU7,
@@ -71,6 +72,11 @@ pub const SYNC_INTERVAL: Duration = Duration::from_secs(30);
 /// tip may run above the tracked tip, and how far a view may lag it and still
 /// count as current.
 pub const RESYNC_DEPTH: u32 = crate::batcher::REORG_ALLOWANCE;
+
+/// How far below its tip a view keeps each block's height, so that
+/// [`ChainNullifiers::mined_at`] can say which block mined a flushed entry: the
+/// latest it is asked, plus [`RESYNC_DEPTH`] for a view ahead of the tip.
+const HEIGHT_DEPTH: u32 = crate::queue::CONFIRM_DEADLINE_BLOCKS + RESYNC_DEPTH;
 
 /// How often an indexer's task looks for the tracked tip before its first read.
 const FIRST_TIP_POLL: Duration = Duration::from_secs(1);
@@ -104,6 +110,17 @@ pub const SYNC_CHUNK_BLOCKS: u32 = 5000;
 /// `min(2, configured endpoints)` views are not full and current. The hub logs
 /// a full view at error, once. A full view clears when a reorg retreats it.
 pub const MAX_NULLIFIERS_PER_INDEXER: usize = 1 << 22;
+
+/// What the views show for one flushed entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// Mined, at this height if a view still keeps it.
+    Mined(Option<u32>),
+    /// The views that vote on its prefixes do not all hold one of them.
+    Absent,
+    /// It has Ironwood prefixes only, and too few voting views read Ironwood.
+    Unknown,
+}
 
 /// A nullifier as a view holds it: its first 16 bytes. Half the memory of the
 /// full 32. A false match needs every indexer to report a chain nullifier that
@@ -282,6 +299,16 @@ impl View {
         self.live.nullifiers.contains(nullifier)
     }
 
+    /// The kept height whose block holds `nullifier`, in either set.
+    fn height_of(&self, nullifier: Held) -> Option<u32> {
+        self.by_height
+            .iter()
+            .find(|(_, block)| {
+                block.shielded.contains(&nullifier) || block.ironwood.contains(&nullifier)
+            })
+            .map(|(height, _)| *height)
+    }
+
     /// Whether the view holds `nullifier` in the Ironwood set.
     fn holds_ironwood(&self, nullifier: &Held) -> bool {
         self.live.ironwood.contains(nullifier)
@@ -341,7 +368,7 @@ impl View {
         // A later read starts no lower than `end - RESYNC_DEPTH + 1`.
         self.by_height = self
             .by_height
-            .split_off(&end.saturating_sub(RESYNC_DEPTH).saturating_add(1));
+            .split_off(&end.saturating_sub(HEIGHT_DEPTH).saturating_add(1));
         self.full() && !was_full
     }
 }
@@ -481,6 +508,74 @@ impl ChainNullifiers {
         }
     }
 
+    /// What the views show for each of `entries`. The quorum is that of
+    /// [`Self::any_revealed`] and [`Self::any_ironwood_revealed`]: one prefix
+    /// that every voting view holds. A view votes only if it is current at
+    /// `tip` and has read through `through`, since its missing a prefix is
+    /// read as the chain missing it. A view blind to Ironwood votes on the
+    /// Orchard and Sapling prefixes and abstains for the Ironwood ones. `None`
+    /// when too few views can vote. Otherwise one item per entry.
+    pub(crate) fn mined_at(
+        &self,
+        entries: &[Watched],
+        through: u32,
+        tip: u32,
+    ) -> Option<Vec<Seen>> {
+        if self.views.is_empty() {
+            return None;
+        }
+        let views = self.locked();
+        let required = voters_required(views.len());
+        let voting: Vec<&View> = views
+            .iter()
+            .map(|view| &**view)
+            .filter(|view| view.is_current(tip) && view.live.to.is_some_and(|read| read >= through))
+            .collect();
+        if voting.len() < required {
+            return None;
+        }
+        let sighted: Vec<&View> = voting
+            .iter()
+            .copied()
+            .filter(|view| !view.ironwood_blind)
+            .collect();
+        let ironwood_judged = sighted.len() >= required;
+        Some(
+            entries
+                .iter()
+                .map(|entry| {
+                    let shielded = entry
+                        .shielded
+                        .iter()
+                        .copied()
+                        .map(Held::from_le_bytes)
+                        .find(|p| voting.iter().all(|view| view.holds(p)));
+                    if let Some(p) = shielded {
+                        return Seen::Mined(voting.iter().find_map(|view| view.height_of(p)));
+                    }
+                    if !ironwood_judged {
+                        // A mined entry shows every nullifier it has, so it is
+                        // judged by an Orchard or Sapling prefix alone.
+                        return if entry.shielded.is_empty() {
+                            Seen::Unknown
+                        } else {
+                            Seen::Absent
+                        };
+                    }
+                    entry
+                        .ironwood
+                        .iter()
+                        .copied()
+                        .map(Held::from_le_bytes)
+                        .find(|p| sighted.iter().all(|view| view.holds_ironwood(p)))
+                        .map_or(Seen::Absent, |p| {
+                            Seen::Mined(sighted.iter().find_map(|view| view.height_of(p)))
+                        })
+                })
+                .collect(),
+        )
+    }
+
     /// How many views are current at `tip`: within [`RESYNC_DEPTH`] of it,
     /// last read successfully, and not full.
     fn current(&self, tip: u32) -> usize {
@@ -584,7 +679,7 @@ impl ChainNullifiers {
     /// Blind one view to Ironwood. Tests use this; a live view is blinded only
     /// by [`Self::record_blind`].
     #[cfg(test)]
-    fn set_ironwood_blind(&self, endpoint: usize) {
+    pub(crate) fn set_ironwood_blind(&self, endpoint: usize) {
         if let Some(mut view) = self.view(endpoint) {
             view.ironwood_blind = true;
         }

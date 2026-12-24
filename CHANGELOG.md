@@ -8,8 +8,45 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Added
+
+- The hub logs, 22 blocks or more after each flush, how many of its proven
+  entries were mined and in how many blocks, and logs an error when some were
+  not. It waits until enough indexer views have read those 22 blocks, and logs
+  the result as unknown if they have not by 44. A view that abstains for
+  Ironwood is used for each entry that has an Orchard or Sapling nullifier. An
+  entry with Ironwood nullifiers only is counted as `unknown` at 44 when too
+  few views have read Ironwood.
+- With a hub, the shim sends `GetTaddressTxids`, `GetTaddressTransactions`,
+  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+  `GetAddressUtxosStream` to the hub, and the operator's indexer no longer
+  gets them. A wallet checks each TEX address it paid within about a day, and
+  that check had tied the wallet to the TEX payment's first leg. The hub
+  answers from its indexer at `POST /query/<method>`, behind
+  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight and 64 MiB of replies
+  waiting to be sent. A shim sends at most 4 at once and holds at most 64 MiB
+  of replies, apart from its request-body budget. A query past either limit
+  waits for a slot, up to 5 s in the shim and 3 s in the hub, and is then
+  answered `UNAVAILABLE`. A Nym shim answers the six
+  `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
+  this release in front of an older hub answers the six `UNAVAILABLE`.
+- Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose
+  history passes 4 MiB gets `RESOURCE_EXHAUSTED` on every history query that
+  covers it (`GetTaddressTxids`, `GetTaddressTransactions`, and the UTXO
+  queries once its UTXOs pass 4 MiB), and dust payments from anyone can push
+  an address there.
+
 ### Changed
 
+- The hub's transparent lane holds 560 entries, up from 112, and the proven
+  lane 448, down from 896. The total stays 1024 entries and 64 MiB. On mainnet,
+  13 of the 128 windows of 60 blocks from 3,701,100 had more than 112
+  transparent-only spends, with a maximum of 282, so with every wallet behind a
+  shim the hub would have refused about 740 of 8,677 (#116). A burst of free
+  junk can now hold 560 entries. Against a hung indexer, a flush of full free
+  lanes takes about 240 s, up from about 60 s. With a full proven flush budget
+  as well it takes about 420 s, up from about 240 s, and past about 300 s the
+  hub refuses submissions as `tip_stale` until the flush ends.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.
@@ -40,6 +77,20 @@ changelog under `zero-indexer`.
   output it spends) at the first flush. It was retried for up to
   `MAX_REQUEUE_ATTEMPTS` flushes, since no rejection pattern matched Zebra's
   wording.
+- The shim links the patched `nym-sphinx-chunking` in `vendor/` that the hub
+  links. It drops a linked fragment, one from a set larger than 64, or one
+  whose payload exceeds a regular sphinx packet, and holds at most 1024
+  incomplete sets. The largest frame a hub sends fits in one such set.
+- The hub refuses at admission a transaction whose consensus branch id is not
+  the one the block after its flush uses, with reason `rejected`. A wallet that
+  did not know NU8 signed for an earlier branch. The hub admitted the
+  transaction, so the shim told the wallet it was sent. Zebra then refused the
+  transaction at each flush ("transaction uses an incorrect consensus branch
+  id"), and the hub requeued it until it expired. The wallet never saw the
+  error. Over HTTP the shim now returns the refusal to the wallet. Over the
+  mixnet the shim answers success when it dispatches, so a wallet there still
+  sees no error, and the hub drops the transaction instead of holding it. On
+  regtest the node alone judges the branch.
 
 ## v0.3.0 - 2026-12-15
 

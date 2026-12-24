@@ -1,5 +1,5 @@
 # nym-sphinx-chunking from nym 451c2aa (tag nym-binaries-v2026.15-bydgoszcz),
-# substituted via [patch] in hub/Cargo.toml. Why it exists: upstream keeps
+# patched into hub/Cargo.toml and shim/Cargo.toml. Why it exists: upstream keeps
 # every incomplete fragment set for 30 minutes with no count or byte cap, and
 # the sender chooses the set id, the total and the position. Anyone who has
 # the hub's Nym address could hold enclave memory at a low packet rate. This
