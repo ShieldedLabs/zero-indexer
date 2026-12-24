@@ -111,19 +111,30 @@ const _: () = assert!(MAX_TX_BYTES == zero_indexer_wire::FRAME_BYTES);
 pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 
 /// The entry cap's share for transactions whose proofs verified. Junk here
-/// costs its sender about 2.6 core-seconds per entry, so this lane gets most of
-/// the cap. Honest migrations run about 15 per window network-wide.
-pub const PROVEN_LANE_ENTRIES: usize = 896;
+/// costs its sender about 2.6 core-seconds per entry. Honest migrations run
+/// about 15 per window network-wide.
+///
+/// One window's [`PROVEN_FLUSH_BUDGET`] fills before this cap. Legs put back
+/// without their parents cost nothing and add to the count.
+pub const PROVEN_LANE_ENTRIES: usize = 448;
+
+const _: () = assert!(
+    PROVEN_LANE_ENTRIES >= 2 * PROVEN_FLUSH_BUDGET as usize,
+    "the proven lane must hold a full flush budget of one-unit proofs, each with its leg"
+);
 
 /// The share for transparent-only spends that no held parent vouches for:
 /// Ironwood-funded TEX payments and ordinary transparent sends, which the shim
 /// diverts and which carry nothing to verify. Free to fill, so a flood here
 /// shuts this lane alone.
 ///
+/// About twice the busiest 60-block window measured on mainnet: 282 such
+/// spends, heights 3,701,100 to 3,710,859.
+///
 /// Accepted: one burst of entries that the nodes do not judge can hold a free
 /// lane for `MAX_REQUEUE_ATTEMPTS + 1` flushes, because the batch in flight
 /// counts against the cap. `OPERATORS.md` gives the time.
-pub const TRANSPARENT_LANE_ENTRIES: usize = 112;
+pub const TRANSPARENT_LANE_ENTRIES: usize = 560;
 
 /// The share for what the hub cannot price: unparseable bytes (REVIEW #5), a
 /// circuit era this build has no key for, a class no honest shim sends. Honest
@@ -4054,6 +4065,23 @@ mod tests {
         flight.requeue(batch, 100, N, MARGIN);
         drop(flight);
         assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
+    }
+
+    /// Mainnet's busiest 60-block window from 3,701,100 to 3,710,859.
+    #[test]
+    fn the_busiest_measured_window_fits_the_transparent_lane() {
+        const BUSIEST_WINDOW: u64 = 282;
+        let q = Queue::new();
+        for value in 0..BUSIEST_WINDOW {
+            assert!(
+                admitted(q.admit(&second_leg(V6_ORCHARD_ONLY, value), 100, N, MARGIN)),
+                "spend {value} of {BUSIEST_WINDOW}"
+            );
+        }
+        assert_eq!(
+            q.lock().lanes[lane_index(Lane::Transparent)],
+            BUSIEST_WINDOW as usize
+        );
     }
 
     /// Free junk admitted while a batch is out, and the batch put back, stay

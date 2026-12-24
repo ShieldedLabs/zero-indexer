@@ -20,6 +20,13 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- The hub's transparent lane holds 560 entries, up from 112, and the proven
+  lane 448, down from 896. The total stays 1024 entries and 64 MiB. On mainnet,
+  13 of the 128 windows of 60 blocks from 3,701,100 had more than 112
+  transparent-only spends, with a maximum of 282, so with every wallet behind a
+  shim the hub would have refused about 740 of 8,677 (#116). A burst of free
+  junk can now hold 560 entries. Against a hung indexer, a flush of full free
+  lanes takes about 240 s, up from about 60 s.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.

@@ -33,8 +33,8 @@ is a single-hub procedure, and failover is the wrong design.
   clearnet mode at `POST /`. It drops a Nym message that has no anonymous reply
   path, because it cannot reply to it.
 - **Queues** them in RAM. A byte budget of 64 MiB bounds the enclave's memory.
-  The queue also holds at most 1024 entries, in three lanes: 896 for
-  transactions whose proofs verified, 112 for transparent-only spends, and 16
+  The queue also holds at most 1024 entries, in three lanes: 448 for
+  transactions whose proofs verified, 560 for transparent-only spends, and 16
   for transactions that the hub cannot verify.
 - **Holds one verified entry per note.** The hub refuses a second verified
   candidate that spends a note that a verified entry holds. The first entry
@@ -440,7 +440,7 @@ first two doors take any bytes. A shim sends only bytes that it can parse. The
 queue holds 64 MiB or 1024 entries
 (`MAX_QUEUE_ENTRIES`), in three lanes:
 
-- **Proven** (896 entries): Orchard and Sapling transactions with no
+- **Proven** (448 entries): Orchard and Sapling transactions with no
   transparent inputs, whose proofs and signatures verify. A transaction whose
   only shielded bundle is Sapling must have one or more Sapling spends. Honest
   migrations go here. Each junk entry costs a real proof, about 2.6
@@ -448,7 +448,7 @@ queue holds 64 MiB or 1024 entries
   with a total cost of 216 units close the lane for one window. The hub refuses
   a copy of a transaction that every current view reports mined, and a proof
   that it already published to a verdict.
-- **Transparent** (112 entries): transparent-only spends, for example a TEX
+- **Transparent** (560 entries): transparent-only spends, for example a TEX
   payment's second leg whose parent the queue does not hold. Free to fill.
 - **Unverified** (16 entries), free to fill. It takes:
   - unparseable bytes, and a circuit era that this build has no key for;
@@ -559,8 +559,7 @@ this exists, keep hub restarts rare.
   - The final flush sends each indexer 24 entries at a time
     (`MAX_PUBLISHES_IN_FLIGHT`), with a 10 s limit for each call. Against a hung
     indexer, it takes up to 10 s per 24 entries: about 430 s at the 1024-entry
-    cap. The flush budget keeps a real flush well below that cap, because each
-    verified transaction uses one or more of the 216 units.
+    cap. Full free lanes alone, 576 entries, take about 240 s.
 
   Thus the worst case at the cap is about 1,010 s, nearly 17 minutes, and a
   15-minute grace period is too short for it. Slow blocks make the holdoff
