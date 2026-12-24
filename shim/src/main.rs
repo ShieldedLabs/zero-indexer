@@ -164,9 +164,9 @@ async fn main() -> Result<(), BoxError> {
             // So /nym-status says diversion is on, over clearnet. Set only once
             // the hub client is built, after any startup error above.
             mixnet_status.set_clearnet_diversion();
-            Some(Arc::new(Diversion {
-                hub: HubClient::new(hub_addr, hub_tls).into(),
-            }))
+            Some(Arc::new(Diversion::new(
+                HubClient::new(hub_addr, hub_tls).into(),
+            )))
         }
         HubSelection::Nym(addresses) => nym_diversion(&config, addresses, &mixnet_status)?,
         HubSelection::ForwardOnly => {
@@ -344,7 +344,7 @@ fn nym_diversion(
         "diversion ENABLED over the Nym mixnet: Orchard-touching sends and all GetTransaction \
          go to the hub, not the operator"
     );
-    Ok(Some(Arc::new(Diversion { hub: transport })))
+    Ok(Some(Arc::new(Diversion::new(transport))))
 }
 
 /// Without the driver compiled in, `--hub-nym` cannot be honoured, and the only

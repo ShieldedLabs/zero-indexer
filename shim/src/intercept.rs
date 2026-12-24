@@ -1,4 +1,5 @@
-//! The two intercepted methods: `SendTransaction` and `GetTransaction`.
+//! The intercepted methods: `SendTransaction`, `GetTransaction` and the six
+//! transparent-address methods.
 //!
 //! **`SendTransaction`** is buffered, the 5-byte gRPC length prefix stripped, the
 //! `RawTransaction` decoded, and its `data` field handed to [`crate::classify`].
@@ -14,6 +15,13 @@
 //! record of what it diverted, so it cannot tell a migration's txid from any
 //! other; routing every `GetTransaction` to the hub is what keeps a migration's
 //! follow-up query off the operator's indexer. With no hub it passes through.
+//!
+//! **The transparent-address methods** ([`AddressMethod`]), when a hub is
+//! configured, are answered by the hub's indexer, for the same reason: the shim
+//! cannot tell a migration's address from any other. A wallet checks each TEX
+//! address it paid within about a day, and that check, sent to the operator,
+//! ties the wallet to the TEX payment's first leg. With no hub they pass
+//! through.
 //!
 //! Fail-safe for privacy binds at every layer above the classifier. A
 //! `SendTransaction` the shim cannot read cleanly is treated as a migration and
@@ -34,18 +42,22 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use prost::Message;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use zero_indexer_proto::service::{RawTransaction, SendResponse, TxFilter};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
+use zero_indexer_proto::service::{
+    Address, AddressList, Balance, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, RawTransaction, SendResponse, TransparentAddressBlockFilter,
+    TxFilter,
+};
 
 use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
-use crate::hub::{HubTransport, Lookup, Submit};
+use crate::hub::{HubTransport, Lookup, QueryReply, Submit};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
     GRPC_DEADLINE_EXCEEDED, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_RESOURCE_EXHAUSTED,
@@ -64,7 +76,74 @@ use crate::BoxError;
 /// `GetTransaction` goes to the hub regardless.
 pub struct Diversion {
     pub hub: HubTransport,
+    /// A slot is held from the hub call until the reply is charged to
+    /// `replies`.
+    address_queries: QuerySlots,
+    /// [`REPLY_BUDGET_BYTES`], for the hub's address-query replies.
+    replies: BodyBudget,
 }
+
+impl Diversion {
+    pub fn new(hub: HubTransport) -> Self {
+        Self::with_reply_budget(hub, BodyBudget::with_bytes(REPLY_BUDGET_BYTES))
+    }
+
+    fn with_reply_budget(hub: HubTransport, replies: BodyBudget) -> Self {
+        Self {
+            hub,
+            address_queries: QuerySlots::new(),
+            replies,
+        }
+    }
+}
+
+/// How many address queries may be at the hub at once. A reply is buffered
+/// whole, up to 4 MiB, before it is charged to [`REPLY_BUDGET_BYTES`], so this
+/// bounds the buffers outside it. Half the hub's 8, so that one shim cannot
+/// hold every query slot of a hub that serves several.
+const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 4;
+
+/// How many address queries may wait for one of those slots. Wallets sync when
+/// a block arrives, so queries come in bursts, and one refused query ends a
+/// wallet's sync. At 0.3 s a query, four slots clear 64 in about
+/// [`QUERY_SLOT_WAIT`], so a longer line would only time out. Each one holds a
+/// request of at most [`MAX_ADDRESS_QUERY_BYTES`].
+const MAX_ADDRESS_QUERIES_WAITING: usize = 64;
+
+/// How long an address query waits for a slot before it is refused.
+const QUERY_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The address-query slots, and the bounded line for them.
+struct QuerySlots {
+    in_flight: Semaphore,
+    waiting: Semaphore,
+}
+
+impl QuerySlots {
+    fn new() -> Self {
+        Self {
+            in_flight: Semaphore::new(MAX_ADDRESS_QUERIES_IN_FLIGHT),
+            waiting: Semaphore::new(MAX_ADDRESS_QUERIES_WAITING),
+        }
+    }
+
+    /// A slot, in order of arrival. `None` when the line is full, or when no
+    /// slot came free within [`QUERY_SLOT_WAIT`].
+    async fn take(&self) -> Option<SemaphorePermit<'_>> {
+        let _place = self.waiting.try_acquire().ok()?;
+        tokio::time::timeout(QUERY_SLOT_WAIT, self.in_flight.acquire())
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+/// Bytes of address-query replies the shim holds at once, apart from
+/// [`BODY_BUDGET_BYTES`]. A wallet that does not read a reply keeps its charge
+/// until the response is dropped, so replies on the request budget let slow
+/// readers starve `SendTransaction` bodies. 64 MiB holds 16 maximum-size
+/// replies. A reply over the budget is answered UNAVAILABLE.
+const REPLY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -105,7 +184,7 @@ pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// 30 s. One connection pinned about 800 MiB, and three exceeded the 2048 MB
 /// enclave (external report, @ouicate).
 ///
-/// Every buffered body draws on this one budget as its bytes arrive and returns
+/// Every buffered request body draws on this one budget as its bytes arrive and returns
 /// them when its handler returns. A forwarded body returns them when the
 /// upstream has taken its bytes or ended the stream. A request over the budget
 /// is answered UNAVAILABLE (503 on `/attestation`), which a wallet retries, and
@@ -257,15 +336,7 @@ fn header_list_size(headers: &HeaderMap) -> usize {
 /// [`BUDGET_WARN_INTERVAL_SECS`].
 pub(crate) fn warn_budget_spent() {
     static LAST_WARN: AtomicU64 = AtomicU64::new(0);
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let last = LAST_WARN.load(Ordering::Relaxed);
-    if now.saturating_sub(last) >= BUDGET_WARN_INTERVAL_SECS
-        && LAST_WARN
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-    {
+    if due(&LAST_WARN) {
         tracing::warn!(
             budget_bytes = BODY_BUDGET_BYTES,
             interval_secs = BUDGET_WARN_INTERVAL_SECS,
@@ -273,6 +344,33 @@ pub(crate) fn warn_budget_spent() {
              interval"
         );
     }
+}
+
+/// Warn that the address-reply budget is spent, at most once per
+/// [`BUDGET_WARN_INTERVAL_SECS`].
+fn warn_reply_budget_spent() {
+    static LAST_WARN: AtomicU64 = AtomicU64::new(0);
+    if due(&LAST_WARN) {
+        tracing::warn!(
+            budget_bytes = REPLY_BUDGET_BYTES,
+            interval_secs = BUDGET_WARN_INTERVAL_SECS,
+            "address query refused: the address-reply budget is spent. Logged at most once per \
+             interval"
+        );
+    }
+}
+
+/// Whether a warning last logged at `last` may log again, and if so, record
+/// now as its last time.
+fn due(last: &AtomicU64) -> bool {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    let then = last.load(Ordering::Relaxed);
+    now.saturating_sub(then) >= BUDGET_WARN_INTERVAL_SECS
+        && last
+            .compare_exchange(then, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
 }
 
 /// The answer when the shared body budget is spent. UNAVAILABLE, because a
@@ -596,27 +694,14 @@ pub(crate) async fn get_transaction(
     };
 
     let (parts, body) = req.into_parts();
-    let read = read_body(body, MAX_TX_FILTER_BYTES, &budget);
     // `_charge` holds this request's share of the budget until it returns.
     let Buffered {
         bytes: frame,
         charge: _charge,
         ..
-    } = match tokio::time::timeout(BODY_READ_TIMEOUT, read).await {
-        Ok(Ok(buffered)) => buffered,
-        Ok(Err(ReadFailure::BudgetSpent)) => return Ok(budget_spent()),
-        Ok(Err(_)) => {
-            return Ok(grpc_error(
-                GRPC_CANCELLED,
-                "zero-indexer-shim: GetTransaction body could not be read",
-            ))
-        }
-        Err(_) => {
-            return Ok(grpc_error(
-                GRPC_DEADLINE_EXCEEDED,
-                "zero-indexer-shim: GetTransaction body read timed out",
-            ))
-        }
+    } = match buffer_request(body, MAX_TX_FILTER_BYTES, &budget, "GetTransaction").await {
+        Ok(buffered) => buffered,
+        Err(refusal) => return Ok(*refusal),
     };
 
     let filter = match decode_tx_filter(&parts.headers, &frame) {
@@ -626,7 +711,7 @@ pub(crate) async fn get_transaction(
         Err(reason) => {
             return Ok(grpc_error(
                 GRPC_INVALID_ARGUMENT,
-                &format!("zero-indexer-shim: {reason}"),
+                &format!("zero-indexer-shim: GetTransaction: {reason}"),
             ))
         }
     };
@@ -723,26 +808,294 @@ pub(crate) async fn get_transaction(
     }
 }
 
+/// Buffer a request body of at most `cap` bytes for `method`, or answer with
+/// the refusal for a body that cannot be read.
+async fn buffer_request(
+    body: InboundBody,
+    cap: usize,
+    budget: &BodyBudget,
+    method: &str,
+) -> Result<Buffered, Box<Response<ProxyBody>>> {
+    match tokio::time::timeout(BODY_READ_TIMEOUT, read_body(body, cap, budget)).await {
+        Ok(Ok(buffered)) => Ok(buffered),
+        Ok(Err(ReadFailure::BudgetSpent)) => Err(Box::new(budget_spent())),
+        Ok(Err(_)) => Err(Box::new(grpc_error(
+            GRPC_CANCELLED,
+            &format!("zero-indexer-shim: {method} body could not be read"),
+        ))),
+        Err(_) => Err(Box::new(grpc_error(
+            GRPC_DEADLINE_EXCEEDED,
+            &format!("zero-indexer-shim: {method} body read timed out"),
+        ))),
+    }
+}
+
 /// Unwrap a single gRPC-framed `TxFilter` out of a `GetTransaction` request.
 ///
 /// Strict, like `inspect`: identity encoding only, the 5-byte length prefix must
 /// exactly account for the rest of the body, and the message must decode. A
 /// request that fails any of these is INVALID_ARGUMENT, never forwarded.
 fn decode_tx_filter(headers: &HeaderMap, frame: &[u8]) -> Result<TxFilter, &'static str> {
+    TxFilter::decode(single_message(headers, frame)?).map_err(|_| "could not decode TxFilter")
+}
+
+/// The one message of a unary or server-streaming request body. See
+/// [`for_each_message`].
+fn single_message<'a>(headers: &HeaderMap, body: &'a [u8]) -> Result<&'a [u8], &'static str> {
+    let mut first = None;
+    let count = for_each_message(headers, body, |message| {
+        first.get_or_insert(message);
+        Ok(())
+    })?;
+    match (count, first) {
+        (1, Some(message)) => Ok(message),
+        _ => Err("request is not a single identity-coded frame"),
+    }
+}
+
+/// Hand each message of a gRPC body to `each`, in order, and return how many
+/// there were. Identity encoding only: a `grpc-encoding` other than `identity`
+/// or a frame with its compression flag set is refused, and so is a length
+/// prefix that overruns the body.
+fn for_each_message<'a>(
+    headers: &HeaderMap,
+    mut body: &'a [u8],
+    mut each: impl FnMut(&'a [u8]) -> Result<(), &'static str>,
+) -> Result<usize, &'static str> {
     if let Some(encoding) = headers.get("grpc-encoding") {
         if encoding.as_bytes() != b"identity" {
-            return Err("GetTransaction: a compressed request is not supported");
+            return Err("a compressed request is not supported");
         }
     }
-    if frame.len() < GRPC_PREFIX_LEN || frame[0] != 0 {
-        return Err("GetTransaction: request is not a single identity-coded frame");
+    let mut count = 0;
+    while !body.is_empty() {
+        if body.len() < GRPC_PREFIX_LEN || body[0] != 0 {
+            return Err("request is not a single identity-coded frame");
+        }
+        let declared = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
+        let end = GRPC_PREFIX_LEN
+            .checked_add(declared)
+            .filter(|end| *end <= body.len())
+            .ok_or("request frame length does not match its body")?;
+        each(&body[GRPC_PREFIX_LEN..end])?;
+        count += 1;
+        body = &body[end..];
     }
-    let declared = u32::from_be_bytes([frame[1], frame[2], frame[3], frame[4]]) as usize;
-    if GRPC_PREFIX_LEN.checked_add(declared) != Some(frame.len()) {
-        return Err("GetTransaction: request frame length does not match its body");
+    Ok(count)
+}
+
+/// The six transparent-address methods. With a hub configured, each is
+/// answered by the hub's indexer and never reaches the operator's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressMethod {
+    TaddressTxids,
+    TaddressTransactions,
+    TaddressBalance,
+    TaddressBalanceStream,
+    AddressUtxos,
+    AddressUtxosStream,
+}
+
+/// The gRPC service of every method this shim decodes, as a path prefix.
+const SERVICE_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/";
+
+impl AddressMethod {
+    pub const ALL: [Self; 6] = [
+        Self::TaddressTxids,
+        Self::TaddressTransactions,
+        Self::TaddressBalance,
+        Self::TaddressBalanceStream,
+        Self::AddressUtxos,
+        Self::AddressUtxosStream,
+    ];
+
+    /// The gRPC method name.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::TaddressTxids => "GetTaddressTxids",
+            Self::TaddressTransactions => "GetTaddressTransactions",
+            Self::TaddressBalance => "GetTaddressBalance",
+            Self::TaddressBalanceStream => "GetTaddressBalanceStream",
+            Self::AddressUtxos => "GetAddressUtxos",
+            Self::AddressUtxosStream => "GetAddressUtxosStream",
+        }
     }
-    TxFilter::decode(&frame[GRPC_PREFIX_LEN..])
-        .map_err(|_| "GetTransaction: could not decode TxFilter")
+
+    /// The method whose gRPC path is exactly `path`.
+    pub fn from_path(path: &str) -> Option<Self> {
+        let name = path.strip_prefix(SERVICE_PATH)?;
+        Self::ALL.into_iter().find(|method| method.name() == name)
+    }
+}
+
+/// Cap on a buffered transparent-address request: the hub's own cap. A
+/// wallet's address list is a few dozen addresses of about 36 bytes each.
+const MAX_ADDRESS_QUERY_BYTES: usize = 64 * 1024;
+
+/// Handle a transparent-address method.
+///
+/// With a hub configured, the request is decoded, encoded again, and sent to
+/// the hub, which answers it from its own indexer. The operator's indexer gets
+/// no connection. `GetTaddressBalanceStream` goes to the hub as one
+/// `GetTaddressBalance` for the same addresses, which has the same answer. The
+/// hub's reply messages must decode as the method's reply type, or the shim
+/// fails closed. Forward-only mode (no hub) passes through.
+pub(crate) async fn address_query(
+    req: Request<InboundBody>,
+    pool: Arc<UpstreamPool>,
+    diversion: Option<Arc<Diversion>>,
+    budget: BodyBudget,
+    method: AddressMethod,
+) -> Result<Response<ProxyBody>, BoxError> {
+    let Some(diversion) = diversion else {
+        return pass_through(req, pool).await;
+    };
+    let name = method.name();
+
+    let (parts, body) = req.into_parts();
+    // `_charge` holds this request's share of the budget until it returns.
+    let Buffered {
+        bytes: frame,
+        charge: _charge,
+        ..
+    } = match buffer_request(body, MAX_ADDRESS_QUERY_BYTES, &budget, name).await {
+        Ok(buffered) => buffered,
+        Err(refusal) => return Ok(*refusal),
+    };
+
+    let (hub_method, request) = match hub_request(method, &parts.headers, &frame) {
+        Ok(request) => request,
+        Err(reason) => {
+            return Ok(grpc_error(
+                GRPC_INVALID_ARGUMENT,
+                &format!("zero-indexer-shim: {name}: {reason}"),
+            ))
+        }
+    };
+
+    let Some(_in_flight) = diversion.address_queries.take().await else {
+        return Ok(grpc_error(
+            GRPC_UNAVAILABLE,
+            &format!("zero-indexer-shim: {name}: too many address queries in flight"),
+        ));
+    };
+    match diversion
+        .hub
+        .address_query(hub_method.name(), &request)
+        .await
+    {
+        Ok(QueryReply {
+            status: 0,
+            messages,
+        }) => match check_reply(method, &messages) {
+            Ok(()) => Ok(charged_reply(messages, &diversion.replies)),
+            Err(reason) => {
+                tracing::warn!(
+                    target: "zis::classify",
+                    method = name,
+                    reason,
+                    "the hub's address-query reply does not fit the method; refusing it"
+                );
+                Ok(grpc_error(
+                    GRPC_UNAVAILABLE,
+                    "zero-indexer-shim: the hub's reply could not be used",
+                ))
+            }
+        },
+        Ok(QueryReply { status, .. }) if status <= 16 => Ok(grpc_error(
+            status,
+            &format!(
+                "zero-indexer-shim: {name}: the hub's indexer answered with gRPC status {status}"
+            ),
+        )),
+        Ok(QueryReply { status, .. }) => {
+            tracing::warn!(target: "zis::classify", method = name, status, "the hub answered an address query with an unknown gRPC status; failing closed");
+            Ok(grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: the hub's reply could not be used",
+            ))
+        }
+        Err(err) => {
+            // Fail closed. Never fall back to the operator's indexer.
+            tracing::warn!(target: "zis::classify", method = name, %err, "hub address query failed; failing closed");
+            Ok(grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: hub unreachable",
+            ))
+        }
+    }
+}
+
+/// The method to ask the hub and its request message, encoded from the
+/// decoded request, so that only fields this build knows reach the hub.
+fn hub_request(
+    method: AddressMethod,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> Result<(AddressMethod, Vec<u8>), &'static str> {
+    const UNDECODABLE: &str = "could not decode the request";
+    let request = match method {
+        AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => {
+            TransparentAddressBlockFilter::decode(single_message(headers, body)?)
+                .map_err(|_| UNDECODABLE)?
+                .encode_to_vec()
+        }
+        AddressMethod::TaddressBalance => AddressList::decode(single_message(headers, body)?)
+            .map_err(|_| UNDECODABLE)?
+            .encode_to_vec(),
+        AddressMethod::TaddressBalanceStream => {
+            let mut addresses = Vec::new();
+            for_each_message(headers, body, |message| {
+                let address = Address::decode(message).map_err(|_| UNDECODABLE)?;
+                addresses.push(address.address);
+                Ok(())
+            })?;
+            let list = AddressList { addresses }.encode_to_vec();
+            return Ok((AddressMethod::TaddressBalance, list));
+        }
+        AddressMethod::AddressUtxos | AddressMethod::AddressUtxosStream => {
+            GetAddressUtxosArg::decode(single_message(headers, body)?)
+                .map_err(|_| UNDECODABLE)?
+                .encode_to_vec()
+        }
+    };
+    Ok((method, request))
+}
+
+/// Whether the hub's reply `messages` fit `method`: each decodes as the
+/// method's reply type, and a unary method has exactly one. Each message is
+/// decoded and dropped in turn, so a reply of many small frames holds one.
+fn check_reply(method: AddressMethod, messages: &[u8]) -> Result<(), &'static str> {
+    const NOT_THE_REPLY: &str = "the messages do not decode as the method's reply";
+    let unary = matches!(
+        method,
+        AddressMethod::TaddressBalance
+            | AddressMethod::TaddressBalanceStream
+            | AddressMethod::AddressUtxos
+    );
+    let mut seen = 0;
+    let count = for_each_message(&HeaderMap::new(), messages, |message| {
+        seen += 1;
+        let decodes = match method {
+            AddressMethod::TaddressTxids | AddressMethod::TaddressTransactions => {
+                RawTransaction::decode(message).is_ok()
+            }
+            AddressMethod::TaddressBalance | AddressMethod::TaddressBalanceStream => {
+                Balance::decode(message).is_ok()
+            }
+            AddressMethod::AddressUtxos => GetAddressUtxosReplyList::decode(message).is_ok(),
+            AddressMethod::AddressUtxosStream => GetAddressUtxosReply::decode(message).is_ok(),
+        };
+        if decodes && !(unary && seen > 1) {
+            Ok(())
+        } else {
+            Err(NOT_THE_REPLY)
+        }
+    })?;
+    if unary && count != 1 {
+        return Err(NOT_THE_REPLY);
+    }
+    Ok(())
 }
 
 /// Whether the transaction the hub returned is actually the one that was queried
@@ -798,12 +1151,33 @@ fn grpc_unary(message: &[u8]) -> Response<ProxyBody> {
     framed.push(0);
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
     framed.extend_from_slice(message);
+    grpc_messages(Bytes::from(framed), Charge::default())
+}
 
+/// The hub's address-query reply, charged to `replies` until the response is
+/// dropped, or UNAVAILABLE when that budget is spent. A wallet can hold a
+/// reply unread long after the hub has answered.
+fn charged_reply(messages: Bytes, replies: &BodyBudget) -> Response<ProxyBody> {
+    let mut charge = Charge::default();
+    match charge.add(replies, messages.len()) {
+        Ok(()) => grpc_messages(messages, charge),
+        Err(BudgetSpent) => {
+            warn_reply_budget_spent();
+            grpc_error(
+                GRPC_UNAVAILABLE,
+                "zero-indexer-shim: too many address-query replies held",
+            )
+        }
+    }
+}
+
+/// A gRPC response of messages that are already framed, with a
+/// `grpc-status: 0` trailer. The body holds `charge` until it is dropped.
+fn grpc_messages(framed: Bytes, charge: Charge) -> Response<ProxyBody> {
     let mut trailers = HeaderMap::new();
     trailers.insert("grpc-status", HeaderValue::from_static("0"));
 
-    let body =
-        ReplayBody::new(Bytes::from(framed), Some(trailers), Charge::default()).boxed_unsync();
+    let body = ReplayBody::new(framed, Some(trailers), charge).boxed_unsync();
     let mut resp = Response::new(body);
     resp.headers_mut().insert(
         http::header::CONTENT_TYPE,
@@ -1302,6 +1676,151 @@ mod tests {
         let (inspection, _) = inspect(&HeaderMap::new(), &trailing);
         assert!(matches!(inspection, Inspection::Failsafe { .. }));
         assert!(inspection.treat_as_migration());
+    }
+
+    #[test]
+    fn a_reply_of_many_empty_frames_is_checked_one_frame_at_a_time() {
+        let empty_frame = [0u8; GRPC_PREFIX_LEN];
+        let many = empty_frame.repeat(100_000);
+        assert!(check_reply(AddressMethod::AddressUtxosStream, &many).is_ok());
+        assert!(check_reply(AddressMethod::TaddressBalance, &empty_frame).is_ok());
+        assert!(check_reply(AddressMethod::TaddressBalance, &empty_frame.repeat(2)).is_err());
+    }
+
+    #[test]
+    fn an_address_reply_holds_its_charge_until_dropped() {
+        let budget = BodyBudget::with_bytes(1024);
+        let reply = charged_reply(Bytes::from(vec![0u8; 100]), &budget);
+        assert_eq!(budget.0.available_permits(), 1024 - 100);
+        drop(reply);
+        assert_eq!(budget.0.available_permits(), 1024);
+
+        let small = BodyBudget::with_bytes(50);
+        let refused = charged_reply(Bytes::from(vec![0u8; 100]), &small);
+        assert_eq!(small.0.available_permits(), 50);
+        assert_eq!(refused.headers().get("grpc-status").unwrap(), "14");
+    }
+
+    /// A clearnet hub that answers every query `200` with `x-grpc-status: 0`
+    /// and `messages`.
+    async fn hub_answering(messages: Bytes) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let messages = messages.clone();
+                let service =
+                    hyper::service::service_fn(move |_: Request<hyper::body::Incoming>| {
+                        let mut resp = Response::new(http_body_util::Full::new(messages.clone()));
+                        resp.headers_mut().insert(
+                            http::header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/octet-stream"),
+                        );
+                        resp.headers_mut()
+                            .insert("x-grpc-status", HeaderValue::from_static("0"));
+                        async move { Ok::<_, std::convert::Infallible>(resp) }
+                    });
+                tokio::spawn(
+                    hyper::server::conn::http1::Builder::new()
+                        .serve_connection(hyper_util::rt::TokioIo::new(stream), service),
+                );
+            }
+        });
+        addr
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_waits_for_a_slot_and_gives_up_after_the_wait() {
+        let slots = QuerySlots::new();
+        let mut held = Vec::new();
+        for _ in 0..MAX_ADDRESS_QUERIES_IN_FLIGHT {
+            held.push(slots.take().await.unwrap());
+        }
+        let start = tokio::time::Instant::now();
+        assert!(slots.take().await.is_none());
+        assert_eq!(start.elapsed(), QUERY_SLOT_WAIT);
+
+        let freed = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            held.pop();
+        };
+        let start = tokio::time::Instant::now();
+        let (slot, ()) = tokio::join!(slots.take(), freed);
+        assert!(slot.is_some());
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_line_refuses_at_once_and_a_wallet_that_leaves_frees_its_place() {
+        let slots = Arc::new(QuerySlots::new());
+        let mut held = Vec::new();
+        for _ in 0..MAX_ADDRESS_QUERIES_IN_FLIGHT {
+            held.push(slots.take().await.unwrap());
+        }
+        let line: Vec<_> = (0..MAX_ADDRESS_QUERIES_WAITING)
+            .map(|_| {
+                let slots = slots.clone();
+                tokio::spawn(async move { slots.take().await.is_some() })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.waiting.available_permits(), 0);
+
+        let start = tokio::time::Instant::now();
+        assert!(slots.take().await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO, "the line is full");
+
+        line[0].abort();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.waiting.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn address_replies_draw_on_their_own_budget_and_leave_request_bodies_theirs() {
+        let balance = Balance { value_zat: 50_000 }.encode_to_vec();
+        let mut messages = vec![0];
+        messages.extend_from_slice(&(balance.len() as u32).to_be_bytes());
+        messages.extend_from_slice(&balance);
+        let hub = hub_answering(Bytes::from(messages.clone())).await;
+        let diversion = Arc::new(Diversion::with_reply_budget(
+            crate::hub::HubClient::new(hub, None).into(),
+            BodyBudget::with_bytes(messages.len()),
+        ));
+        let requests = BodyBudget::with_bytes(1024);
+        let pool = Arc::new(UpstreamPool::new(hub.into()));
+        let list = AddressList {
+            addresses: vec!["t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs".to_owned()],
+        }
+        .encode_to_vec();
+        let mut frame = vec![0];
+        frame.extend_from_slice(&(list.len() as u32).to_be_bytes());
+        frame.extend_from_slice(&list);
+        let frame: &'static [u8] = Box::leak(frame.into_boxed_slice());
+        let ask = || {
+            address_query(
+                Request::new(inbound(&[frame], None)),
+                pool.clone(),
+                Some(diversion.clone()),
+                requests.clone(),
+                AddressMethod::TaddressBalance,
+            )
+        };
+
+        let unread = ask().await.unwrap();
+        assert!(unread.headers().get("grpc-status").is_none(), "answered");
+        assert_eq!(diversion.replies.0.available_permits(), 0);
+        assert_eq!(
+            requests.0.available_permits(),
+            1024,
+            "an unread reply holds none of the request budget"
+        );
+
+        let refused = ask().await.unwrap();
+        assert_eq!(grpc_status(&refused), "14", "the reply budget is spent");
+        assert_eq!(requests.0.available_permits(), 1024);
+
+        drop(unread);
+        assert_eq!(diversion.replies.0.available_permits(), messages.len());
     }
 
     #[test]

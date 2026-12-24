@@ -2,7 +2,8 @@
 //!
 //! `GetLightdInfo` gives the height that drives flush scheduling and expiry
 //! admission, `SendTransaction` publishes each member of a flushed batch,
-//! `GetTransaction` answers a lookup that missed the queue, and
+//! `GetTransaction` answers a lookup that missed the queue, the five methods of
+//! [`AddressQuery`] answer a shim's transparent-address queries, and
 //! `GetBlockRangeNullifiers` feeds the sets of Orchard, Ironwood, and Sapling nullifiers the chain has
 //! revealed ([`crate::spent`]). The hub deliberately does NOT run a validator
 //! in-enclave: mainnet state is hundreds of gigabytes and an enclave is
@@ -23,7 +24,7 @@
 //! is one outage away from never being mined.
 //!
 //! gRPC is spoken directly over hyper rather than through tonic. The surface is
-//! three unary calls and one server-streaming read, and the enclave constraint (dial a literal address, verify a
+//! a few unary and server-streaming calls with no client stream, and the enclave constraint (dial a literal address, verify a
 //! DNS NAME, resolve nothing) is awkward to express through a tonic channel but
 //! trivial here.
 
@@ -43,7 +44,9 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use zero_indexer_proto::compact_formats::CompactBlock;
 use zero_indexer_proto::service::{
-    BlockId, BlockRange, Empty, LightdInfo, PoolType, RawTransaction, SendResponse, TxFilter,
+    AddressList, Balance, BlockId, BlockRange, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, LightdInfo, PoolType, RawTransaction, SendResponse,
+    TransparentAddressBlockFilter, TxFilter,
 };
 
 use crate::tls::IndexerTls;
@@ -75,6 +78,20 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// lookups and other wallets.
 const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
+/// Zinder's receive pool: 32 calls at once, and a new client evicts an older
+/// one past that.
+const INDEXER_RECEIVE_SLOTS: usize = 32;
+
+/// The receive slots that lookups and address queries share, from every
+/// ingress path, clearnet and mixnet: the pool less a flush's publishes and the
+/// nullifier sync, which makes one call per indexer at a time.
+const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
+
+/// How far an endpoint's tip may sit below the tip the hub accepted and still
+/// answer an address query: one poll's worth of blocks arriving at different
+/// moments.
+const FRESHNESS_MARGIN: u32 = 2;
+
 /// gRPC length-prefixed message header: 1 compression flag + 4 big-endian bytes.
 const GRPC_PREFIX_LEN: usize = 5;
 
@@ -83,6 +100,24 @@ const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLight
 const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 const GET_BLOCK_RANGE_NULLIFIERS: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers";
+const GET_TADDRESS_TXIDS: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids";
+const GET_TADDRESS_TRANSACTIONS: &str =
+    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions";
+const GET_TADDRESS_BALANCE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalance";
+const GET_ADDRESS_UTXOS: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos";
+const GET_ADDRESS_UTXOS_STREAM: &str =
+    "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream";
+
+/// Ceiling on answering one [`AddressQuery`], over every endpoint it tries. The
+/// server counts the wait for a query slot against it too. It stays under the
+/// shim's 15 s query timeout, so the shim reads the hub's answer rather than
+/// its own timeout.
+pub(crate) const ADDRESS_QUERY_BUDGET: Duration = Duration::from_secs(12);
+
+/// Ceiling on one transaction lookup, the wait for an indexer slot and the
+/// calls together. It stays under the shim's 15 s lookup timeout, so the shim
+/// reads the hub's answer rather than its own timeout.
+const LOOKUP_BUDGET: Duration = Duration::from_secs(12);
 
 /// Orchard actions one block can hold: a 2 MB block over the ~820 bytes of one
 /// action description is about 2 500, an upper bound that leaves out each
@@ -111,9 +146,10 @@ const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 /// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
 const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 
-/// The same window for the two calls with a large honest reply:
-/// `GetBlockRangeNullifiers`, and `GetTransaction` for a mined transaction of
-/// up to 2 MB.
+/// The same window for the calls with a large honest reply:
+/// `GetBlockRangeNullifiers`, `GetTransaction` for a mined transaction of
+/// up to 2 MB, and the two transparent-history calls, which stream such
+/// transactions.
 ///
 /// For `GetBlockRangeNullifiers`, an indexer sends one DATA frame per block,
 /// about 84 bytes for a block with no shielded spend. h2 charges each unread
@@ -143,6 +179,84 @@ pub enum TxLookup {
     Found { data: Vec<u8>, height: u64 },
     NotFound,
 }
+
+/// A transparent-address query that the hub answers for a shim, so that the
+/// operator's indexer does not see the address. `GetTaddressBalanceStream` has
+/// no variant: the shim sends its addresses as one `GetTaddressBalance`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AddressQuery {
+    TaddressTxids(TransparentAddressBlockFilter),
+    TaddressTransactions(TransparentAddressBlockFilter),
+    TaddressBalance(AddressList),
+    AddressUtxos(GetAddressUtxosArg),
+    AddressUtxosStream(GetAddressUtxosArg),
+}
+
+impl AddressQuery {
+    /// Decode the request of `method`, a method name such as
+    /// `GetTaddressTxids`. `None` for a method that the hub does not answer.
+    pub fn decode(method: &str, request: &[u8]) -> Option<Result<Self, prost::DecodeError>> {
+        Some(match method {
+            "GetTaddressTxids" => {
+                TransparentAddressBlockFilter::decode(request).map(Self::TaddressTxids)
+            }
+            "GetTaddressTransactions" => {
+                TransparentAddressBlockFilter::decode(request).map(Self::TaddressTransactions)
+            }
+            "GetTaddressBalance" => AddressList::decode(request).map(Self::TaddressBalance),
+            "GetAddressUtxos" => GetAddressUtxosArg::decode(request).map(Self::AddressUtxos),
+            "GetAddressUtxosStream" => {
+                GetAddressUtxosArg::decode(request).map(Self::AddressUtxosStream)
+            }
+            _ => return None,
+        })
+    }
+
+    /// Whether [`Self::decode`] answers `method`, before any body is read.
+    pub fn knows(method: &str) -> bool {
+        Self::decode(method, &[]).is_some()
+    }
+}
+
+/// An indexer's answer to an [`AddressQuery`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AddressAnswer {
+    /// The reply messages in order, each with its gRPC length prefix. A unary
+    /// method has exactly one.
+    Messages(Bytes),
+    /// A non-zero gRPC status that is an answer to the request rather than a
+    /// failure to reach one. See [`ChainClient::address_query`].
+    Status(u16),
+}
+
+/// gRPC RESOURCE_EXHAUSTED: the answer to an address query whose reply is over
+/// [`MAX_INDEXER_RESPONSE_BYTES`].
+const GRPC_RESOURCE_EXHAUSTED: u16 = 8;
+
+/// The gRPC statuses that describe the request, and so answer an
+/// [`AddressQuery`] for every endpoint: INVALID_ARGUMENT, NOT_FOUND,
+/// FAILED_PRECONDITION and OUT_OF_RANGE. A bad address or block range gets one
+/// of these.
+fn request_status(code: &str) -> Option<u16> {
+    match code {
+        "3" | "5" | "9" | "11" => code.parse().ok(),
+        _ => None,
+    }
+}
+
+/// An indexer reply over [`MAX_INDEXER_RESPONSE_BYTES`]. Typed so that an
+/// address query can answer RESOURCE_EXHAUSTED rather than try the next
+/// endpoint.
+#[derive(Debug)]
+struct ResponseTooLarge;
+
+impl std::fmt::Display for ResponseTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("indexer response exceeded the size limit")
+    }
+}
+
+impl std::error::Error for ResponseTooLarge {}
 
 /// A non-zero gRPC status from an endpoint, carried as a typed error so a caller
 /// can tell a real answer (NOT_FOUND on a lookup, INVALID_ARGUMENT on a publish)
@@ -247,6 +361,13 @@ pub struct ChainClient {
     /// `None` means plaintext h2c, which is correct only for a test or a
     /// trusted local path. A deployed enclave always sets this.
     tls: Option<Arc<IndexerTls>>,
+    /// [`MAX_LOOKUP_AND_QUERY_CALLS`]: one permit per lookup or address query,
+    /// held through its indexer calls.
+    lookup_and_query_slots: tokio::sync::Semaphore,
+    /// Each endpoint's tip from the last [`Self::tip_heights`] round, in
+    /// configured order: `None` for one that did not answer. `None` as a whole
+    /// before the first round.
+    last_tips: std::sync::Mutex<Option<Vec<Option<u32>>>>,
 }
 
 impl ChainClient {
@@ -267,7 +388,19 @@ impl ChainClient {
         Ok(Self {
             endpoints,
             tls: tls.map(Arc::new),
+            lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
+            last_tips: std::sync::Mutex::new(None),
         })
+    }
+
+    /// One of the [`MAX_LOOKUP_AND_QUERY_CALLS`] slots, waited for within
+    /// [`RPC_TIMEOUT`]. Each call it covers holds one receive slot on each
+    /// indexer it dials.
+    async fn lookup_or_query_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BoxError> {
+        tokio::time::timeout(RPC_TIMEOUT, self.lookup_and_query_slots.acquire())
+            .await
+            .map_err(|_| -> BoxError { "no indexer slot came free for a lookup or query".into() })?
+            .map_err(|_| "the indexer slots are closed".into())
     }
 
     /// Every endpoint's best-chain height, one per endpoint that answered. An
@@ -287,8 +420,10 @@ impl ChainClient {
             })
         });
 
-        let heights: Vec<u32> = join_all(queries)
-            .await
+        let results = join_all(queries).await;
+        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(results.iter().map(|r| r.as_ref().ok().copied()).collect());
+        let heights: Vec<u32> = results
             .into_iter()
             .filter_map(|result| match result {
                 Ok(height) => Some(height),
@@ -302,6 +437,34 @@ impl ChainClient {
             return Err("no indexer answered a tip query".into());
         }
         Ok(heights)
+    }
+
+    /// The endpoints, in configured order, fit to answer an address query: those
+    /// whose tip in the last [`Self::tip_heights`] round is at most
+    /// [`FRESHNESS_MARGIN`] below `accepted`, the tip the hub's `TipTracker`
+    /// accepted, and at most the climb the tracker accepts in one poll above
+    /// it. A lagging indexer cannot hand a wallet stale balances or UTXOs, an
+    /// indexer that saw new blocks first stays in, and one whose tip the
+    /// tracker would refuse, far ahead, cannot push the honest ones out. An
+    /// endpoint that did not answer that round is left out, and none is fit
+    /// while the accepted tip is stale (`None`). Every endpoint before the
+    /// first round.
+    fn fresh_endpoints(&self, accepted: Option<u32>) -> Vec<SocketAddr> {
+        let last = self.last_tips.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(tips) = last.as_ref() else {
+            return self.endpoints.clone();
+        };
+        let Some(accepted) = accepted else {
+            return Vec::new();
+        };
+        let ahead = crate::tip_guard::max_new_blocks(crate::batcher::POLL_INTERVAL);
+        let near = accepted.saturating_sub(FRESHNESS_MARGIN)..=accepted.saturating_add(ahead);
+        self.endpoints
+            .iter()
+            .zip(tips)
+            .filter(|(_, tip)| tip.is_some_and(|tip| near.contains(&tip)))
+            .map(|(addr, _)| *addr)
+            .collect()
     }
 
     /// The configured endpoints, in order, for a caller that reads each one on
@@ -447,8 +610,17 @@ impl ChainClient {
     /// `Found` wins, `NotFound` only if every endpoint that answered said so, and
     /// an error only if none answered. A single endpoint returning NOT_FOUND does
     /// not mask another that has the transaction. An OK answer with no body, at
-    /// any height, counts as that endpoint failing, not as `Found`.
+    /// any height, counts as that endpoint failing, not as `Found`. The whole
+    /// lookup, the slot wait included, runs within [`LOOKUP_BUDGET`].
     pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+        tokio::time::timeout(LOOKUP_BUDGET, self.lookup_in_slot(wire_hash))
+            .await
+            .map_err(|_| -> BoxError { "transaction lookup exceeded its budget".into() })?
+    }
+
+    /// [`Self::get_transaction`] without its budget.
+    async fn lookup_in_slot(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+        let _slot = self.lookup_or_query_slot().await?;
         let calls = self.endpoints.iter().map(|addr| {
             let filter = TxFilter {
                 block: None,
@@ -504,6 +676,81 @@ impl ChainClient {
         }
     }
 
+    /// Answer `query` from the first endpoint, in configured order, that
+    /// answers it, within [`ADDRESS_QUERY_BUDGET`].
+    ///
+    /// An answer is a reply whose messages decode as the method's reply type
+    /// (exactly one for a unary method), a status from [`request_status`], or a
+    /// reply over [`MAX_INDEXER_RESPONSE_BYTES`] as RESOURCE_EXHAUSTED. Any
+    /// other failure moves on to the next endpoint, and the result is an error
+    /// only if no endpoint answered.
+    ///
+    /// One endpoint at a time, unlike [`Self::get_transaction`]: wallets send
+    /// these queries on every sync, and each call holds one of the indexer's
+    /// receive slots, which the flush's publishes also use.
+    pub async fn address_query(
+        &self,
+        query: &AddressQuery,
+        accepted_tip: impl Fn() -> Option<u32>,
+    ) -> Result<AddressAnswer, BoxError> {
+        if self.fresh_endpoints(accepted_tip()).is_empty() {
+            return Err("no indexer has a current tip".into());
+        }
+        let tries = async {
+            let _slot = self.lookup_or_query_slot().await?;
+            // The tip can go stale during the wait for a slot, so the
+            // endpoints are chosen again once the slot is held.
+            let fresh = self.fresh_endpoints(accepted_tip());
+            if fresh.is_empty() {
+                return Err("no indexer has a current tip".into());
+            }
+            let mut last_error: Option<BoxError> = None;
+            for addr in &fresh {
+                let reply = match query {
+                    AddressQuery::TaddressTxids(filter) => self
+                        .call_streaming(*addr, GET_TADDRESS_TXIDS, filter.clone())
+                        .await
+                        .and_then(checked::<RawTransaction>(false)),
+                    AddressQuery::TaddressTransactions(filter) => self
+                        .call_streaming(*addr, GET_TADDRESS_TRANSACTIONS, filter.clone())
+                        .await
+                        .and_then(checked::<RawTransaction>(false)),
+                    AddressQuery::TaddressBalance(list) => self
+                        .call(*addr, GET_TADDRESS_BALANCE, list.clone())
+                        .await
+                        .and_then(checked::<Balance>(true)),
+                    AddressQuery::AddressUtxos(arg) => self
+                        .call(*addr, GET_ADDRESS_UTXOS, arg.clone())
+                        .await
+                        .and_then(checked::<GetAddressUtxosReplyList>(true)),
+                    AddressQuery::AddressUtxosStream(arg) => self
+                        .call_streaming(*addr, GET_ADDRESS_UTXOS_STREAM, arg.clone())
+                        .await
+                        .and_then(checked::<GetAddressUtxosReply>(false)),
+                };
+                match reply {
+                    Ok(body) => return Ok(AddressAnswer::Messages(body)),
+                    Err(err) if err.is::<ResponseTooLarge>() => {
+                        return Ok(AddressAnswer::Status(GRPC_RESOURCE_EXHAUSTED))
+                    }
+                    Err(err) => {
+                        let answer = err
+                            .downcast_ref::<GrpcStatusError>()
+                            .and_then(|status| request_status(&status.code));
+                        if let Some(code) = answer {
+                            return Ok(AddressAnswer::Status(code));
+                        }
+                        last_error = Some(err);
+                    }
+                }
+            }
+            Err(last_error.unwrap_or_else(|| "no indexer answered the address query".into()))
+        };
+        tokio::time::timeout(ADDRESS_QUERY_BUDGET, tries)
+            .await
+            .map_err(|_| -> BoxError { "address query exceeded its budget".into() })?
+    }
+
     /// One unary gRPC call: dial, optionally wrap in TLS, frame, send, unframe.
     async fn unary<Req, Resp>(
         &self,
@@ -518,13 +765,34 @@ impl ChainClient {
         unframe(&self.call(addr, path, message).await?)
     }
 
-    /// One gRPC call, unary or server-streaming, returning the response body
-    /// with its frames still on.
+    /// One gRPC call, returning the response body with its frames still on. A
+    /// reply with no `grpc-status` counts as OK.
     async fn call<Req: Message>(
         &self,
         addr: SocketAddr,
         path: &str,
         message: Req,
+    ) -> Result<Bytes, BoxError> {
+        self.call_with(addr, path, message, false).await
+    }
+
+    /// One server-streaming call. Its reply must end with a `grpc-status`:
+    /// without one, a stream cut short would read as a complete answer.
+    async fn call_streaming<Req: Message>(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        message: Req,
+    ) -> Result<Bytes, BoxError> {
+        self.call_with(addr, path, message, true).await
+    }
+
+    async fn call_with<Req: Message>(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+        message: Req,
+        require_status: bool,
     ) -> Result<Bytes, BoxError> {
         // ONE deadline over the whole call -- connect, TLS handshake, h2
         // handshake, request, and body -- not a timer on the connect alone.
@@ -538,11 +806,14 @@ impl ChainClient {
         // requeue-on-transport-failure change: a hung flush never returns, so
         // nothing requeues either. The whole call now fails closed inside the
         // budget, which is what "per-call budget" was always meant to mean.
-        tokio::time::timeout(RPC_TIMEOUT, self.call_inner(addr, path, message))
-            .await
-            .map_err(|_| -> BoxError {
-                format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into()
-            })?
+        tokio::time::timeout(
+            RPC_TIMEOUT,
+            self.call_inner(addr, path, message, require_status),
+        )
+        .await
+        .map_err(|_| -> BoxError {
+            format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into()
+        })?
     }
 
     /// The body of [`Self::call`], without the deadline; kept separate so the
@@ -552,6 +823,7 @@ impl ChainClient {
         addr: SocketAddr,
         path: &str,
         message: Req,
+        require_status: bool,
     ) -> Result<Bytes, BoxError> {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
@@ -565,7 +837,10 @@ impl ChainClient {
         };
 
         let window = match path {
-            GET_BLOCK_RANGE_NULLIFIERS | GET_TRANSACTION => LARGE_REPLY_RECEIVE_WINDOW,
+            GET_BLOCK_RANGE_NULLIFIERS
+            | GET_TRANSACTION
+            | GET_TADDRESS_TXIDS
+            | GET_TADDRESS_TRANSACTIONS => LARGE_REPLY_RECEIVE_WINDOW,
             _ => INDEXER_RECEIVE_WINDOW,
         };
 
@@ -579,9 +854,9 @@ impl ChainClient {
         match &self.tls {
             Some(tls) => {
                 let stream = tls.connect(addr, stream).await?;
-                round_trip(stream, request, window).await
+                round_trip(stream, request, window, require_status).await
             }
-            None => round_trip(stream, request, window).await,
+            None => round_trip(stream, request, window, require_status).await,
         }
     }
 }
@@ -594,6 +869,7 @@ async fn round_trip<IO>(
     stream: IO,
     request: hyper::Request<Full<Bytes>>,
     window: u32,
+    require_status: bool,
 ) -> Result<Bytes, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -635,7 +911,7 @@ where
             Ok(data) => {
                 let needed = buffer.len().saturating_add(data.len());
                 if needed > MAX_INDEXER_RESPONSE_BYTES {
-                    return Err("indexer response exceeded the size limit".into());
+                    return Err(Box::new(ResponseTooLarge));
                 }
                 // Double the buffer, but never past the limit.
                 if needed > buffer.capacity() {
@@ -653,12 +929,18 @@ where
     }
     let body = Bytes::from(buffer);
 
-    let status = trailers
+    let trailer_status = trailers
         .as_ref()
         .and_then(|map| map.get("grpc-status"))
         .and_then(|value| value.to_str().ok())
-        .map(|value| value.to_owned())
-        .or(header_status);
+        .map(|value| value.to_owned());
+    // A stream must end with its status. A status in the headers stands for it
+    // only on a trailers-only reply, which carries no body and no trailers.
+    let trailers_only = body.is_empty() && trailers.is_none();
+    if require_status && trailer_status.is_none() && !(trailers_only && header_status.is_some()) {
+        return Err("a streaming reply ended without a grpc-status".into());
+    }
+    let status = trailer_status.or(header_status);
     // Percent-encoded on the wire, so a space arrives as `%20`. Decoded here so
     // the publish classifier reads the indexer's words.
     let message = trailers
@@ -709,9 +991,41 @@ fn unframe<M: Message + Default>(body: &[u8]) -> Result<M, BoxError> {
     Ok(M::decode(message)?)
 }
 
+/// A check that a reply body holds messages of type `M`, exactly one when
+/// `unary`, and that passes the body on unchanged. Each message is decoded and
+/// dropped in turn, so a reply of many small frames holds one at a time.
+fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<Bytes, BoxError> {
+    move |body| {
+        let count = for_each_frame::<M>(&body, |seen, _| {
+            if unary && seen > 1 {
+                return Err("a unary reply carried more than one message".into());
+            }
+            Ok(())
+        })?;
+        if unary && count != 1 {
+            return Err(format!("a unary reply carried {count} messages").into());
+        }
+        Ok(body)
+    }
+}
+
 /// Every message of a server-streaming response body, in order.
-fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError> {
+fn unframe_all<M: Message + Default>(body: &[u8]) -> Result<Vec<M>, BoxError> {
     let mut messages = Vec::new();
+    for_each_frame(body, |_, message| {
+        messages.push(message);
+        Ok(())
+    })?;
+    Ok(messages)
+}
+
+/// Decode the messages of a server-streaming response body in order, hand each
+/// to `each` with its position from 1, and return how many there were.
+fn for_each_frame<M: Message + Default>(
+    mut body: &[u8],
+    mut each: impl FnMut(usize, M) -> Result<(), BoxError>,
+) -> Result<usize, BoxError> {
+    let mut seen = 0;
     while !body.is_empty() {
         if body.len() < GRPC_PREFIX_LEN {
             return Err("gRPC response ends inside a frame header".into());
@@ -721,10 +1035,11 @@ fn unframe_all<M: Message + Default>(mut body: &[u8]) -> Result<Vec<M>, BoxError
             .checked_add(declared)
             .filter(|end| *end <= body.len())
             .ok_or_else(|| -> BoxError { "gRPC frame length overruns the body".into() })?;
-        messages.push(unframe(&body[..end])?);
+        seen += 1;
+        each(seen, unframe(&body[..end])?)?;
         body = &body[end..];
     }
-    Ok(messages)
+    Ok(seen)
 }
 
 /// Nullifiers of one height, split so Ironwood never joins the Orchard set.
@@ -1801,6 +2116,132 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_endpoints_near_the_accepted_tip_answer_address_queries() {
+        let a: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let b: SocketAddr = "127.0.0.1:2".parse().unwrap();
+        let c: SocketAddr = "127.0.0.1:3".parse().unwrap();
+        let chain = ChainClient::new(vec![a, b, c], None).unwrap();
+        assert_eq!(
+            chain.fresh_endpoints(Some(100)),
+            vec![a, b, c],
+            "before the first round"
+        );
+
+        let set = |tips: Vec<Option<u32>>| *chain.last_tips.lock().unwrap() = Some(tips);
+        set(vec![Some(100), Some(98), Some(97)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![a, b]);
+        set(vec![Some(90), None, Some(100)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![c]);
+        // Ahead as far as the tracker climbs in one poll, 9 blocks, and no
+        // further.
+        let ahead = crate::tip_guard::max_new_blocks(crate::batcher::POLL_INTERVAL);
+        assert_eq!(ahead, 9);
+        set(vec![Some(100 + ahead), Some(101 + ahead), Some(103)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![a, c]);
+        // A tip the tracker refused does not push the honest endpoints out.
+        set(vec![Some(u32::MAX), Some(100), Some(99)]);
+        assert_eq!(chain.fresh_endpoints(Some(100)), vec![b, c]);
+        assert!(
+            chain.fresh_endpoints(None).is_empty(),
+            "a stale accepted tip"
+        );
+        set(vec![None, None, None]);
+        assert!(chain.fresh_endpoints(Some(100)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_address_query_with_no_current_tip_fails_closed() {
+        let chain = ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap();
+        *chain.last_tips.lock().unwrap() = Some(vec![None]);
+        let query = AddressQuery::decode("GetTaddressBalance", &[])
+            .unwrap()
+            .unwrap();
+        let err = chain.address_query(&query, || Some(100)).await.unwrap_err();
+        assert!(err.to_string().contains("current tip"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_tip_gone_stale_during_the_slot_wait_fails_closed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let chain = Arc::new(ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap());
+        *chain.last_tips.lock().unwrap() = Some(vec![Some(100)]);
+        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
+            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
+            .collect();
+        let stale = Arc::new(AtomicBool::new(false));
+        let query = AddressQuery::decode("GetTaddressBalance", &[])
+            .unwrap()
+            .unwrap();
+        let waiting = {
+            let chain = chain.clone();
+            let stale = stale.clone();
+            tokio::spawn(async move {
+                let tip = || (!stale.load(Ordering::SeqCst)).then_some(100);
+                chain.address_query(&query, tip).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        stale.store(true, Ordering::SeqCst);
+        drop(held);
+
+        let err = waiting.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("current tip"), "{err}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lookup_whose_slot_comes_late_fails_inside_its_budget() {
+        // An indexer that takes the connection and never answers.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                open.push(stream);
+            }
+        });
+        let chain = Arc::new(ChainClient::new(vec![addr], None).unwrap());
+        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
+            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
+            .collect();
+        let start = tokio::time::Instant::now();
+        let lookup = {
+            let chain = chain.clone();
+            tokio::spawn(async move { chain.get_transaction(&[0; 32]).await })
+        };
+        // The slot frees just inside its own wait, so the call alone would run
+        // the lookup past the shim's 15 s.
+        tokio::time::sleep(RPC_TIMEOUT - Duration::from_secs(1)).await;
+        drop(held);
+
+        let err = lookup.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("budget"), "{err}");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed >= LOOKUP_BUDGET && elapsed < LOOKUP_BUDGET + Duration::from_millis(10),
+            "{elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn publishes_lookups_queries_and_the_sync_fit_the_receive_pool() {
+        assert_eq!(
+            MAX_PUBLISHES_IN_FLIGHT + MAX_LOOKUP_AND_QUERY_CALLS + 1,
+            INDEXER_RECEIVE_SLOTS
+        );
+    }
+
+    #[test]
+    fn a_reply_of_many_empty_frames_is_checked_one_frame_at_a_time() {
+        let empty_frame = [0u8; GRPC_PREFIX_LEN];
+        let many = empty_frame.repeat(100_000);
+        assert!(checked::<GetAddressUtxosReply>(false)(Bytes::from(many)).is_ok());
+        assert!(checked::<Balance>(true)(Bytes::from(empty_frame.to_vec())).is_ok());
+        let two = empty_frame.repeat(2);
+        assert!(checked::<Balance>(true)(Bytes::from(two)).is_err());
     }
 
     #[test]

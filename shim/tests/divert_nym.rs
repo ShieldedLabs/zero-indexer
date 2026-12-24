@@ -141,9 +141,9 @@ async fn spawn_nym_shim(
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let diversion = Some(Arc::new(Diversion {
-        hub: NymHandle::new(req_tx, TIMEOUT, TIMEOUT, Arc::new(AtomicUsize::new(1))).into(),
-    }));
+    let diversion = Some(Arc::new(Diversion::new(
+        NymHandle::new(req_tx, TIMEOUT, TIMEOUT, Arc::new(AtomicUsize::new(1))).into(),
+    )));
     tokio::spawn(async move {
         let _ = zero_indexer_shim::serve_with_shutdown(
             listener,

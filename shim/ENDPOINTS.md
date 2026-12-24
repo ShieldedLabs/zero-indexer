@@ -51,14 +51,18 @@ trailing slashes, goes to the `SendTransaction` handler too.
 |---|---|---|
 | `SendTransaction` | Classify, then DIVERT, REFUSE or FORWARD. See below. | Classify, log, FORWARD. |
 | `GetTransaction` | Answer from the hub. The operator's indexer gets no connection. See below. | FORWARD, unbuffered. |
-| The other 18 methods | FORWARD. | FORWARD. |
+| The six transparent-address methods | Answer from the hub's indexer, over a clearnet hub only. The operator's indexer gets no connection. See below. | FORWARD, unbuffered. |
+| The other 12 methods | FORWARD. | FORWARD. |
 
-The other 18 methods are `GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`,
-`GetBlockRange`, `GetBlockRangeNullifiers`, `GetTaddressTxids`,
+The six transparent-address methods are `GetTaddressTxids`,
 `GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
-`GetMempoolTx`, `GetMempoolStream`, `GetTreeState`, `GetLatestTreeState`,
-`GetSubtreeRoots`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetLightdInfo`
-and `Ping`. Unknown methods and other services are forwarded too.
+`GetAddressUtxos` and `GetAddressUtxosStream`.
+
+The other 12 methods are `GetLatestBlock`, `GetBlock`, `GetBlockNullifiers`,
+`GetBlockRange`, `GetBlockRangeNullifiers`, `GetMempoolTx`,
+`GetMempoolStream`, `GetTreeState`, `GetLatestTreeState`, `GetSubtreeRoots`,
+`GetLightdInfo` and `Ping`. Unknown methods and other services are forwarded
+too.
 
 ### `SendTransaction`
 
@@ -128,6 +132,37 @@ The txid match accepts both byte orders of the queried hash. Bytes on a
 consensus branch this build does not know also get NOT_FOUND, and `/healthz`
 then answers 503.
 
+### The transparent-address methods with a hub
+
+The shim keeps no record of the addresses of what it diverted. Thus it sends
+every call of the six methods to the hub, as it does `GetTransaction`. A wallet
+checks each TEX address that it paid within about a day, and that check, sent
+to the operator, would tie the wallet to the TEX payment's first leg.
+
+The shim decodes the request, encodes it again, and posts it to the hub at
+`POST /query/<method>`. It sends `GetTaddressBalanceStream` as one
+`GetTaddressBalance` for the same addresses. The hub answers from its own
+indexer, not from its queue: an answer by address would tell anyone who knows
+the address that a migration paying it is queued.
+
+| condition | answer |
+|---|---|
+| Body over 64 KiB, or the client's body stream fails | CANCELLED (1) |
+| Body read takes more than 30 s | DEADLINE_EXCEEDED (4) |
+| The shared request-body budget is spent | UNAVAILABLE (14) |
+| Compressed, a frame that overruns the body, other than one message for a method that takes one, or a message that does not decode | INVALID_ARGUMENT (3) |
+| The hub's indexer answers | Its messages, status 0 |
+| The hub's indexer answers INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION or OUT_OF_RANGE | That status |
+| The reply is over 4 MiB | RESOURCE_EXHAUSTED (8) |
+| The hub's messages do not decode as the method's reply type, or a unary method gets other than one | UNAVAILABLE (14) |
+| The shim has 4 queries at the hub, and none ends within 5 s or 64 more wait already | UNAVAILABLE (14) |
+| The hub has 8 queries in flight, and none ends within 3 s or 32 more wait already | UNAVAILABLE (14) |
+| The shim's 64 MiB of replies are held, the hub has 64 MiB of replies to send, no hub indexer answers, or the hub is unreachable | UNAVAILABLE (14) |
+| Nym transport (`--hub-nym`): the mixnet wire has no frame for these methods yet | UNAVAILABLE (14). Nothing is sent. |
+
+The hub tries its indexers in configured order, one at a time, within 12 s.
+Any status other than the four in the table moves on to the next indexer.
+
 ## Built: the shim's own paths
 
 | path | handling |
@@ -176,8 +211,9 @@ when `ZIS_DIAG` is off.
 
 ## Planned: INTERCEPT to the project indexer
 
-None of this section is built. At this time the shim forwards all of these
-methods to the operator.
+None of this section is built as planned. With a hub, `GetTransaction` and the
+six transparent-address methods go to the hub, as above. The shim forwards the
+other methods in this section to the operator.
 
 **Decision (2026-08-05).** The project runs a full lightwalletd or Zaino beside
 the hub, outside the enclave. The shim sends the INTERCEPT queries to it over
@@ -201,9 +237,9 @@ refers to a diverted migration.
 | method | flip predicate | leak if forwarded to the operator |
 |---|---|---|
 | `GetTransaction` | `TxFilter` refers to a diverted txid, by `hash` or by `block{height}+index`. | The wallet's IP asks for migration T when it checks confirmation. (Built today in a different form: with a hub, every `GetTransaction` goes to the hub.) |
-| `GetTaddressTransactions`, `GetTaddressTxids` | The queried address is in `TaintedAddrs`. | The query names the migration's transparent leg. The operator joins the IP to the batched transaction after publication. |
-| `GetAddressUtxos`, `GetAddressUtxosStream` | The queried address is in `TaintedAddrs`. | The wallet polls the deshield destination for the new UTXO. |
-| `GetTaddressBalance`, `GetTaddressBalanceStream` | An address in the list is in `TaintedAddrs`. Split a mixed list: tainted addresses go to the project indexer, clean ones to the operator. | A balance poll before and after the flush gives the exact deshielded amount. |
+| `GetTaddressTransactions`, `GetTaddressTxids` | The queried address is in `TaintedAddrs`. | The query names the migration's transparent leg. The operator joins the IP to the batched transaction after publication. (Built today in a different form: with a clearnet hub, every call goes to the hub.) |
+| `GetAddressUtxos`, `GetAddressUtxosStream` | The queried address is in `TaintedAddrs`. | The wallet polls the deshield destination for the new UTXO. (Built in the same form.) |
+| `GetTaddressBalance`, `GetTaddressBalanceStream` | An address in the list is in `TaintedAddrs`. Split a mixed list: tainted addresses go to the project indexer, clean ones to the operator. | A balance poll before and after the flush gives the exact deshielded amount. (Built in the same form.) |
 | `GetMempoolTx` | An `exclude_txid_suffixes` entry matches the end of a diverted txid. Remove that entry and forward the rest. | After the hub broadcasts, a matching suffix shows that the IP already has T. |
 | `GetMempoolStream` | The argument is `Empty`. Forward the stream, but supply the diverted migration from the project indexer and remove the operator's copy. | The operator sees the wallet react to its own migration. |
 | `GetLatestTreeState` | All callers. Serve one shared tree state on a fixed cadence. | The tree state gives the Orchard anchor, and the anchor is public in the published transaction. A shared anchor removes the per-wallet link. |
@@ -229,8 +265,9 @@ This state conflicts with the stateless shim that is built at this time.
 
 `THREAT-MODEL.md` owns these. This list gives the endpoint view only.
 
-- **Transparent-address queries.** The shim forwards them, so the operator can
-  recover a diverted transaction's txid and value.
+- **Transparent-address queries without a clearnet hub.** A Nym shim refuses
+  them. A forward-only shim forwards them, so the operator can recover a
+  diverted transaction's txid and value.
 - **A shielded transaction that spends a migration's transparent output.** Such
   a spend forwards when its only shielded bundle is Ironwood. Example: a wallet
   deshields Orchard to its own t-address, then auto-shields that output into
@@ -243,15 +280,18 @@ This state conflicts with the stateless shim that is built at this time.
 - **Fresh-address pre-announcement.** A wallet that queries a new deshield
   destination before confirmation leaks the address and the send time. This is
   a wallet requirement.
-- **The project indexer sees query content** (after INTERCEPT is built). This is
-  a gain against the operator only while the enclave and the indexer stay
-  separate.
+- **The hub's indexer sees query content**: the txid of each `GetTransaction`
+  and the addresses of each transparent-address query. A clearnet hub also sees
+  which shim sent them, and a wallet's addresses arrive close together. This is
+  a gain against the operator only while the hub and its indexer stay separate
+  from the operator.
 - **Batch size.** The migrant's cover is the flush's batch size. A flush of one
   gives no cover. See `hub/REVIEW.md`.
 
 ## Open decisions for humans
 
-- **Precise routing or broad routing.** Precise routing sends only the queries
+- **Precise routing or broad routing.** Decided for `GetTransaction` and the
+  six transparent-address methods: broad (2026-12-19). Precise routing sends only the queries
   that the shim recognises to the project indexer. It keeps the drop-in model
   and the load low, but reused-address recognition is incomplete. Broad routing
   sends every query of the sensitive methods to the project indexer. It closes

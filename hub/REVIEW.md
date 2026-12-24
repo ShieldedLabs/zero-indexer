@@ -170,8 +170,10 @@ operator-controlled parser in the enclave.
 **Status.** Implemented in a different shape. The hub has no `Confirmed`
 message. The shim holds no state and sends every `GetTransaction` to the hub.
 The hub answers from its queue (found, height 0, no body) or from its own
-indexers (`Hub::lookup` in `src/server.rs`). The shim passes other queries,
-for example `GetTaddressTxids`, to the operator. `THREAT-MODEL.md` lists that
+indexers (`Hub::lookup` in `src/server.rs`). The shim also sends the six
+transparent-address methods to the hub, which answers them from its indexers
+(`address_query` in `src/server.rs`). The shim passes other queries, for
+example `GetMempoolTx`, to the operator. `THREAT-MODEL.md` lists that
 exposure.
 
 ### 8. Rewrite tip acquisition: query all nodes concurrently and take the MAX of the successes; enforce monotonicity with a small reorg allowance; record `last_advance` wall-clock. Declare the tip stale only when no node has advanced for 15 minutes. On a stale tip, stop admitting (typed `Unavailable`, wired into the shim's failover predicate) and keep the cadence running off a free-running wall-clock clock at 75 s/block from the last known good height. Never flush early because the tip is stale.

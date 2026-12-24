@@ -45,8 +45,8 @@ With a hub configured, this much is protected:
 
 Even with a hub, these stay exposed:
 
-- At batch size one, the parent host and the wallet's ISP can link a wallet's IP address to its transaction. The operator can link the wallet itself to it.
-- The shim forwards transparent-address queries, so the operator learns the wallet's transparent addresses. From them, the operator can recover a diverted transaction's txid and its value.
+- At batch size one, the parent host and the wallet's ISP can link a wallet's IP address to its transaction.
+- The hub's indexer gets the wallet's transparent-address queries, which the shim sends to the hub in place of the operator. From the addresses, a diverted transaction's txid and its value can be recovered. A Nym shim refuses these queries until the mixnet carries them.
 - Wallets only check the public certificate authorities. The operator controls the DNS zone, so it can get a second valid certificate. From a position on the wallet's path, it can then read the traffic. Certificate Transparency logs publish that certificate, among the routine ones ordered at each enclave restart.
 - On a clearnet hub hop, anyone on that path with a certificate for the hub's name can read diverted transactions.
 - The parent host and the wallet's ISP see the size and timing of each submission. Anyone can spot a flush on chain. Anyone can also ask a hub if a txid is in its queue.

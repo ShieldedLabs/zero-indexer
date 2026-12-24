@@ -20,8 +20,8 @@
 //!    body, through `intercept::read_body`, under its own cap and the shared
 //!    budget. See `forward_to_bootproofd`.
 //!
-//! The intercepted paths, `SendTransaction` and `GetTransaction`, are handled by
-//! [`crate::intercept`]. What it passes through egresses by the same [`forward`]
+//! The intercepted paths, `SendTransaction`, `GetTransaction` and the six
+//! transparent-address methods, are handled by [`crate::intercept`]. What it passes through egresses by the same [`forward`]
 //! as every other request. What it sends to the hub does not use [`forward`].
 //!
 //! The third rule, and the one this file got wrong once already:
@@ -299,7 +299,8 @@ const MAX_INFLIGHT_CONNECTIONS: usize = 256;
 /// 32 KiB on each stream (`SEND_BUFFER`) on top of the indexer leg's window, so
 /// one connection holds at most 1 MiB + 32 x 32 KiB = 2 MiB, and
 /// `MAX_INFLIGHT_CONNECTIONS` of them hold 512 MiB. With the 256 MiB budget for
-/// buffered request bodies, that is 768 MiB of the 2048 MB enclave. At 200
+/// buffered request bodies and the 64 MiB for address-query replies, that is
+/// 832 MiB of the 2048 MB enclave. At 200
 /// streams it was 1.8 GiB for response data alone. The shim serves 8,192
 /// streams at once. In production the in-enclave Caddy carries many wallets on
 /// one shim connection, and Go's HTTP/2 client opens another connection when
@@ -488,7 +489,7 @@ struct PoolState {
 }
 
 impl UpstreamPool {
-    fn new(backend: Backend) -> Self {
+    pub(crate) fn new(backend: Backend) -> Self {
         UpstreamPool {
             backend,
             state: tokio::sync::Mutex::new(PoolState::default()),
@@ -928,6 +929,10 @@ async fn handle(
         // GetTransaction goes to the hub when one is configured, and is
         // forwarded (dialling the operator) only when there is none.
         Route::GetTransaction => intercept::get_transaction(req, pool, diversion, budget).await,
+        // The same for the transparent-address methods.
+        Route::AddressQuery(method) => {
+            intercept::address_query(req, pool, diversion, budget, method).await
+        }
         route @ (Route::Intercept | Route::InterceptNearMiss) => {
             if route == Route::InterceptNearMiss {
                 tracing::warn!(
@@ -974,6 +979,10 @@ pub enum Route {
     /// Exactly [`GET_TRANSACTION`]: with a hub, buffer the `TxFilter` and ask the
     /// hub, and never dial the operator. With no hub, forward.
     GetTransaction,
+    /// Exactly the path of a transparent-address method: with a hub, buffer the
+    /// request and ask the hub, and never dial the operator. With no hub,
+    /// forward.
+    AddressQuery(intercept::AddressMethod),
     /// Caution's [`CAUTION_HEALTH`]. When the relay is enabled ([`CautionRelay`]),
     /// answered locally with HTTP 200 and never proxied to the indexer; when it is
     /// disabled the shim is a pure proxy and this falls through to `PassThrough`.
@@ -1010,6 +1019,9 @@ pub fn route_for(path: &str) -> Route {
     }
     if path == GET_TRANSACTION {
         return Route::GetTransaction;
+    }
+    if let Some(method) = intercept::AddressMethod::from_path(path) {
+        return Route::AddressQuery(method);
     }
     // Caution's own endpoints, served on our host: never hand them to the indexer.
     if path == CAUTION_HEALTH {
@@ -1063,6 +1075,7 @@ fn served_when_broadcast_only(route: Route, caution_relay: bool, diag_open: bool
     match route {
         Route::Intercept | Route::GetTransaction => true,
         Route::InterceptNearMiss => false,
+        Route::AddressQuery(_) => false,
         Route::ShimHealth | Route::ShimNymStatus => true,
         Route::CautionHealth | Route::CautionAttestation => caution_relay,
         Route::ShimNymDiag => diag_open,
@@ -1071,7 +1084,8 @@ fn served_when_broadcast_only(route: Route, caution_relay: bool, diag_open: bool
 }
 
 /// Forward a request the shim does not decode: every other method, including
-/// streams, unknown methods, other services, and `GetTransaction` with no hub.
+/// streams, unknown methods, other services, and `GetTransaction` and the
+/// transparent-address methods with no hub.
 pub(crate) async fn pass_through(
     req: Request<InboundBody>,
     pool: Arc<UpstreamPool>,
@@ -1474,6 +1488,39 @@ mod tests {
     }
 
     #[test]
+    fn the_six_transparent_address_paths_are_routed_to_the_hub_handler() {
+        // The literals the vendored tonic client sends (proto/src/service.rs).
+        for (path, method) in [
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTxids",
+                intercept::AddressMethod::TaddressTxids,
+            ),
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressTransactions",
+                intercept::AddressMethod::TaddressTransactions,
+            ),
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalance",
+                intercept::AddressMethod::TaddressBalance,
+            ),
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTaddressBalanceStream",
+                intercept::AddressMethod::TaddressBalanceStream,
+            ),
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxos",
+                intercept::AddressMethod::AddressUtxos,
+            ),
+            (
+                "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream",
+                intercept::AddressMethod::AddressUtxosStream,
+            ),
+        ] {
+            assert_eq!(route_for(path), Route::AddressQuery(method), "{path}");
+        }
+    }
+
+    #[test]
     fn near_miss_paths_fail_safe_toward_the_classifier() {
         for path in [
             "/cash.z.wallet.sdk.rpc.CompactTxStreamer/sendtransaction",
@@ -1513,6 +1560,10 @@ mod tests {
                     (Route::Intercept, true),
                     (Route::InterceptNearMiss, false),
                     (Route::GetTransaction, true),
+                    (
+                        Route::AddressQuery(intercept::AddressMethod::TaddressTxids),
+                        false,
+                    ),
                     (Route::ShimHealth, true),
                     (Route::ShimNymStatus, true),
                     (Route::CautionHealth, caution_relay),

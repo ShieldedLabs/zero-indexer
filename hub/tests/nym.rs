@@ -586,8 +586,10 @@ async fn submits_and_lookups_interleave_on_one_listener() {
 /// healthy. That is what the deployed hub was doing on 2026-08-17.
 ///
 /// The bound is observed from OUTSIDE the crate: the hanging indexer holds every
-/// accepted socket, so its accept count is exactly the number of lookups in
-/// flight, and it must plateau at the bound however many lookups arrive.
+/// accepted socket, so its accept count is exactly the number of lookups at the
+/// indexer. It plateaus at the 7 indexer slots that lookups share with address
+/// queries (`chain::MAX_LOOKUP_AND_QUERY_CALLS`) however many lookups arrive;
+/// the listener holds the rest of its 64 waiting for a slot and drops the excess.
 #[tokio::test]
 async fn excess_lookups_are_dropped_at_the_bound_not_parked() {
     let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -617,9 +619,9 @@ async fn excess_lookups_are_dropped_at_the_bound_not_parked() {
         in_flight < FLOOD as usize,
         "the bound must stop the flood reaching the indexer: {in_flight} of {FLOOD} dialled"
     );
-    assert!(
-        (32..=64).contains(&in_flight),
-        "in-flight lookups should plateau at the listener's bound (64), got {in_flight}"
+    assert_eq!(
+        in_flight, 7,
+        "lookups at the indexer should plateau at its 7 shared slots, got {in_flight}"
     );
 
     // And nothing over the bound is answered LATER: the excess was dropped, not
