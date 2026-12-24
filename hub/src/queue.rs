@@ -3999,8 +3999,12 @@ mod tests {
         );
         assert!(q.is_empty());
         // The property test runs with the branch check off, so this drop is
-        // checked here: the indexes and the lane and byte counts are clear.
+        // checked here: the indexes and the lane and byte counts are clear,
+        // during the flight and after it, and the burn set stays empty.
         assert_eq!(q.lock().well_formed(), Ok(()));
+        drop(flight);
+        assert_eq!(q.lock().well_formed(), Ok(()));
+        assert!(q.lock().burned.keys.is_empty());
 
         // One block lower the hold ends at `nu7 - 2`. Block `nu7 - 1` uses
         // NU6.3.
@@ -4068,36 +4072,50 @@ mod tests {
         }
     }
 
+    fn dropped_for_branch() -> Requeued {
+        Requeued {
+            dropped_branch: 1,
+            ..Requeued::default()
+        }
+    }
+
+    fn held_one() -> Requeued {
+        Requeued {
+            held: 1,
+            ..Requeued::default()
+        }
+    }
+
     #[test]
     fn a_requeue_judges_the_branch_at_the_next_boundary_when_it_is_later() {
         // The hold from `nu7 - 100` ended long ago. At interval 1 the next
         // boundary is `tip + 1`. Boundary `nu7 - 1`: block `nu7` uses NU7.
         let (q, nu7, _) = judging_mainnet();
         let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 100);
-        assert_eq!(flight.requeue(batch, nu7 - 2, 1, 10).dropped_branch, 1);
+        assert_eq!(flight.requeue(batch, nu7 - 2, 1, 10), dropped_for_branch());
 
         // Boundary `nu7 - 2`: block `nu7 - 1` uses NU6.3.
         let (q, nu7, _) = judging_mainnet();
         let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 100);
-        assert_eq!(flight.requeue(batch, nu7 - 3, 1, 10).held, 1);
+        assert_eq!(flight.requeue(batch, nu7 - 3, 1, 10), held_one());
     }
 
     #[test]
     fn a_draining_requeue_judges_the_branch_at_the_end_of_the_hold_alone() {
-        // The hold from `nu7 - 30` ends at `nu7 - 8`, where NU6.3 is live.
-        // NU7 is at 5 modulo 10, so from tip `nu7 - 3` the next boundary is
+        // The hold from `nu7 - 24` ends at `nu7 - 2`, where NU6.3 is live.
+        // NU7 is at 5 modulo 10, so from tip `nu7 - 5` the next boundary is
         // `nu7 + 5`.
         let (q, nu7, _) = judging_mainnet();
-        assert_eq!(next_flush_height(nu7 - 3, 10), nu7 + 5);
-        let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 30);
-        assert_eq!(flight.requeue(batch, nu7 - 3, 10, 10).dropped_branch, 1);
+        assert_eq!(next_flush_height(nu7 - 5, 10), nu7 + 5);
+        let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 24);
+        assert_eq!(flight.requeue(batch, nu7 - 5, 10, 10), dropped_for_branch());
 
         // Draining judges at the end of the hold alone, and the entry stays
         // for the final flush.
         let (q, nu7, _) = judging_mainnet();
-        let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 30);
+        let (batch, flight) = flown(&q, vec![signed_for_nu6_3()], nu7 - 24);
         q.begin_draining();
-        assert_eq!(flight.requeue(batch, nu7 - 3, 10, 10).held, 1);
+        assert_eq!(flight.requeue(batch, nu7 - 5, 10, 10), held_one());
     }
 
     #[test]
