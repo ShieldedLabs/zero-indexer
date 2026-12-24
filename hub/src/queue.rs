@@ -129,7 +129,7 @@ const _: () = assert!(
 /// shuts this lane alone.
 ///
 /// About twice the busiest 60-block window measured on mainnet: 282 such
-/// spends, heights 3,701,100 to 3,710,859.
+/// spends, heights 3,701,100 to 3,708,779.
 ///
 /// Accepted: one burst of entries that the nodes do not judge can hold a free
 /// lane for `MAX_REQUEUE_ATTEMPTS + 1` flushes, because the batch in flight
@@ -4067,7 +4067,7 @@ mod tests {
         assert_eq!(q.len(), UNVERIFIED_LANE_ENTRIES);
     }
 
-    /// Mainnet's busiest 60-block window from 3,701,100 to 3,710,859.
+    /// Mainnet's busiest 60-block window from 3,701,100 to 3,708,779.
     #[test]
     fn the_busiest_measured_window_fits_the_transparent_lane() {
         const BUSIEST_WINDOW: u64 = 282;
