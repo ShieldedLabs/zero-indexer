@@ -560,6 +560,12 @@ this exists, keep hub restarts rare.
     (`MAX_PUBLISHES_IN_FLIGHT`), with a 10 s limit for each call. Against a hung
     indexer, it takes up to 10 s per 24 entries: about 430 s at the 1024-entry
     cap. Full free lanes alone, 576 entries, take about 240 s.
+  - With 216 proofs and their legs as well, 1008 entries, a flush against a
+    hung indexer takes about 420 s. That is above the 12-block mining margin
+    and the stale limit, each about 300 s. The hub does not poll the tip during
+    a flush, so after the stale limit it refuses submissions as `tip_stale`
+    until a poll after the flush sees a new block. When that indexer is the
+    only one, the last entries also go out after the mining margin.
 
   Thus the worst case at the cap is about 1,010 s, nearly 17 minutes, and a
   15-minute grace period is too short for it. Slow blocks make the holdoff

@@ -114,13 +114,13 @@ pub const MAX_QUEUE_BYTES: usize = 64 * 1024 * 1024;
 /// costs its sender about 2.6 core-seconds per entry. Honest migrations run
 /// about 15 per window network-wide.
 ///
-/// One window's [`PROVEN_FLUSH_BUDGET`] fills before this cap. Legs put back
-/// without their parents cost nothing and add to the count.
+/// One window's [`PROVEN_FLUSH_BUDGET`], with legs, fits if the lane starts
+/// empty. A leg put back keeps its slot, at no cost, for up to nine flushes.
 pub const PROVEN_LANE_ENTRIES: usize = 448;
 
 const _: () = assert!(
     PROVEN_LANE_ENTRIES >= 2 * PROVEN_FLUSH_BUDGET as usize,
-    "the proven lane must hold a full flush budget of one-unit proofs, each with its leg"
+    "an empty proven lane must hold a full flush budget of one-unit proofs, each with its leg"
 );
 
 /// The share for transparent-only spends that no held parent vouches for:

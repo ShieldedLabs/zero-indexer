@@ -26,7 +26,9 @@ changelog under `zero-indexer`.
   transparent-only spends, with a maximum of 282, so with every wallet behind a
   shim the hub would have refused about 740 of 8,677 (#116). A burst of free
   junk can now hold 560 entries. Against a hung indexer, a flush of full free
-  lanes takes about 240 s, up from about 60 s.
+  lanes takes about 240 s, up from about 60 s. With a full proven flush budget
+  as well it takes about 420 s, up from about 240 s, and past about 300 s the
+  hub refuses submissions as `tip_stale` until the flush ends.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.
