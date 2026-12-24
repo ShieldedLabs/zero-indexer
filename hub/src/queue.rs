@@ -57,7 +57,8 @@
 //! * **A holdoff after each relay.** After a non-empty flush, and from the
 //!   tip that made the hub ready, the next flush waits [`HOLDOFF_BLOCKS`].
 //!   Admission and requeue judge expiry at the later of the next boundary and
-//!   the end of that hold.
+//!   the end of that hold. Both judge the consensus branch at the block after
+//!   that height.
 //! * **Bytes are the budget, not entries.** Real Orchard migrations are 2 to
 //!   16 KB, so fixed-size slots would waste most of the budget and hand an
 //!   attacker a cheaper occupancy attack than the memory attack.
@@ -399,6 +400,9 @@ pub struct Entry {
     pub(crate) spends: Vec<OutPoint>,
     /// The ZIP 218 shielded cost, from [`Inspected::shielded_cost`].
     pub(crate) shielded_cost: u32,
+    /// From [`Inspected::branch`]. `None` for V4 and older, for a branch id
+    /// unknown to this build, and for bytes that fail to parse.
+    pub(crate) branch: Option<NetworkUpgrade>,
 }
 
 impl Entry {
@@ -576,6 +580,7 @@ impl Inner {
             has_child: false,
             spends: inspected.spends,
             shielded_cost: inspected.shielded_cost,
+            branch: inspected.branch,
         });
         txid
     }
@@ -717,6 +722,14 @@ impl Inner {
                 .any(|nullifier| self.nullifiers.contains_key(nullifier))
     }
 
+    /// The upgrade that the block after a flush at `at` uses. `None` means
+    /// that the branch check is off (regtest, a queue built by `new`).
+    fn branch_at(&self, at: u32) -> Option<NetworkUpgrade> {
+        self.branch_network
+            .as_ref()
+            .map(|network| NetworkUpgrade::current(network, Height(at.saturating_add(1))))
+    }
+
     /// The locked body of [`FlightGuard::requeue`], for flight `flight`.
     /// `draining` is read under the same lock.
     fn requeue(
@@ -728,10 +741,15 @@ impl Inner {
         mining_margin: u32,
         draining: bool,
     ) -> Requeued {
+        // A clean flush puts back two empty batches.
+        if entries.is_empty() {
+            return Requeued::default();
+        }
         // The observed tip, not the spent boundary. An entry already
         // acknowledged is not dropped because the cadence recorded a
         // boundary ahead of the chain.
         let at = self.flush_at(tip, flush_interval, draining, false);
+        let mined_from = self.branch_at(at);
 
         let mut out = Requeued::default();
         for mut entry in entries {
@@ -762,6 +780,16 @@ impl Inner {
             }
 
             entry.attempts = entry.attempts.saturating_add(1);
+
+            // The next scheduled flush is mined under a later upgrade. An
+            // entry signed for a later branch stays, because the observed tip
+            // can be below the chain.
+            if let (Some(branch), Some(mined_from)) = (entry.branch, mined_from) {
+                if branch < mined_from {
+                    out.dropped_branch += 1;
+                    continue;
+                }
+            }
 
             // Bounded, and this bound is what makes biasing every ambiguous
             // publish failure toward "retry" safe rather than reckless. Without
@@ -1058,9 +1086,11 @@ impl Inner {
         // that does not know an upgrade signs for the branch before it. Over
         // HTTP the shim hands this refusal to the wallet. A V4 transaction has
         // no branch id and is not judged here.
-        if let (Some(branch), Some(network)) = (inspected.branch, &self.branch_network) {
-            let mined_from = NetworkUpgrade::current(network, Height(at.saturating_add(1)));
-            if branch.branch_id() != mined_from.branch_id() {
+        if let Some(branch) = inspected.branch {
+            if self
+                .branch_at(at)
+                .is_some_and(|mined_from| branch != mined_from)
+            {
                 return Err(Admission::Refused(Refusal::Rejected));
             }
         }
@@ -1164,6 +1194,10 @@ pub struct Requeued {
     pub dropped_expired: usize,
     /// Dropped: out of attempts. On a stale hub the expiry may have passed.
     pub dropped_exhausted: usize,
+    /// Dropped: signed for a consensus branch that ends before the block
+    /// after the next scheduled flush. That branch can still be live on the
+    /// chain.
+    pub dropped_branch: usize,
     /// Dropped: from outside the flight, or altered while it was out. `flush`
     /// passes back its own batch unchanged, so a count here is a defect.
     pub dropped_foreign: usize,
@@ -1736,6 +1770,9 @@ impl FlightGuard<'_> {
     /// an entry whose bundle keys or nullifiers are not those the flight
     /// took. [`Requeued::dropped_foreign`] counts both.
     ///
+    /// An entry whose consensus branch ends before the block after the next
+    /// scheduled flush is dropped. [`Requeued::dropped_branch`] counts it.
+    ///
     /// The byte budget and the lane counts are charged again, and stay within
     /// their caps: admission during the flight charged the batch (see
     /// `Inner::flight_load`), so the queue refilled only into the room the
@@ -2096,6 +2133,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         });
         assert_eq!(
             q.admit(PROVEN_A_RESIGNED, 100, N, MARGIN),
@@ -2176,6 +2214,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         };
         q.note_anchor([&entry], 100);
         let beside = Entry {
@@ -2211,6 +2250,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         };
         q.note_anchor([&entry], 100);
         assert!(!q.anchor_due(&entry, 100, true));
@@ -2692,6 +2732,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         }
     }
 
@@ -3581,6 +3622,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         };
 
         // Tip 200 is past the entry's expiry of 150, so no future flush can
@@ -3765,6 +3807,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         });
         q.lock().remember_burn(keys[0]);
         assert_eq!(
@@ -3927,6 +3970,103 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
+        }
+    }
+
+    /// A queue that judges the branch on mainnet, with NU7 and NU8 heights.
+    fn judging_mainnet() -> (Queue, u32, u32) {
+        (
+            Queue::new().judging_branch_on(Some(ChainNetwork::Mainnet)),
+            activation_heights::mainnet::NU7.0,
+            activation_heights::mainnet::NU8.0,
+        )
+    }
+
+    #[test]
+    fn a_requeue_drops_an_entry_signed_for_a_branch_that_has_ended() {
+        // The hold of 22 blocks from `nu7 - 23` ends at `nu7 - 1`, later than
+        // the boundary at `nu7 - 15`. Block `nu7` uses NU7.
+        let (q, nu7, _) = judging_mainnet();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, nu7 - 25, 10, 10)));
+        let (batch, flight) = q.begin_flight(nu7 - 23, None);
+        assert_eq!(
+            flight.requeue(batch, nu7 - 23, 10, 10),
+            Requeued {
+                dropped_branch: 1,
+                ..Requeued::default()
+            }
+        );
+        assert!(q.is_empty());
+
+        // One block lower the hold ends at `nu7 - 2`. Block `nu7 - 1` uses
+        // NU6.3.
+        let (q, nu7, _) = judging_mainnet();
+        assert!(admitted(q.admit(V6_ORCHARD_ONLY, nu7 - 25, 10, 10)));
+        let (batch, flight) = q.begin_flight(nu7 - 24, None);
+        assert_eq!(
+            flight.requeue(batch, nu7 - 24, 10, 10),
+            Requeued {
+                held: 1,
+                ..Requeued::default()
+            }
+        );
+
+        // An entry signed for NU8 comes back at a stale observed tip. Block
+        // `nu8 - 2` uses NU7, and the entry stays.
+        let (q, _, nu8) = judging_mainnet();
+        assert!(admitted(q.admit(V7_PROVEN_A, nu8 - 5, 10, 10)));
+        let (batch, flight) = q.begin_flight(nu8 - 25, None);
+        assert_eq!(
+            flight.requeue(batch, nu8 - 25, 10, 10),
+            Requeued {
+                held: 1,
+                ..Requeued::default()
+            }
+        );
+
+        // An entry that carries no branch stays. A V4 transaction takes the
+        // same path.
+        let (q, nu7, _) = judging_mainnet();
+        assert!(admitted(q.admit(&junk(1), nu7 - 25, 10, 10)));
+        let (batch, flight) = q.begin_flight(nu7 - 23, None);
+        assert_eq!(
+            flight.requeue(batch, nu7 - 23, 10, 10),
+            Requeued {
+                held: 1,
+                ..Requeued::default()
+            }
+        );
+    }
+
+    #[test]
+    fn an_ended_branch_is_counted_before_a_passed_expiry() {
+        let (q, nu7, _) = judging_mainnet();
+        let entry = Entry {
+            branch: Some(NetworkUpgrade::Nu6_3),
+            ..returning(1, nu7)
+        };
+        let (batch, flight) = flown(&q, vec![entry], nu7 - 23);
+        assert_eq!(
+            flight.requeue(batch, nu7 - 23, 10, 10),
+            Requeued {
+                dropped_branch: 1,
+                ..Requeued::default()
+            }
+        );
+    }
+
+    #[test]
+    fn upgrades_activate_in_enum_order_on_each_judged_network() {
+        // The requeue rule compares upgrades with `<`.
+        for network in [Network::Mainnet, Network::Testnet] {
+            let upgrades: Vec<NetworkUpgrade> = branch_network(network)
+                .expect("a judged network")
+                .activation_list()
+                .into_values()
+                .collect();
+            assert!(upgrades.len() >= 2, "{upgrades:?}");
+            assert!(upgrades.windows(2).all(|pair| pair[0] < pair[1]));
         }
     }
 

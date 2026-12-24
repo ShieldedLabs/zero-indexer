@@ -38,14 +38,16 @@
 //! endpoint can still (a) shift flush timing within the plausible rate, about
 //! twice the flush rate in a burst and 9% faster over a day; (b) hold a steady
 //! lead of about 16 blocks, which refuses tight expiries for as long as it is
-//! held; (c) hold the tip still, or keep it jumping through the warm-up, which
+//! held, and which moves the branch drop of requeue earlier by the size of the
+//! lead in the flush intervals before an upgrade; (c) hold the tip still, or keep it jumping through the warm-up, which
 //! closes admission; (d) drip low answers slowly enough to keep liveness while
 //! the chain runs ahead, which can expire what is queued; and (e) pick any
 //! in-band height at boot, which sticks until the chain catches up. Indexers
 //! from several operators close (c) and (d),
 //! because the MAX follows the honest ones. (a), (b) and (e) need only the
 //! highest answer, so closing them takes a majority rule across independent
-//! operators. In Nym mode a refusal reaches neither shim nor wallet, so (b) and
+//! operators. Each of the three puts the tip ahead of the chain, so (a) and
+//! (e) also move that branch drop earlier. In Nym mode a refusal reaches neither shim nor wallet, so (b) and
 //! (c) are silent losses.
 
 // See queue.rs: a panic here is a fleet-wide privacy event, not a crash.
@@ -868,6 +870,7 @@ pub async fn flush(
         anchor_requeued = anchored.held,
         dropped_expired = requeued.dropped_expired,
         dropped_exhausted = requeued.dropped_exhausted,
+        dropped_branch = requeued.dropped_branch,
         elapsed_ms = started.elapsed().as_millis() as u64,
         "flush published"
     );
@@ -914,11 +917,13 @@ pub async fn flush(
     // not routine housekeeping.
     if requeued.dropped_expired > 0
         || requeued.dropped_exhausted > 0
+        || requeued.dropped_branch > 0
         || requeued.dropped_foreign > 0
     {
         tracing::error!(
             dropped_expired = requeued.dropped_expired,
             dropped_exhausted = requeued.dropped_exhausted,
+            dropped_branch = requeued.dropped_branch,
             dropped_foreign = requeued.dropped_foreign,
             reason = sample_failure.as_deref().unwrap_or(SPLIT_VERDICT),
             "gave up on migrations that could not be placed; they exist nowhere else"
@@ -926,11 +931,13 @@ pub async fn flush(
     }
     if anchored.dropped_expired > 0
         || anchored.dropped_exhausted > 0
+        || anchored.dropped_branch > 0
         || anchored.dropped_foreign > 0
     {
         tracing::error!(
             dropped_expired = anchored.dropped_expired,
             dropped_exhausted = anchored.dropped_exhausted,
+            dropped_branch = anchored.dropped_branch,
             dropped_foreign = anchored.dropped_foreign,
             "gave up on an unknown anchor; it exists nowhere else"
         );
@@ -2036,6 +2043,49 @@ mod tests {
         assert!(text.contains("unknown anchor"), "{text}");
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_requeue_that_drops_an_ended_branch_logs_the_give_up() {
+        use zebra_chain::parameters::{
+            constants::activation_heights::mainnet::NU7, Network, NetworkUpgrade,
+        };
+        for (answer, line) in [
+            (Answer::Status("14"), "could not be placed"),
+            (
+                Answer::Send(-26, "16: bad-txns-orchard-unknown-anchor"),
+                "unknown anchor",
+            ),
+        ] {
+            let queue = Arc::new(Queue::new().judging_branch_on(Some(Network::Mainnet)));
+            queue.hold_unscreened(crate::queue::Entry {
+                key: crate::queue::payload_hash(&junk(7)),
+                txid: None,
+                expiry: None,
+                tx_bytes: zeroize::Zeroizing::new(junk(7)),
+                attempts: 0,
+                received_height: NU7.0 - 1,
+                lane: Lane::Unverified,
+                bundle_keys: Vec::new(),
+                nullifiers: Vec::new(),
+                ironwood_nullifiers: 0..0,
+                transparent_outputs: 0,
+                has_child: false,
+                spends: Vec::new(),
+                shielded_cost: 0,
+                branch: Some(NetworkUpgrade::Nu6_3),
+            });
+            let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+            tip.observe(&[NU7.0 - 1]);
+            let mock = spawn_mock_indexer(vec![answer], Duration::ZERO).await;
+            let (guard, buf) = error_log(tracing::Level::ERROR);
+            let _ = flush(&queue, &client(mock.addr), &tip, BatchParams::default()).await;
+            drop(guard);
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(queue.is_empty());
+            assert!(text.contains("dropped_branch=1"), "{text}");
+            assert!(text.contains(line), "{text}");
+        }
+    }
+
     #[tokio::test]
     async fn a_transport_flavoured_grpc_status_is_held_but_invalid_argument_is_not() {
         // The same wire (a non-OK gRPC status) carries both kinds of failure;
@@ -2300,6 +2350,7 @@ mod tests {
             has_child: false,
             spends: Vec::new(),
             shielded_cost: 0,
+            branch: None,
         });
 
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
