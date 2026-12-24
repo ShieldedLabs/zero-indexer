@@ -1,6 +1,6 @@
 //! Client to the zero-indexer-hub.
 //!
-//! Two operations, both plain HTTP/1.1 POSTs (the hub is not a gRPC service),
+//! Three operations, all plain HTTP/1.1 POSTs (the hub is not a gRPC service),
 //! optionally over TLS authenticated by name exactly as the backend link is:
 //!
 //! * [`HubClient::submit`] (`POST /`) diverts a transaction the classifier marks to
@@ -11,6 +11,9 @@
 //!   by the hub (from its queue, or its own indexer) rather than the operator's.
 //!   This is what lets the shim keep no per-migration state: it recognises
 //!   nothing, and asks the hub every time.
+//! * [`HubClient::address_query`] (`POST /query/<method>`) sends a wallet's
+//!   transparent-address query to the hub, which answers it from its own
+//!   indexer, for the same reason.
 //!
 //! The TLS for this hop must advertise ALPN `http/1.1` (`BackendTls::new_http1`,
 //! wired in `main.rs`), NOT the `h2` the gRPC backend uses. Offering `h2` to the
@@ -18,7 +21,8 @@
 //!
 //! Each call dials fresh. Migrations and their lookups are infrequent, and a
 //! persistent multiplexed connection would itself be a standing side channel
-//! about this shim's activity.
+//! about this shim's activity. Address queries come with every wallet sync and
+//! cost a TLS handshake each; connection reuse is not built.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -45,6 +49,16 @@ const TRANSACTION_PATH: &str = "/transaction";
 /// Header carrying the transaction height on a `200` lookup reply.
 const TX_HEIGHT_HEADER: &str = "x-tx-height";
 
+/// The hub's address-query paths: this prefix, then the method name.
+const QUERY_PATH_PREFIX: &str = "/query/";
+
+/// Header carrying the gRPC status on a `200` address-query reply.
+const GRPC_STATUS_HEADER: &str = "x-grpc-status";
+
+/// Ceiling on an address query: above the hub's own 12 s budget for one, so
+/// the hub's answer usually arrives before this fires.
+const QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// The body of the hub's "no such transaction" `404`. Every hub with a lookup
 /// route has sent exactly these bytes since the route was added. A `404`
 /// with any other body is an error: a hub with its clearnet lookup path closed,
@@ -53,7 +67,7 @@ const TX_HEIGHT_HEADER: &str = "x-tx-height";
 /// as gone.
 const NOT_FOUND_BODY: &[u8] = b"transaction not found";
 
-/// Ceiling on a lookup: above the hub's own 10 s indexer timeout, so the hub's
+/// Ceiling on a lookup: above the hub's 12 s lookup budget, so the hub's
 /// 404/502 verdict usually arrives before this fires.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -113,6 +127,14 @@ pub enum Lookup {
     NotFound,
 }
 
+/// The hub's answer to a transparent-address query: a gRPC status and, when it
+/// is `0`, the reply messages with their gRPC length prefixes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryReply {
+    pub status: u16,
+    pub messages: Bytes,
+}
+
 #[derive(Deserialize)]
 struct HubResponse {
     disposition: String,
@@ -165,32 +187,10 @@ impl HubClient {
             }
         };
 
-        // The deadline covers the whole exchange -- connect, TLS handshake,
-        // request, response body -- not just the read. Each of those can stall
-        // independently, and a deadline around only one of them bounds nothing.
-        let attempt = async {
-            let stream = TcpStream::connect(self.addr).await?;
-            stream.set_nodelay(true)?;
-
-            let req = Request::builder()
-                .method("POST")
-                .uri("/")
-                .header(hyper::header::HOST, &self.authority)
-                .header(hyper::header::CONTENT_TYPE, "application/octet-stream")
-                .body(Full::new(Bytes::copy_from_slice(&frame)))?;
-
-            match &self.tls {
-                Some(tls) => {
-                    let stream = tls.connect(self.addr, stream).await?;
-                    round_trip(stream, req).await
-                }
-                None => round_trip(stream, req).await,
-            }
-        };
-
-        let (parts, body) = tokio::time::timeout(SUBMIT_TIMEOUT, attempt)
-            .await
-            .map_err(|_| -> BoxError { "hub submission timed out".into() })??;
+        let body = Bytes::copy_from_slice(&frame);
+        let (parts, body) = self
+            .post("/", body, SUBMIT_TIMEOUT, "hub submission timed out")
+            .await?;
 
         // The hub caps a clearnet submission body at its frame size and answers
         // `413` with a plain-text body, which would otherwise fail to parse as
@@ -229,29 +229,15 @@ impl HubClient {
     /// else, another `404` included, is an error, and the caller fails closed
     /// rather than falling back to the operator.
     pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<Lookup, BoxError> {
-        let attempt = async {
-            let stream = TcpStream::connect(self.addr).await?;
-            stream.set_nodelay(true)?;
-
-            let req = Request::builder()
-                .method("POST")
-                .uri(TRANSACTION_PATH)
-                .header(hyper::header::HOST, &self.authority)
-                .header(CONTENT_TYPE, "application/octet-stream")
-                .body(Full::new(Bytes::copy_from_slice(wire_hash)))?;
-
-            match &self.tls {
-                Some(tls) => {
-                    let stream = tls.connect(self.addr, stream).await?;
-                    round_trip(stream, req).await
-                }
-                None => round_trip(stream, req).await,
-            }
-        };
-
-        let (parts, body) = tokio::time::timeout(LOOKUP_TIMEOUT, attempt)
-            .await
-            .map_err(|_| -> BoxError { "hub lookup timed out".into() })??;
+        let body = Bytes::copy_from_slice(wire_hash);
+        let (parts, body) = self
+            .post(
+                TRANSACTION_PATH,
+                body,
+                LOOKUP_TIMEOUT,
+                "hub lookup timed out",
+            )
+            .await?;
 
         match parts.status {
             StatusCode::OK => {
@@ -278,6 +264,80 @@ impl HubClient {
             ),
             other => Err(format!("hub lookup: unexpected status {other}").into()),
         }
+    }
+
+    /// Send a transparent-address query to the hub: `request` is the request
+    /// message of `method` (`GetTaddressTxids` and so on), without the gRPC
+    /// length prefix. Only a `200` carrying `application/octet-stream` and a
+    /// gRPC status in [`GRPC_STATUS_HEADER`] is an answer. Anything else, a
+    /// `404` from an old hub or a closed clearnet hop included, is an error,
+    /// and the caller fails closed.
+    pub async fn address_query(
+        &self,
+        method: &str,
+        request: &[u8],
+    ) -> Result<QueryReply, BoxError> {
+        let path = format!("{QUERY_PATH_PREFIX}{method}");
+        let body = Bytes::copy_from_slice(request);
+        let (parts, body) = self
+            .post(&path, body, QUERY_TIMEOUT, "hub address query timed out")
+            .await?;
+
+        if parts.status != StatusCode::OK {
+            return Err(format!("hub address query: unexpected status {}", parts.status).into());
+        }
+        let octet_stream = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.starts_with("application/octet-stream"));
+        let status = parts
+            .headers
+            .get(GRPC_STATUS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.parse::<u16>().ok());
+        match status {
+            Some(status) if octet_stream => Ok(QueryReply {
+                status,
+                messages: body,
+            }),
+            _ => Err("hub address query: 200 without the expected reply shape".into()),
+        }
+    }
+
+    /// POST `body` to `path` on the hub over a fresh connection, and read the
+    /// reply. The deadline covers the whole exchange (connect, TLS handshake,
+    /// request, response body), because each of those can stall on its own.
+    async fn post(
+        &self,
+        path: &str,
+        body: Bytes,
+        deadline: Duration,
+        timed_out: &'static str,
+    ) -> Result<(http::response::Parts, Bytes), BoxError> {
+        let attempt = async {
+            let stream = TcpStream::connect(self.addr).await?;
+            stream.set_nodelay(true)?;
+
+            let req = Request::builder()
+                .method("POST")
+                .uri(path)
+                .header(hyper::header::HOST, &self.authority)
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .body(Full::new(body))?;
+
+            match &self.tls {
+                Some(tls) => {
+                    let stream = tls.connect(self.addr, stream).await?;
+                    round_trip(stream, req).await
+                }
+                None => round_trip(stream, req).await,
+            }
+        };
+
+        tokio::time::timeout(deadline, attempt)
+            .await
+            .map_err(|_| -> BoxError { timed_out.into() })?
     }
 }
 
@@ -335,6 +395,22 @@ impl HubTransport {
                 // fail closed rather than tell a wallet its transaction is gone.
                 LookupReply::Error => Err("hub could not answer the lookup".into()),
             },
+        }
+    }
+
+    /// Send a transparent-address query to the hub. Clearnet only: the mixnet
+    /// wire has no frame for it yet, so over Nym this is an error and the
+    /// caller fails closed.
+    pub async fn address_query(
+        &self,
+        method: &str,
+        request: &[u8],
+    ) -> Result<QueryReply, BoxError> {
+        match self {
+            HubTransport::Http(client) => client.address_query(method, request).await,
+            HubTransport::Nym(_) => {
+                Err("the hub answers transparent-address queries over clearnet only".into())
+            }
         }
     }
 }

@@ -27,9 +27,9 @@ The wallet's TLS session ends inside the shim enclave. To the wallet, the shim i
 
 | | Shim | PWS |
 |---|---|---|
-| Requests covered | Diverted sends and `GetTransaction`. A diverted send is a transaction with Orchard actions or Sapling data, or a transparent-only spend. Every other RPC reaches the operator. | **All requests: sync, queries, sends.** |
+| Requests covered | Diverted sends, `GetTransaction` and the six transparent-address RPCs. A diverted send is a transaction with Orchard actions or Sapling data, or a transparent-only spend. Every other RPC reaches the operator. | **All requests: sync, queries, sends.** |
 | Trust anchor | **Attestation: reproducible build, all three PCRs checkable by anyone.** | Operator separation: the relay operators and ZODL stay separate. |
-| Against an active operator | Caution's parent host sees the IP, upload size and timing. The operator sees forwarded queries, their timing, and the `SendTransaction` missing among them. With the wallet's transparent addresses, at today's batch size of one, that links the wallet to the published transaction ([threat model](THREAT-MODEL.md), Not protected). Larger batches give a conditional anonymity set. We advise against BYOC, which also hands the operator the parent host. | Linking needs a relay operator and ZODL to collude. The `zodl-ohttp` architecture doc leaves timing and size correlation by colluding operators unaddressed. |
+| Against an active operator | Caution's parent host sees the IP, upload size and timing. The operator sees forwarded queries, their timing, and the `SendTransaction` missing among them. The shim keeps the wallet's transparent addresses from the operator, which at today's batch size of one would link the wallet to the published transaction ([threat model](THREAT-MODEL.md), Not protected). Larger batches give a conditional anonymity set. We advise against BYOC, which also hands the operator the parent host. | Linking needs a relay operator and ZODL to collude. The `zodl-ohttp` architecture doc leaves timing and size correlation by colluding operators unaddressed. |
 | Wallet support | **Any wallet, zero changes.** | ZODL wallet only. On Android, Private is the default for new wallets and for wallets on Automatic since app 3.20.0. We found no iOS release with Private connection. |
 | Manual server | **Protected wherever the operator runs the shim with hub diversion on (phase 2).** A forward-only shim (phase 1) only classifies and logs ([OPERATORS.md](shim/deploy/caution/OPERATORS.md)). | Private covers ZODL's gateway only. In SDK 8.0.0, any other server used direct gRPC. The app 3.20.0 notes say that a custom server "stays unchanged". |
 | Where content concentrates | **Spread across operators.** | One gateway sees every PWS user's queries. |
@@ -49,7 +49,8 @@ Bold marks the stronger side of each row.
 
 ## Gaps to close
 
-- The transparent-address RPCs reach the operator: `GetTaddressTransactions`, `GetTaddressTxids`, `GetAddressUtxos`, `GetAddressUtxosStream`, `GetTaddressBalance` and `GetTaddressBalanceStream`. From them the operator recovers a diverted send's txid and value. The plan is to route them to the project indexer. [ENDPOINTS.md](shim/ENDPOINTS.md) lists the full INTERCEPT set. That set also contains the mempool RPCs and `GetLatestTreeState`.
+- The mempool RPCs and `GetLatestTreeState` reach the operator. [ENDPOINTS.md](shim/ENDPOINTS.md) lists the full INTERCEPT set.
+- The hub's indexer sees the transparent addresses that wallets query, and a clearnet hub sees which shim sent them. A Nym shim refuses those queries until the mixnet carries them.
 - The wallet's upload is unpadded, so its size matches it to a batch member. PWS pads its uploads.
 - A batch of one gives no anonymity set.
 

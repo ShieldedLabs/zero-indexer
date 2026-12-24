@@ -17,6 +17,24 @@ changelog under `zero-indexer`.
   Ironwood is used for each entry that has an Orchard or Sapling nullifier. An
   entry with Ironwood nullifiers only is counted as `unknown` at 44 when too
   few views have read Ironwood.
+- With a hub, the shim sends `GetTaddressTxids`, `GetTaddressTransactions`,
+  `GetTaddressBalance`, `GetTaddressBalanceStream`, `GetAddressUtxos` and
+  `GetAddressUtxosStream` to the hub, and the operator's indexer no longer
+  gets them. A wallet checks each TEX address it paid within about a day, and
+  that check had tied the wallet to the TEX payment's first leg. The hub
+  answers from its indexer at `POST /query/<method>`, behind
+  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight and 64 MiB of replies
+  waiting to be sent. A shim sends at most 4 at once and holds at most 64 MiB
+  of replies, apart from its request-body budget. A query past either limit
+  waits for a slot, up to 5 s in the shim and 3 s in the hub, and is then
+  answered `UNAVAILABLE`. A Nym shim answers the six
+  `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
+  this release in front of an older hub answers the six `UNAVAILABLE`.
+- Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose
+  history passes 4 MiB gets `RESOURCE_EXHAUSTED` on every history query that
+  covers it (`GetTaddressTxids`, `GetTaddressTransactions`, and the UTXO
+  queries once its UTXOs pass 4 MiB), and dust payments from anyone can push
+  an address there.
 
 ### Changed
 
