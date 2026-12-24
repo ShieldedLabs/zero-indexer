@@ -115,8 +115,8 @@ changes are in `src/admission.rs` and `src/queue.rs`:
 - The anchor, the nullifiers and each other check that needs chain state stay
   with the node. Thus a proof against the sender's own tree verifies here. It
   still costs the sender a proof, and that is the purpose.
-- The entry cap has three lanes, by the cost to forge an entry: proven (896),
-  transparent-only (112) and unverified (16). The unverified lane holds
+- The entry cap has three lanes, by the cost to forge an entry: proven (448),
+  transparent-only (560) and unverified (16). The unverified lane holds
   unparseable bytes, an unknown circuit era and a class that no honest shim
   sends.
 
