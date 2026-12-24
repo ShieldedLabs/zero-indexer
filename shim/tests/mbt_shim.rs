@@ -472,9 +472,9 @@ impl Harness {
             let backend = spawn_operator(operator.clone()).await?;
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let shim = listener.local_addr()?;
-            let diversion = Some(Arc::new(Diversion {
-                hub: NymHandle::new(req_tx, LOOKUP_TIMEOUT, LOOKUP_TIMEOUT, targets.clone()).into(),
-            }));
+            let diversion = Some(Arc::new(Diversion::new(
+                NymHandle::new(req_tx, LOOKUP_TIMEOUT, LOOKUP_TIMEOUT, targets.clone()).into(),
+            )));
             tokio::spawn(zero_indexer_shim::serve_with_shutdown(
                 listener,
                 backend,
