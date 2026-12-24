@@ -493,7 +493,9 @@ How long a burst lasts depends on the junk:
   up on migrations that could not be placed; they exist nowhere else`. Read its
   `reason` field, a sample failure from that flush. A verification error means
   that the junk is leaving. A transport failure means that an outage dropped
-  honest migrations. A small count is still lost migrations.
+  honest migrations. A small count is still lost migrations. A `dropped_branch`
+  count is entries signed for a consensus branch that ends before the next
+  flush. It occurs only in the flush intervals before a network upgrade.
 
 ## If the hub goes down: the single-hub recovery runbook
 

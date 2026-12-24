@@ -52,7 +52,8 @@ changelog under `zero-indexer`.
 
 - The hub judges the consensus branch again when a flush puts an entry back.
   It drops an entry whose branch ends before the block after the next
-  scheduled flush, and the flush line counts it as `dropped_branch` (#116).
+  scheduled flush. The `flush published` line and the two give-up lines count
+  it as `dropped_branch` (#116).
 - The `sapling_nullifiers` example grows its chunk again after a good read.
 - A clearnet shim (`--hub`) reports `diversion_configured: true` on
   `/nym-status`. It reported `false`, which read exactly like a forward-only

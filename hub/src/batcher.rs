@@ -39,16 +39,17 @@
 //! twice the flush rate in a burst and 9% faster over a day; (b) hold a steady
 //! lead of about 16 blocks, which refuses tight expiries for as long as it is
 //! held, and which moves the branch drop of requeue earlier by the size of the
-//! lead in the flush intervals before an upgrade; (c) hold the tip still, or keep it jumping through the warm-up, which
-//! closes admission; (d) drip low answers slowly enough to keep liveness while
-//! the chain runs ahead, which can expire what is queued; and (e) pick any
-//! in-band height at boot, which sticks until the chain catches up. Indexers
-//! from several operators close (c) and (d),
-//! because the MAX follows the honest ones. (a), (b) and (e) need only the
+//! lead in the flush intervals before an upgrade; (c) hold the tip still, or
+//! keep it jumping through the warm-up, which closes admission; (d) drip low
+//! answers slowly enough to keep liveness while the chain runs ahead, which can
+//! expire what is queued; and (e) pick any in-band height at boot, which sticks
+//! until the chain catches up. Indexers from several operators close (c) and
+//! (d), because the MAX follows the honest ones. (a), (b) and (e) need only the
 //! highest answer, so closing them takes a majority rule across independent
-//! operators. Each of the three puts the tip ahead of the chain, so (a) and
-//! (e) also move that branch drop earlier. In Nym mode a refusal reaches neither shim nor wallet, so (b) and
-//! (c) are silent losses.
+//! operators. Each of the three puts the tip ahead of the chain, so (a) and (e)
+//! also move that branch drop earlier. In Nym mode a refusal reaches neither
+//! shim nor wallet, so (b) and (c) are silent losses. A branch drop at requeue
+//! is silent in each mode, because the wallet already has its answer.
 
 // See queue.rs: a panic here is a fleet-wide privacy event, not a crash.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
