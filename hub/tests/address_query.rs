@@ -538,7 +538,7 @@ async fn stalled_bodies_and_unknown_methods_hold_no_query_slot() {
 }
 
 #[tokio::test]
-async fn queries_past_the_bound_are_refused_without_a_dial() {
+async fn a_query_past_the_bound_waits_then_is_refused_without_a_dial() {
     let accepted = Arc::new(AtomicUsize::new(0));
     let indexer = spawn_hanging_indexer_counting(accepted.clone()).await;
     let hub = spawn_hub(vec![indexer], true).await;
@@ -559,9 +559,14 @@ async fn queries_past_the_bound_are_refused_without_a_dial() {
     .expect("seven queries reach the indexer");
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
+    let asked = std::time::Instant::now();
     let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
 
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        asked.elapsed() >= std::time::Duration::from_secs(3),
+        "refused after the wait for a query slot"
+    );
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         7,

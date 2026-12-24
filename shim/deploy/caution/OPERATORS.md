@@ -226,11 +226,13 @@ closed. Ask Shielded Labs which mode the hub runs. On
 `https://<hub-domain>/nym-status`, `mixnet_connected: true` means Nym mode. A
 clearnet hub, or a Nym hub with a dead client, shows `false`. At this time, a
 hub in a Nitro enclave answers a Nym lookup in 30 to 90 s, and a clearnet
-lookup in seconds. A clearnet shim sends the six transparent-address methods
-to the hub. A Nym shim answers them `UNAVAILABLE`, because the mixnet does not
-carry them yet. A reply over 4 MiB is `RESOURCE_EXHAUSTED`: an address whose
-history passes 4 MiB gets it on every history query that covers it, and dust
-payments from anyone can push an address there.
+lookup in seconds. A clearnet shim sends the six transparent-address methods to
+the hub. A Nym shim answers them `UNAVAILABLE`, because the mixnet does not
+carry them yet. At most 4 of these queries are at the hub at once. More wait up
+to 5 s for their turn and are then answered `UNAVAILABLE`. A reply over 4 MiB
+is `RESOURCE_EXHAUSTED`: an address whose history passes 4 MiB gets it on every
+history query that covers it, and dust payments from anyone can push an address
+there.
 
 **Clearnet mode.** Add these flags to `assemble-caution.sh`:
 

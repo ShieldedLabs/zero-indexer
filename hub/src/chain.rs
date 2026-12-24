@@ -108,10 +108,11 @@ const GET_ADDRESS_UTXOS: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAdd
 const GET_ADDRESS_UTXOS_STREAM: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetAddressUtxosStream";
 
-/// Ceiling on answering one [`AddressQuery`], over every endpoint it tries. It
-/// stays under the shim's 15 s query timeout, so the shim reads the hub's
-/// answer rather than its own timeout.
-const ADDRESS_QUERY_BUDGET: Duration = Duration::from_secs(12);
+/// Ceiling on answering one [`AddressQuery`], over every endpoint it tries. The
+/// server counts the wait for a query slot against it too. It stays under the
+/// shim's 15 s query timeout, so the shim reads the hub's answer rather than
+/// its own timeout.
+pub(crate) const ADDRESS_QUERY_BUDGET: Duration = Duration::from_secs(12);
 
 /// Ceiling on one transaction lookup, the wait for an indexer slot and the
 /// calls together. It stays under the shim's 15 s lookup timeout, so the shim

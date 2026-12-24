@@ -42,14 +42,14 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response};
 use http_body::{Body, Frame};
 use http_body_util::BodyExt;
 use prost::Message;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use zero_indexer_proto::service::{
     Address, AddressList, Balance, GetAddressUtxosArg, GetAddressUtxosReply,
     GetAddressUtxosReplyList, RawTransaction, SendResponse, TransparentAddressBlockFilter,
@@ -76,9 +76,9 @@ use crate::BoxError;
 /// `GetTransaction` goes to the hub regardless.
 pub struct Diversion {
     pub hub: HubTransport,
-    /// [`MAX_ADDRESS_QUERIES_IN_FLIGHT`]: held from the hub call until the reply
-    /// is charged to `replies`.
-    address_queries: Semaphore,
+    /// A slot is held from the hub call until the reply is charged to
+    /// `replies`.
+    address_queries: QuerySlots,
     /// [`REPLY_BUDGET_BYTES`], for the hub's address-query replies.
     replies: BodyBudget,
 }
@@ -91,17 +91,52 @@ impl Diversion {
     fn with_reply_budget(hub: HubTransport, replies: BodyBudget) -> Self {
         Self {
             hub,
-            address_queries: Semaphore::new(MAX_ADDRESS_QUERIES_IN_FLIGHT),
+            address_queries: QuerySlots::new(),
             replies,
         }
     }
 }
 
-/// How many address queries may wait on the hub at once. A reply is buffered
+/// How many address queries may be at the hub at once. A reply is buffered
 /// whole, up to 4 MiB, before it is charged to [`REPLY_BUDGET_BYTES`], so this
 /// bounds the buffers outside it. Half the hub's 8, so that one shim cannot
 /// hold every query slot of a hub that serves several.
 const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 4;
+
+/// How many address queries may wait for one of those slots. Wallets sync when
+/// a block arrives, so queries come in bursts, and one refused query ends a
+/// wallet's sync. At 0.3 s a query, four slots clear 64 in about
+/// [`QUERY_SLOT_WAIT`], so a longer line would only time out. Each one holds a
+/// request of at most [`MAX_ADDRESS_QUERY_BYTES`].
+const MAX_ADDRESS_QUERIES_WAITING: usize = 64;
+
+/// How long an address query waits for a slot before it is refused.
+const QUERY_SLOT_WAIT: Duration = Duration::from_secs(5);
+
+/// The address-query slots, and the bounded line for them.
+struct QuerySlots {
+    in_flight: Semaphore,
+    waiting: Semaphore,
+}
+
+impl QuerySlots {
+    fn new() -> Self {
+        Self {
+            in_flight: Semaphore::new(MAX_ADDRESS_QUERIES_IN_FLIGHT),
+            waiting: Semaphore::new(MAX_ADDRESS_QUERIES_WAITING),
+        }
+    }
+
+    /// A slot, in order of arrival. `None` when the line is full, or when no
+    /// slot came free within [`QUERY_SLOT_WAIT`].
+    async fn take(&self) -> Option<SemaphorePermit<'_>> {
+        let _place = self.waiting.try_acquire().ok()?;
+        tokio::time::timeout(QUERY_SLOT_WAIT, self.in_flight.acquire())
+            .await
+            .ok()?
+            .ok()
+    }
+}
 
 /// Bytes of address-query replies the shim holds at once, apart from
 /// [`BODY_BUDGET_BYTES`]. A wallet that does not read a reply keeps its charge
@@ -938,7 +973,7 @@ pub(crate) async fn address_query(
         }
     };
 
-    let Ok(_in_flight) = diversion.address_queries.try_acquire() else {
+    let Some(_in_flight) = diversion.address_queries.take().await else {
         return Ok(grpc_error(
             GRPC_UNAVAILABLE,
             &format!("zero-indexer-shim: {name}: too many address queries in flight"),
@@ -1692,6 +1727,52 @@ mod tests {
             }
         });
         addr
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_waits_for_a_slot_and_gives_up_after_the_wait() {
+        let slots = QuerySlots::new();
+        let mut held = Vec::new();
+        for _ in 0..MAX_ADDRESS_QUERIES_IN_FLIGHT {
+            held.push(slots.take().await.unwrap());
+        }
+        let start = tokio::time::Instant::now();
+        assert!(slots.take().await.is_none());
+        assert_eq!(start.elapsed(), QUERY_SLOT_WAIT);
+
+        let freed = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            held.pop();
+        };
+        let start = tokio::time::Instant::now();
+        let (slot, ()) = tokio::join!(slots.take(), freed);
+        assert!(slot.is_some());
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_line_refuses_at_once_and_a_wallet_that_leaves_frees_its_place() {
+        let slots = Arc::new(QuerySlots::new());
+        let mut held = Vec::new();
+        for _ in 0..MAX_ADDRESS_QUERIES_IN_FLIGHT {
+            held.push(slots.take().await.unwrap());
+        }
+        let line: Vec<_> = (0..MAX_ADDRESS_QUERIES_WAITING)
+            .map(|_| {
+                let slots = slots.clone();
+                tokio::spawn(async move { slots.take().await.is_some() })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.waiting.available_permits(), 0);
+
+        let start = tokio::time::Instant::now();
+        assert!(slots.take().await.is_none());
+        assert_eq!(start.elapsed(), Duration::ZERO, "the line is full");
+
+        line[0].abort();
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert_eq!(slots.waiting.available_permits(), 1);
     }
 
     #[tokio::test]

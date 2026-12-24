@@ -25,7 +25,9 @@ changelog under `zero-indexer`.
   answers from its indexer at `POST /query/<method>`, behind
   `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight and 64 MiB of replies
   waiting to be sent. A shim sends at most 4 at once and holds at most 64 MiB
-  of replies, apart from its request-body budget. A Nym shim answers the six
+  of replies, apart from its request-body budget. A query past either limit
+  waits for a slot, up to 5 s in the shim and 3 s in the hub, and is then
+  answered `UNAVAILABLE`. A Nym shim answers the six
   `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
   this release in front of an older hub answers the six `UNAVAILABLE`.
 - Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose

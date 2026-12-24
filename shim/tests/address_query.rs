@@ -22,7 +22,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use prost::Message;
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use zero_indexer_proto::service::{
     Address, AddressList, Balance, BlockId, BlockRange, GetAddressUtxosArg, GetAddressUtxosReply,
     GetAddressUtxosReplyList, RawTransaction, TransparentAddressBlockFilter,
@@ -57,6 +57,8 @@ enum HubAnswer {
     PathNotFound,
     /// No reply: the request is recorded and the connection held open.
     Hang,
+    /// `200` with status 0 and no messages, once a permit is free.
+    Gated(Arc<Semaphore>),
 }
 
 impl HubAnswer {
@@ -89,8 +91,12 @@ async fn spawn_mock_hub(answer: HubAnswer, seen: Seen) -> SocketAddr {
                                 let path = req.uri().path().to_owned();
                                 let body = req.into_body().collect().await.unwrap().to_bytes();
                                 seen.lock().unwrap().push((path, body.to_vec()));
-                                if matches!(answer, HubAnswer::Hang) {
-                                    std::future::pending::<()>().await;
+                                match &answer {
+                                    HubAnswer::Hang => std::future::pending::<()>().await,
+                                    HubAnswer::Gated(gate) => {
+                                        gate.acquire().await.unwrap().forget()
+                                    }
+                                    _ => {}
                                 }
                                 Ok::<_, Infallible>(hub_reply(&answer))
                             }
@@ -120,6 +126,7 @@ fn hub_reply(answer: &HubAnswer) -> Response<Full<Bytes>> {
             .status(404)
             .body(Full::new(Bytes::from("unknown path")))
             .unwrap(),
+        HubAnswer::Gated(_) => hub_reply(&HubAnswer::ok(Vec::new())),
         HubAnswer::Hang => unreachable!("a hanging hub never replies"),
     }
 }
@@ -159,7 +166,7 @@ async fn spawn_diverting_shim(backend: SocketAddr, hub: SocketAddr) -> SocketAdd
 }
 
 /// Call `method` on `shim` with `body`, already framed.
-async fn call(shim: SocketAddr, method: &str, body: Bytes) -> GrpcReply {
+async fn call(shim: SocketAddr, method: &'static str, body: Bytes) -> GrpcReply {
     let mut sender = connect_h2(shim).await;
     let path = format!("{SERVICE}/{method}");
     grpc_call(&mut sender, shim, &path, Full::new(body).boxed()).await
@@ -493,7 +500,38 @@ async fn over_the_mixnet_the_six_fail_closed_and_dial_no_one() {
 }
 
 #[tokio::test]
-async fn queries_past_the_in_flight_bound_fail_closed_without_reaching_the_hub() {
+async fn a_burst_past_the_in_flight_bound_waits_and_is_all_answered() {
+    let gate = Arc::new(Semaphore::new(0));
+    let seen: Seen = Arc::default();
+    let hub = spawn_mock_hub(HubAnswer::Gated(gate.clone()), seen.clone()).await;
+    let backend_conns = Arc::new(AtomicUsize::new(0));
+    let backend = spawn_counting_backend(backend_conns.clone()).await;
+    let shim = spawn_diverting_shim(backend, hub).await;
+    let body = grpc_frame(&history_filter());
+
+    let calls: Vec<_> = (0..20)
+        .map(|_| tokio::spawn(call(shim, "GetTaddressTxids", body.clone())))
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.lock().unwrap().len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("four queries reach the hub");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(seen.lock().unwrap().len(), 4, "the rest wait in the shim");
+
+    gate.add_permits(20);
+    for call in calls {
+        assert_eq!(call.await.unwrap().status, 0);
+    }
+    assert_eq!(seen.lock().unwrap().len(), 20);
+    assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_query_past_the_in_flight_bound_waits_then_fails_closed() {
     let seen: Seen = Arc::default();
     let hub = spawn_mock_hub(HubAnswer::Hang, seen.clone()).await;
     let backend_conns = Arc::new(AtomicUsize::new(0));
@@ -513,9 +551,14 @@ async fn queries_past_the_in_flight_bound_fail_closed_without_reaching_the_hub()
     .await
     .expect("four queries reach the hub");
 
+    let asked = std::time::Instant::now();
     let reply = call(shim, method, body).await;
 
     assert_eq!(reply.status, 14);
+    assert!(
+        asked.elapsed() >= Duration::from_secs(5),
+        "refused after the wait for a slot"
+    );
     assert_eq!(
         seen.lock().unwrap().len(),
         4,

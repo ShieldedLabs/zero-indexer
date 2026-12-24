@@ -41,7 +41,7 @@ use tokio::net::TcpListener;
 use zeroize::Zeroizing;
 
 use crate::batcher::{BatchParams, TipTracker};
-use crate::chain::{AddressAnswer, AddressQuery, ChainClient, TxLookup};
+use crate::chain::{AddressAnswer, AddressQuery, ChainClient, TxLookup, ADDRESS_QUERY_BUDGET};
 use crate::queue::{Admission, Queue, Refusal, MAX_TX_BYTES};
 use crate::BoxError;
 
@@ -98,12 +98,46 @@ const QUERY_PATH_PREFIX: &str = "/query/";
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 
 /// How many clearnet address queries may be in flight at once. Past the bound a
-/// query is refused, as a lookup is. Inside it, each query also waits for one of
+/// query waits ([`QuerySlots`]). Inside it, each query also waits for one of
 /// the indexer slots it shares with every lookup
 /// (`chain::MAX_LOOKUP_AND_QUERY_CALLS`), so publishes, lookups and queries
 /// together stay inside Zinder's 32. A slot frees when the indexer answers, so
 /// a client that is slow to read its reply holds none.
 const MAX_CONCURRENT_HTTP_QUERIES: usize = 8;
+
+/// How many address queries may wait for a query slot. A shim sends 4 at once,
+/// so this holds the line of 8 more shims. Each one keeps its connection open,
+/// so the bound leaves the rest of [`MAX_INFLIGHT_CONNECTIONS`] to submissions.
+const MAX_WAITING_HTTP_QUERIES: usize = 32;
+
+/// How long an address query waits for a query slot before it is refused. The
+/// wait counts against [`ADDRESS_QUERY_BUDGET`].
+const QUERY_SLOT_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The address-query slots, and the bounded line for them.
+struct QuerySlots {
+    in_flight: tokio::sync::Semaphore,
+    waiting: tokio::sync::Semaphore,
+}
+
+impl QuerySlots {
+    fn new(in_flight: usize, waiting: usize) -> Self {
+        Self {
+            in_flight: tokio::sync::Semaphore::new(in_flight),
+            waiting: tokio::sync::Semaphore::new(waiting),
+        }
+    }
+
+    /// A slot, in order of arrival. `None` when the line is full, or when no
+    /// slot came free within [`QUERY_SLOT_WAIT`].
+    async fn take(&self) -> Option<tokio::sync::SemaphorePermit<'_>> {
+        let _place = self.waiting.try_acquire().ok()?;
+        tokio::time::timeout(QUERY_SLOT_WAIT, self.in_flight.acquire())
+            .await
+            .ok()?
+            .ok()
+    }
+}
 
 /// Bytes of address-query replies the hub holds while it sends them. Each
 /// reply holds its length here until hyper has taken its last chunk or dropped
@@ -662,7 +696,10 @@ pub async fn serve(listener: TcpListener, hub: Hub, options: ServeOptions) -> Re
     // bound without having to know it exists. There is no configuration for it:
     // an operator who could raise it could re-open the hole.
     let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_LOOKUPS));
-    let queries = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_HTTP_QUERIES));
+    let queries = std::sync::Arc::new(QuerySlots::new(
+        MAX_CONCURRENT_HTTP_QUERIES,
+        MAX_WAITING_HTTP_QUERIES,
+    ));
     let replies = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_REPLY_BYTES));
     let inflight = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_INFLIGHT_CONNECTIONS));
     tracing::info!(
@@ -761,7 +798,7 @@ async fn handle(
     hub: Hub,
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
-    queries: std::sync::Arc<tokio::sync::Semaphore>,
+    queries: std::sync::Arc<QuerySlots>,
     replies: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<Response<Reply>, Infallible> {
     let mut held = None;
@@ -820,7 +857,7 @@ async fn route(
     hub: Hub,
     options: ServeOptions,
     lookups: std::sync::Arc<tokio::sync::Semaphore>,
-    queries: std::sync::Arc<tokio::sync::Semaphore>,
+    queries: std::sync::Arc<QuerySlots>,
     replies: std::sync::Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -970,7 +1007,7 @@ async fn address_query(
     req: Request<Incoming>,
     hub: Hub,
     method: &str,
-    queries: &Arc<tokio::sync::Semaphore>,
+    queries: &QuerySlots,
     replies: &Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
@@ -995,30 +1032,33 @@ async fn address_query(
 }
 
 /// Await `answer`, the indexer's answer to one address query, in a query slot,
-/// and shape it as the reply. The slot frees when the indexer answers. The
+/// and shape it as the reply. The wait for the slot and the answer together end
+/// within [`ADDRESS_QUERY_BUDGET`]. The slot frees when the indexer answers. The
 /// reply's bytes are charged to `replies` and the charge goes into `held`, for
 /// the reply body to keep until it is sent.
 async fn answer_in_slot<E>(
     answer: impl std::future::Future<Output = Result<AddressAnswer, E>>,
-    queries: &Arc<tokio::sync::Semaphore>,
+    queries: &QuerySlots,
     replies: &Arc<tokio::sync::Semaphore>,
     held: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> Response<Full<Bytes>> {
-    let Ok(slot) = queries.clone().try_acquire_owned() else {
+    let deadline = tokio::time::Instant::now() + ADDRESS_QUERY_BUDGET;
+    let Some(slot) = queries.take().await else {
         tracing::warn!(
             limit = MAX_CONCURRENT_HTTP_QUERIES,
-            "address query refused: every query slot is held"
+            waiting = MAX_WAITING_HTTP_QUERIES,
+            "address query refused: no query slot came free"
         );
         return text(
             StatusCode::SERVICE_UNAVAILABLE,
             "too many address queries in flight",
         );
     };
-    let answer = answer.await;
+    let answer = tokio::time::timeout_at(deadline, answer).await;
     drop(slot);
 
     match answer {
-        Ok(AddressAnswer::Messages(body)) => {
+        Ok(Ok(AddressAnswer::Messages(body))) => {
             let charge = u32::try_from(body.len())
                 .ok()
                 .and_then(|bytes| replies.clone().try_acquire_many_owned(bytes).ok());
@@ -1036,7 +1076,7 @@ async fn answer_in_slot<E>(
             tracing::debug!(source = "indexer", "address query answered");
             address_answer(0, body)
         }
-        Ok(AddressAnswer::Status(code)) => {
+        Ok(Ok(AddressAnswer::Status(code))) => {
             tracing::debug!(
                 source = "indexer",
                 code,
@@ -1044,7 +1084,7 @@ async fn answer_in_slot<E>(
             );
             address_answer(code, Bytes::new())
         }
-        Err(_) => {
+        Ok(Err(_)) | Err(_) => {
             tracing::debug!(source = "indexer_error", "address query failed");
             text(StatusCode::BAD_GATEWAY, "indexer unavailable")
         }
@@ -1211,13 +1251,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_query_slot_frees_when_the_indexer_answers_and_the_reply_holds_its_bytes() {
-        let queries = Arc::new(tokio::sync::Semaphore::new(1));
+        let queries = Arc::new(QuerySlots::new(1, 1));
         let replies = Arc::new(tokio::sync::Semaphore::new(100));
         let answer = |len: usize| {
             let queries = queries.clone();
             async move {
                 assert_eq!(
-                    queries.available_permits(),
+                    queries.in_flight.available_permits(),
                     0,
                     "the indexer call holds the slot"
                 );
@@ -1229,7 +1269,7 @@ mod tests {
         let unsent = answer_in_slot(answer(60), &queries, &replies, &mut held).await;
         assert_eq!(unsent.status(), StatusCode::OK);
         assert_eq!(
-            queries.available_permits(),
+            queries.in_flight.available_permits(),
             1,
             "free before the reply is sent"
         );
@@ -1239,7 +1279,7 @@ mod tests {
         let refused = answer_in_slot(answer(60), &queries, &replies, &mut none).await;
         assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(none.is_none(), "a refused reply holds nothing");
-        assert_eq!(queries.available_permits(), 1);
+        assert_eq!(queries.in_flight.available_permits(), 1);
         assert_eq!(replies.available_permits(), 40);
 
         let mut reply = Reply {
@@ -1248,6 +1288,62 @@ mod tests {
         };
         while reply.frame().await.is_some() {}
         assert_eq!(replies.available_permits(), 100);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_past_the_slots_waits_for_one_and_is_answered() {
+        let queries = QuerySlots::new(1, 1);
+        let replies = Arc::new(tokio::sync::Semaphore::new(100));
+        let answer = |after: std::time::Duration| async move {
+            tokio::time::sleep(after).await;
+            Ok::<_, Infallible>(AddressAnswer::Messages(Bytes::new()))
+        };
+        let (mut first, mut second) = (None, None);
+        let start = tokio::time::Instant::now();
+        let each = std::time::Duration::from_secs(1);
+        let (one, two) = tokio::join!(
+            answer_in_slot(answer(each), &queries, &replies, &mut first),
+            answer_in_slot(answer(each), &queries, &replies, &mut second),
+        );
+        assert_eq!(one.status(), StatusCode::OK);
+        assert_eq!(two.status(), StatusCode::OK);
+        assert_eq!(start.elapsed(), 2 * each, "one at a time");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_is_refused_after_the_wait_or_at_once_when_the_line_is_full() {
+        let queries = QuerySlots::new(1, 1);
+        let held = queries.take().await.unwrap();
+        let start = tokio::time::Instant::now();
+        let (waited, over) = tokio::join!(queries.take(), async {
+            let over = queries.take().await.is_none();
+            (over, start.elapsed())
+        });
+        assert!(waited.is_none());
+        assert_eq!(start.elapsed(), QUERY_SLOT_WAIT);
+        assert_eq!(over, (true, std::time::Duration::ZERO), "the line is full");
+        drop(held);
+        assert!(queries.take().await.is_some(), "a refused query leaves");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_wait_for_a_slot_counts_against_the_query_budget() {
+        let queries = QuerySlots::new(1, 1);
+        let replies = Arc::new(tokio::sync::Semaphore::new(100));
+        let never = std::future::pending::<Result<AddressAnswer, Infallible>>();
+        let held = queries.take().await.unwrap();
+        let start = tokio::time::Instant::now();
+        let mut none = None;
+        let (response, ()) = tokio::join!(
+            answer_in_slot(never, &queries, &replies, &mut none),
+            async {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                drop(held);
+            }
+        );
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(start.elapsed(), ADDRESS_QUERY_BUDGET);
+        assert_eq!(queries.in_flight.available_permits(), 1);
     }
 
     #[test]
