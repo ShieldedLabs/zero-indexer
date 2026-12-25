@@ -846,6 +846,8 @@ pub async fn flush(
     // publishing can take the whole call budget, and expiry is judged on the
     // height after it.
     let height = tip.observed_height();
+    // Counted before requeue, which can drop some of them.
+    let unplaced_count = unplaced.len();
     let requeued = flight.requeue(
         unplaced,
         height,
@@ -903,9 +905,13 @@ pub async fn flush(
     //
     // Only meaningful with one endpoint. With several, a partial failure is
     // ordinary and this would cry wolf on every routine outage.
-    if chain.endpoint_count() == 1 && achieved >= 1 && requeued.held >= 1 {
+    //
+    // The count is what the endpoint left unplaced. Requeue can drop some of
+    // those entries, and the endpoint still chose them.
+    if chain.endpoint_count() == 1 && achieved >= 1 && unplaced_count >= 1 {
         tracing::error!(
             achieved_batch_size = achieved,
+            unplaced = unplaced_count,
             requeued = requeued.held,
             "SELECTIVE HOLD-BACK: one indexer placed part of a simultaneous batch and \
              held the rest. An outage cannot do this; the endpoint is choosing what \
@@ -2045,6 +2051,66 @@ mod tests {
         assert!(text.contains("unknown anchor"), "{text}");
     }
 
+    /// An entry of junk bytes that skips the screen, for a requeue to judge.
+    fn unscreened(
+        seed: u8,
+        received_height: u32,
+        expiry: Option<u32>,
+        branch: Option<zebra_chain::parameters::NetworkUpgrade>,
+    ) -> crate::queue::Entry {
+        crate::queue::Entry {
+            key: crate::queue::payload_hash(&junk(seed)),
+            txid: None,
+            expiry,
+            tx_bytes: zeroize::Zeroizing::new(junk(seed)),
+            attempts: 0,
+            received_height,
+            lane: Lane::Unverified,
+            bundle_keys: Vec::new(),
+            nullifiers: Vec::new(),
+            ironwood_nullifiers: 0..0,
+            transparent_outputs: 0,
+            has_child: false,
+            spends: Vec::new(),
+            shielded_cost: 0,
+            branch,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_hold_back_is_reported_when_requeue_drops_the_entry_held_back() {
+        use zebra_chain::parameters::{
+            constants::activation_heights::mainnet::NU7, Network, NetworkUpgrade,
+        };
+        // One endpoint places one entry and answers the other with a transport
+        // status. Requeue then drops that entry: for its branch in the first
+        // case, and for its expiry in the second.
+        let at = NU7.0 - 45;
+        for (network, expiry, branch) in [
+            (Some(Network::Mainnet), None, Some(NetworkUpgrade::Nu6_3)),
+            (None, Some(at + 1), None),
+        ] {
+            let queue = Arc::new(Queue::new().judging_branch_on(network));
+            for seed in [1, 2] {
+                queue.hold_unscreened(unscreened(seed, at, expiry, branch));
+            }
+            let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+            tip.observe(&[at]);
+            let mock = spawn_mock_indexer(
+                vec![Answer::Send(0, "txid"), Answer::Status("14")],
+                Duration::ZERO,
+            )
+            .await;
+            let (guard, buf) = error_log(tracing::Level::ERROR);
+            let _ = flush(&queue, &client(mock.addr), &tip, BatchParams::default()).await;
+            drop(guard);
+            let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+            assert!(queue.is_empty());
+            assert!(text.contains("SELECTIVE HOLD-BACK"), "{text}");
+            assert!(text.contains("unplaced=1"), "{text}");
+        }
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn a_requeue_that_drops_an_ended_branch_logs_the_give_up() {
         use zebra_chain::parameters::{
@@ -2058,23 +2124,7 @@ mod tests {
             ),
         ] {
             let queue = Arc::new(Queue::new().judging_branch_on(Some(Network::Mainnet)));
-            queue.hold_unscreened(crate::queue::Entry {
-                key: crate::queue::payload_hash(&junk(7)),
-                txid: None,
-                expiry: None,
-                tx_bytes: zeroize::Zeroizing::new(junk(7)),
-                attempts: 0,
-                received_height: NU7.0 - 1,
-                lane: Lane::Unverified,
-                bundle_keys: Vec::new(),
-                nullifiers: Vec::new(),
-                ironwood_nullifiers: 0..0,
-                transparent_outputs: 0,
-                has_child: false,
-                spends: Vec::new(),
-                shielded_cost: 0,
-                branch: Some(NetworkUpgrade::Nu6_3),
-            });
+            queue.hold_unscreened(unscreened(7, NU7.0 - 1, None, Some(NetworkUpgrade::Nu6_3)));
             let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
             tip.observe(&[NU7.0 - 1]);
             let mock = spawn_mock_indexer(vec![answer], Duration::ZERO).await;
