@@ -183,10 +183,6 @@ module protocol {
   pure def fromHub(s: System, client: Addr): Set[Msg] =
     s.net.filter(mail => mail.src == HubAddr and mail.dst == client).map(mail => mail.msg)
 
-  /// The acks the hub has sent `client`.
-  pure def acks(s: System, client: Addr): Set[{ nonce: Nonce, ack: WireAck }] =
-    s.fromHub(client).filterMap(msg => match msg { | Ack(ack) => Some(ack) | _ => None })
-
   /// The lookups `client` has addressed to the hub.
   pure def lookups(s: System, client: Addr): Set[{ nonce: Nonce, txid: TxId }] =
     s.toHub(client).filterMap(msg => match msg { | Lookup(lookup) => Some(lookup) | _ => None })
@@ -276,19 +272,19 @@ module protocol {
       | ShimErrorOutput(_) => stepped
     }
 
-  /// The system after the hub answered `answer` to the request `mail`. The
-  /// reply goes back to its sender under its nonce.
+  /// The system after the hub answered `answer` to the request `mail`. A lookup
+  /// reply goes back to its sender under its nonce. A submission gets no frame.
   pure def hubReplied(s: System, mail: Mail, answer: AAnswer): System =
     val nonce = match mail.msg {
-      | Submit(submit) => submit.nonce
       | Lookup(lookup) => lookup.nonce
       | _ => 0
     }
-    val msg = match answer.reply {
-      | AAck(ack) => Ack({ nonce: nonce, ack: ack })
-      | AWire(reply) => LookupReply({ nonce: nonce, reply: reply })
+    val replied = { ...s, hub: answer.hub }
+    match answer.reply {
+      | ASilent => replied
+      | AWire(reply) =>
+        replied.posted(Set({ src: HubAddr, dst: mail.src, msg: LookupReply({ nonce: nonce, reply: reply }) }))
     }
-    { ...s, hub: answer.hub }.posted(Set({ src: HubAddr, dst: mail.src, msg: msg }))
 
   /// The request a frame carries. `answer` is what the hub's indexer would say
   /// to a lookup. Reply frames are not requests and give nothing.
@@ -1101,17 +1097,17 @@ module protocol {
     walletGetWith(query)
 
   /// `client`'s submission of `payload` under `nonce` reaches the hub, which
-  /// answers `ack`, and queues the payload if it accepts it.
-  action answerSubmitFrom(client: Addr, nonce: Nonce, payload: Payload, ack: WireAck): bool =
+  /// queues the payload if it accepts it. Nothing is sent back.
+  action answerSubmitFrom(client: Addr, nonce: Nonce, payload: Payload, accepted: bool): bool =
     hubReceiveWith(
       { src: client, dst: HubAddr, msg: Submit({ nonce: nonce, payload: payload }) },
       INotFound,
-      { hub: if (ack == WAccepted) { ...s.hub, queue: s.hub.queue.union(Set(payload)) } else s.hub, reply: AAck(ack) },
+      { hub: if (accepted) { ...s.hub, queue: s.hub.queue.union(Set(payload)) } else s.hub, reply: ASilent },
     )
 
   /// The same, accepted.
   action deliverSubmitFrom(client: Addr, nonce: Nonce, payload: Payload): bool =
-    answerSubmitFrom(client, nonce, payload, WAccepted)
+    answerSubmitFrom(client, nonce, payload, true)
 
   /// The shim's submission of `payload` under `nonce` reaches the hub.
   action deliverSubmit(nonce: Nonce, payload: Payload): bool =

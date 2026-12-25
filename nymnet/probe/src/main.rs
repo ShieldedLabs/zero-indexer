@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 
 /// Matches FRAME_BYTES in zero-indexer-wire.
 const FRAME_BYTES: usize = 65536;
-/// Matches ACK_BYTES in zero-indexer-wire.
+/// The size of the small reply in the SURB round-trip spike.
 const ACK_BYTES: usize = 64;
 /// Matches LOOKUP_BYTES in zero-indexer-wire.
 const LOOKUP_BYTES: usize = 64;
@@ -325,24 +325,22 @@ async fn cmd_smoke(network: &Path) -> Result<()> {
 /// Reads `wire_v1_vectors.bin` (the one fixture of zero-indexer-wire, in
 /// `wire/tests/fixtures/`), sends its actual `SubmitV1` and `LookupV1` bytes
 /// from a shim-side client, has a hub-side client verify them byte-for-byte
-/// and answer with the fixture's own `AckV1` and found-`LookupReplyV1`, then
-/// verifies the replies byte-for-byte AND with an independent offset-level
+/// takes the submission without replying, answers the lookup with the
+/// fixture's own found-`LookupReplyV1`, then verifies that reply byte-for-byte AND with an independent offset-level
 /// decode of the layout (a second implementation, so it doubles as a
 /// differential check on the codec). Proves the committed frames ride SDK
 /// chunking, sphinx transport, and SURB replies unmodified.
 async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
-    const ACKS: usize = 6;
     const REPLIES: usize = 4;
     let data = std::fs::read(vectors).with_context(|| format!("reading {}", vectors.display()))?;
-    let expect_len = FRAME_BYTES + ACKS * ACK_BYTES + LOOKUP_BYTES + REPLIES * FRAME_BYTES;
+    let expect_len = FRAME_BYTES + LOOKUP_BYTES + REPLIES * FRAME_BYTES;
     anyhow::ensure!(
         data.len() == expect_len,
         "fixture is {} bytes, expected {expect_len} (vector stream layout changed?)",
         data.len()
     );
     let submit = data[..FRAME_BYTES].to_vec();
-    let ack_accepted = data[FRAME_BYTES..FRAME_BYTES + ACK_BYTES].to_vec();
-    let lookup_off = FRAME_BYTES + ACKS * ACK_BYTES;
+    let lookup_off = FRAME_BYTES;
     let lookup = data[lookup_off..lookup_off + LOOKUP_BYTES].to_vec();
     let reply_off = lookup_off + LOOKUP_BYTES;
     let reply_found = data[reply_off..reply_off + FRAME_BYTES].to_vec();
@@ -353,9 +351,11 @@ async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
     let hub_sender = hub.split_sender();
     let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
     let (submit_c, lookup_c) = (submit.clone(), lookup.clone());
-    let (ack_c, reply_c) = (ack_accepted.clone(), reply_found.clone());
+    let reply_c = reply_found.clone();
+    let (submitted_tx, submitted_rx) = tokio::sync::oneshot::channel::<()>();
     let hub_task = tokio::spawn(async move {
         let mut failures: Vec<String> = Vec::new();
+        let mut submitted_tx = Some(submitted_tx);
         loop {
             tokio::select! {
                 _ = &mut stop_rx => break,
@@ -370,8 +370,8 @@ async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
                             continue;
                         };
                         let (name, expected, reply) = match m.message.get(..4) {
-                            Some(magic) if magic == b"ZNS1" => ("SubmitV1", &submit_c, ack_c.clone()),
-                            Some(magic) if magic == b"ZNL1" => ("LookupV1", &lookup_c, reply_c.clone()),
+                            Some(magic) if magic == b"ZNS1" => ("SubmitV1", &submit_c, None),
+                            Some(magic) if magic == b"ZNL1" => ("LookupV1", &lookup_c, Some(reply_c.clone())),
                             _ => {
                                 failures.push(format!(
                                     "unexpected frame: {} bytes, magic {:?}",
@@ -386,8 +386,17 @@ async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
                         } else {
                             failures.push(format!("{name} bytes were altered in transit"));
                         }
-                        if let Err(e) = hub_sender.send_reply(tag, reply).await {
-                            failures.push(format!("send_reply failed: {e}"));
+                        match reply {
+                            Some(reply) => {
+                                if let Err(e) = hub_sender.send_reply(tag, reply).await {
+                                    failures.push(format!("send_reply failed: {e}"));
+                                }
+                            }
+                            None => {
+                                if let Some(tx) = submitted_tx.take() {
+                                    let _ = tx.send(());
+                                }
+                            }
                         }
                     }
                 }
@@ -403,16 +412,10 @@ async fn cmd_wire(network: &Path, vectors: &Path) -> Result<()> {
     let t0 = Instant::now();
     shim.send_message(hub_addr, submit.clone(), IncludedSurbs::new(13))
         .await?;
-    let ack = wait_nonempty(&mut shim, Duration::from_secs(120)).await?;
-    anyhow::ensure!(ack == ack_accepted, "AckV1 bytes were altered in transit");
-    // Independent offset-level decode: magic, echoed nonce, accepted, no refusal.
-    anyhow::ensure!(&ack[0..4] == b"ZNA1" && ack[4..20] == submit[4..20]);
-    anyhow::ensure!(ack[20] == 0 && ack[21] == 0);
-    anyhow::ensure!(ack[22..].iter().all(|&b| b == 0), "ack padding not zero");
-    println!(
-        "[shim] SubmitV1 -> byte-identical accepted AckV1 in {:.2?}",
-        t0.elapsed()
-    );
+    tokio::time::timeout(Duration::from_secs(120), submitted_rx)
+        .await
+        .context("SubmitV1 did not reach the hub")??;
+    println!("[shim] SubmitV1 reached the hub in {:.2?}", t0.elapsed());
 
     let t1 = Instant::now();
     shim.send_message(hub_addr, lookup.clone(), IncludedSurbs::new(60))

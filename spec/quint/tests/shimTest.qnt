@@ -44,9 +44,6 @@ module shimTest {
   pure def send(input: SendInput, handedOver: bool): ShimInput =
     SendTxSInput({ input: input, handedOver: handedOver })
 
-  pure def ack(nonce: Nonce, given: WireAck): ShimInput =
-    FrameSInput(Ack({ nonce: nonce, ack: given }))
-
   pure def reply(nonce: Nonce, given: WireReply): ShimInput =
     FrameSInput(LookupReply({ nonce: nonce, reply: given }))
 
@@ -58,8 +55,6 @@ module shimTest {
   pure val INPUTS: Set[ShimInput] =
     tuples(SEND_INPUTS, Set(true, false)).map(((input, handedOver)) => send(input, handedOver))
       .union(Set("orchard", "zz").map(query => GetTxSInput(query)))
-      .union(0.to(2).map(nonce => ack(nonce, WAccepted)))
-      .union(0.to(2).map(nonce => ack(nonce, WRefused(WQueueFull))))
       .union(0.to(2).map(nonce => reply(nonce, WNotFound)))
       .union(0.to(2).map(nonce => reply(nonce, WFound({ body: Some(pOrchard), height: AtMined }))))
       .union(0.to(2).map(nonce => LookupTimeoutSInput(nonce)))
@@ -134,10 +129,8 @@ module shimTest {
     assert(outputOf(initialShim, send(Clean(pOrchard), true))
       == DivertedOutput({ payload: pOrchard, frame: Submit({ nonce: 0, payload: pOrchard }), told: SentOk })),
     assert(initialShim.after(send(Clean(pOrchard), true)).nextNonce == 1),
-    // A submission leaves nothing to wait on, and an ack tells nobody.
+    // A submission leaves nothing to wait on.
     assert(initialShim.after(send(Clean(pOrchard), true)).waiters == Map()),
-    assert(outputOf(busy, ack(0, WRefused(WQueueFull))) == NoShimOutput),
-    assert(busy.after(ack(0, WRefused(WQueueFull))) == busy),
   }
 
   // ------------------------------------------------------------------------
@@ -176,11 +169,8 @@ module shimTest {
 
   run correlationTest = all {
     // An unknown nonce is dropped.
-    assert(outputOf(busy, ack(9, WAccepted)) == NoShimOutput and busy.after(ack(9, WAccepted)) == busy),
     assert(outputOf(busy, reply(9, WNotFound)) == NoShimOutput and busy.after(reply(9, WNotFound)) == busy),
-    // An ack under a lookup's nonce is ignored, and the lookup keeps waiting.
     // A reply under a submission's nonce is dropped.
-    assert(outputOf(busy, ack(1, WAccepted)) == NoShimOutput and busy.after(ack(1, WAccepted)) == busy),
     assert(outputOf(busy, reply(0, WNotFound)) == NoShimOutput and busy.after(reply(0, WNotFound)) == busy),
     // Request frames are not replies.
     assert(isError(outputOf(busy, FrameSInput(Submit({ nonce: 0, payload: pOrchard }))))),

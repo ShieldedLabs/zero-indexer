@@ -2,19 +2,14 @@
 
 /// The shim-to-hub wire, at the level of what a frame can say.
 ///
-/// Four frames exist: a submission and its ack, a lookup and its reply. Byte
+/// Three frames exist: a submission, a lookup and its reply. Nothing answers a
+/// submission. Byte
 /// layout, padding and malformed frames are below this level. What is modelled
 /// is the part with protocol consequences: which distinctions a hub's answer
 /// keeps when it is put on the wire, and how the shim reads it back.
 module wire {
   import basicSpells.* from "./spells/basicSpells"
   import types.* from "./types"
-
-  /// The refusal codes an ack can carry.
-  type WireRefusal = WExpiryTooTight | WQueueFull | WTipStale
-
-  /// An ack's disposition. A fresh admission and a duplicate are the same ack.
-  type WireAck = WAccepted | WRefused(WireRefusal)
 
   /// A lookup reply's disposition. Only `WFound` has room for a height and a
   /// body; a `not_found` or an `error` that carries either does not decode.
@@ -26,25 +21,8 @@ module wire {
   /// A frame. Requests and replies are matched by `nonce` and by nothing else.
   type Msg =
     | Submit({ nonce: Nonce, payload: Payload })
-    | Ack({ nonce: Nonce, ack: WireAck })
     | Lookup({ nonce: Nonce, txid: TxId })
     | LookupReply({ nonce: Nonce, reply: WireReply })
-
-  /// A hub's decision as an ack. A draining hub, a spent proof and a full
-  /// batch answer under the queue-full code, as the implementation does.
-  pure def renderAck(kind: AckKind): WireAck =
-    match kind {
-      | Admitted => WAccepted
-      | Duplicate => WAccepted
-      | Refused(refusal) =>
-        match refusal {
-          | TipStale => WRefused(WTipStale)
-          | HubDraining => WRefused(WQueueFull)
-          | ExpiryTooTight => WRefused(WExpiryTooTight)
-          | SpentProof => WRefused(WQueueFull)
-          | BatchFull => WRefused(WQueueFull)
-        }
-    }
 
   /// A hub's lookup outcome as a reply. A queue hit is "found, height 0, no
   /// body": the hub confirms the transaction is pending without handing its

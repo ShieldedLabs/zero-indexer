@@ -1,6 +1,5 @@
-//! The hub's inbound path over the Nym mixnet: receive a `SubmitV1`, admit it,
-//! reply with an `AckV1`; receive a `LookupV1`, answer it with a
-//! `LookupReplyV1`.
+//! The hub's inbound path over the Nym mixnet: receive a `SubmitV1` and admit
+//! it, with no reply; receive a `LookupV1`, answer it with a `LookupReplyV1`.
 //!
 //! The design keeps the Nym SDK out of everything here. A driver task (which
 //! lands with the SDK) owns the mixnet client and does nothing but move bytes:
@@ -37,7 +36,7 @@ use zeroize::Zeroizing;
 
 use crate::queue::VERIFY_SLOTS;
 use crate::server::{Hub, LookupOutcome};
-use zero_indexer_wire::{self as wire, AckKind, AckRefusal, LookupReply};
+use zero_indexer_wire::{self as wire, LookupReply};
 
 /// How many lookups may be in flight at once: dialling the operator's indexer,
 /// framing the reply, or waiting to hand it to the driver.
@@ -57,7 +56,7 @@ use zero_indexer_wire::{self as wire, AckKind, AckRefusal, LookupReply};
 const MAX_CONCURRENT_LOOKUPS: usize = 64;
 
 /// How many admissions may be in flight at once, from the start of the
-/// admission until its ack is offered to the driver.
+/// admission until it returns.
 ///
 /// The queue verifies at most [`VERIFY_SLOTS`] at a time and refuses the rest,
 /// so more tasks than that would only hold frames. A submission that finds
@@ -114,8 +113,7 @@ pub struct Received {
     pub sender_tag: SenderTag,
 }
 
-/// One outbound reply: the reply frame (an `AckV1` or a `LookupReplyV1`) and
-/// the tag it goes back to. [`Zeroizing`] because a found lookup reply carries
+/// One outbound reply: a `LookupReplyV1` frame and the tag it goes back to. [`Zeroizing`] because a found lookup reply carries
 /// transaction bytes, possibly of a diverted, not-yet-published migration.
 pub struct Reply {
     pub sender_tag: SenderTag,
@@ -141,15 +139,14 @@ impl Reply {
 
 /// Serve requests until the inbound channel closes.
 ///
-/// Each admission runs on its own task. [`build_ack`] has no I/O in it, but it
-/// may verify Halo2 or Groth16 proofs, which takes milliseconds of CPU, so admitting
+/// Each admission runs on its own task. [`admit_submission`] has no I/O in it,
+/// but it may verify Halo2 or Groth16 proofs, which takes milliseconds of CPU, so admitting
 /// inline would let one submission delay the next and every lookup behind it.
 /// At most [`MAX_CONCURRENT_ADMISSIONS`] tasks run, at most one per sender tag,
 /// so one sender cannot hold every slot. The rest wait in [`Turns`], and the
-/// tags take turns. The ack is then offered to the driver without waiting: if the driver's channel is full, the ack is dropped,
-/// because the migration is ALREADY admitted, the shim never awaits an ack (its
-/// submit path is dispatch-only), and an ack queued behind a full channel of
-/// 64 KiB lookup replies would emit minutes late to no one.
+/// tags take turns. A submission gets no reply: the shim's submit path is
+/// dispatch-only, so the hub spends no SURBs on one, and nothing it emits is
+/// timed by a submission's arrival.
 ///
 /// A lookup is the arm that can afford to wait: it may dial the operator's
 /// indexer under one 10 s budget for the whole call, and its reply is a full 64 KiB frame that the
@@ -175,7 +172,6 @@ pub async fn run_listener(
     let lookups = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_LOOKUPS));
     let admitter = Arc::new(Admitter {
         hub: hub.clone(),
-        outgoing: outgoing.clone(),
         slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_ADMISSIONS)),
         turns: Mutex::new(Turns::default()),
     });
@@ -298,10 +294,9 @@ impl Turns {
     }
 }
 
-/// Runs the waiting submissions through [`build_ack`], one slot each.
+/// Runs the waiting submissions through [`admit_submission`], one slot each.
 struct Admitter {
     hub: Hub,
-    outgoing: mpsc::Sender<Reply>,
     slots: Arc<tokio::sync::Semaphore>,
     turns: Mutex<Turns>,
 }
@@ -331,7 +326,7 @@ impl Admitter {
             let Ok(slot) = self.slots.clone().try_acquire_owned() else {
                 return;
             };
-            let Some((received, received_at)) = turns.next() else {
+            let Some((received, _)) = turns.next() else {
                 return;
             };
             drop(turns);
@@ -341,30 +336,9 @@ impl Admitter {
                 slot: Some(slot),
             };
             tokio::spawn(async move {
-                turn.admitter.admit(received, received_at).await;
+                admit_submission(&turn.admitter.hub, &received.frame).await;
                 drop(turn);
             });
-        }
-    }
-
-    async fn admit(&self, received: Received, received_at: Instant) {
-        let Some(frame) = build_ack(&self.hub, &received.frame).await else {
-            return;
-        };
-        let reply = Reply {
-            sender_tag: received.sender_tag,
-            frame: Zeroizing::new(frame),
-            received_at,
-        };
-        match self.outgoing.try_send(reply) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                tracing::warn!(
-                    "ack dropped: the driver's reply queue is full; the migration is admitted regardless"
-                );
-            }
-            // The driver is gone; there is no one to carry the ack.
-            Err(mpsc::error::TrySendError::Closed(_)) => {}
         }
     }
 }
@@ -472,56 +446,21 @@ async fn build_lookup_reply(
     }
 }
 
-/// Decode one submission frame, admit it through the shared core, and build the
-/// acknowledgement.
-///
-/// Returns `None` only when the frame is so malformed that no nonce can be
-/// recovered to correlate a reply: there is nothing useful to send, the failure
-/// is logged, and the shim falls back to its submit timeout. When the nonce IS
-/// recoverable (the frame was ours but its `tx_len` was wrong) a correlatable
-/// `bad_frame` ack goes back instead.
-async fn build_ack(hub: &Hub, frame: &[u8]) -> Option<Vec<u8>> {
+/// Decode one submission frame and admit it through the shared core. Nothing
+/// goes back to the shim, whether the frame is admitted, refused or unreadable.
+async fn admit_submission(hub: &Hub, frame: &[u8]) {
     match wire::decode_submit(frame) {
-        Ok((nonce, tx)) => {
-            // A transaction that does not parse is NOT refused here: it is queued
-            // and published like any other, because the shim diverted it for the
-            // same reason it could not read it (REVIEW #5). `admit` handles that;
-            // a refusal is only the typed admission reasons, a failed proof
-            // among them.
-            let kind = match hub.admit(&tx).await {
-                Ok(_txid) => AckKind::Accepted,
-                Err(refusal) => AckKind::Refused(refusal.into()),
-            };
-            Some(wire::encode_ack(&nonce, kind).to_vec())
+        // A transaction that does not parse is NOT refused here: it is queued
+        // and published like any other, because the shim diverted it for the
+        // same reason it could not read it (REVIEW #5). `admit` handles that;
+        // a refusal is only the typed admission reasons, a failed proof among
+        // them.
+        Ok((_nonce, tx)) => {
+            let _ = hub.admit(&tx).await;
         }
-        Err(err) => {
-            // No nonce, no tag, no body: in an enclave the log reaches the parent
-            // host, which is exactly who this system withholds those from.
-            tracing::warn!(reason = %err, "submission frame could not be decoded");
-            wire::peek_nonce(frame).map(|nonce| {
-                wire::encode_ack(&nonce, AckKind::Refused(AckRefusal::BadFrame)).to_vec()
-            })
-        }
-    }
-}
-
-/// Map an admission refusal onto its wire form. `bad_frame` has no
-/// `queue::Refusal` source because the wire decode produces it on a failure,
-/// before admission is ever reached.
-impl From<crate::queue::Refusal> for AckRefusal {
-    fn from(refusal: crate::queue::Refusal) -> Self {
-        match refusal {
-            crate::queue::Refusal::ExpiryTooTight => AckRefusal::ExpiryTooTight,
-            crate::queue::Refusal::TooLarge => AckRefusal::TooLarge,
-            crate::queue::Refusal::Full => AckRefusal::QueueFull,
-            crate::queue::Refusal::TipStale => AckRefusal::TipStale,
-            // Deliberately NOT a new wire code: see `Refusal::Draining`. A shim
-            // reacts to a draining hub exactly as it reacts to a full one.
-            crate::queue::Refusal::Draining => AckRefusal::QueueFull,
-            // Likewise. Over the mixnet the shim no longer awaits the ack, and
-            // over HTTP the reason string says `rejected`.
-            crate::queue::Refusal::Rejected => AckRefusal::QueueFull,
-        }
+        // No nonce, no tag, no body: in an enclave the log reaches the parent
+        // host, which is exactly who this system withholds those from.
+        Err(err) => tracing::warn!(reason = %err, "submission frame could not be decoded"),
     }
 }
 
@@ -563,25 +502,6 @@ mod kani_proofs {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::Refusal;
-
-    #[test]
-    fn every_queue_refusal_maps_to_a_wire_refusal_with_the_same_reason() {
-        // The listener builds a refused AckV1 straight from a `queue::Refusal`, so
-        // the two enums must agree on the reason string, or an operator reads one
-        // name on the hub and a different one at the shim.
-        for refusal in [
-            Refusal::ExpiryTooTight,
-            Refusal::TooLarge,
-            Refusal::Full,
-            Refusal::TipStale,
-        ] {
-            assert_eq!(AckRefusal::from(refusal).as_str(), refusal.as_str());
-        }
-        // A draining hub and a rejected candidate share the `queue_full` code.
-        assert_eq!(AckRefusal::from(Refusal::Draining), AckRefusal::QueueFull);
-        assert_eq!(AckRefusal::from(Refusal::Rejected), AckRefusal::QueueFull);
-    }
 
     fn submission(tag: u8, seed: u8) -> Received {
         Received {

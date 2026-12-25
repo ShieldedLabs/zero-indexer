@@ -15,7 +15,7 @@
 //!
 //! Two things differ from the HTTP path and are asserted here rather than
 //! assumed: the wallet's txid is computed LOCALLY from the diverted bytes
-//! (the ack deliberately carries none, D5), and a silent hub fails closed on
+//! (the hub sends none back, D5), and a silent hub fails closed on
 //! the transport's own timeout instead of a refused TCP connection.
 
 use std::net::SocketAddr;
@@ -30,7 +30,7 @@ use zeroize::Zeroizing;
 use zero_indexer_shim::classify::{classify, classify_with_evidence, Class};
 use zero_indexer_shim::intercept::Diversion;
 use zero_indexer_shim::nym::{run_transport, NymHandle};
-use zero_indexer_wire::{self as wire, AckKind, AckRefusal, LookupReply, MAX_NYM_TX_BYTES};
+use zero_indexer_wire::{self as wire, LookupReply, MAX_NYM_TX_BYTES};
 
 mod common;
 use common::{
@@ -46,16 +46,6 @@ use common::{
 /// "expected a reply, got Timeout" panic (L5); seconds of margin makes that
 /// unreachable while keeping the wait-it-out tests bounded.
 const TIMEOUT: Duration = Duration::from_secs(2);
-
-/// How the mixnet hub answers a submission.
-#[derive(Clone)]
-enum OnSubmit {
-    Accept,
-    Refuse(AckRefusal),
-    /// Never replies: the mixnet is up but the hub is not answering, which is
-    /// the failure the transport's timeout exists for.
-    Silent,
-}
 
 /// How the mixnet hub answers a lookup.
 #[derive(Clone)]
@@ -80,11 +70,7 @@ struct HubSeen {
 
 /// Spawn a shim whose hub transport is the mixnet one, with a mock hub on the
 /// driver end of its channels. Returns the shim's address and what the hub saw.
-async fn spawn_nym_shim(
-    backend: SocketAddr,
-    on_submit: OnSubmit,
-    on_lookup: OnLookup,
-) -> (SocketAddr, Arc<HubSeen>) {
+async fn spawn_nym_shim(backend: SocketAddr, on_lookup: OnLookup) -> (SocketAddr, Arc<HubSeen>) {
     let (req_tx, req_rx) = mpsc::channel(8);
     let (out_tx, mut out_rx) = mpsc::channel(8);
     let (in_tx, in_rx) = mpsc::channel(8);
@@ -101,6 +87,7 @@ async fn spawn_nym_shim(
         while let Some(out) = out_rx.recv().await {
             // The hub tells a lookup from a submission exactly as the real
             // listener does: by the frame's magic.
+            // A submission is recorded and gets no reply.
             let reply = if wire::peek_lookup_nonce(&out.frame).is_some() {
                 let (nonce, hash) = wire::decode_lookup(&out.frame).expect("a lookup frame");
                 hub_seen.lookups.lock().unwrap().push(hash);
@@ -123,15 +110,9 @@ async fn spawn_nym_shim(
                         .to_vec(),
                 }
             } else {
-                let (nonce, tx) = wire::decode_submit(&out.frame).expect("a submit frame");
+                let (_, tx) = wire::decode_submit(&out.frame).expect("a submit frame");
                 hub_seen.submits.lock().unwrap().push(tx.to_vec());
-                match on_submit {
-                    OnSubmit::Silent => continue,
-                    OnSubmit::Accept => wire::encode_ack(&nonce, AckKind::Accepted).to_vec(),
-                    OnSubmit::Refuse(refusal) => {
-                        wire::encode_ack(&nonce, AckKind::Refused(refusal)).to_vec()
-                    }
-                }
+                continue;
             };
             if in_tx.send(Zeroizing::new(reply)).await.is_err() {
                 break;
@@ -163,8 +144,7 @@ async fn spawn_nym_shim(
 /// Poll `cond` until true or a short deadline. The submit path is best-effort: the
 /// wallet is answered the moment the frame is dispatched to the mixnet, so the hub
 /// records it a beat later. A test that asserts the hub's view must wait for it,
-/// where the old ack-waiting path had already observed it by the time submit
-/// returned.
+/// so it cannot assume the frame is there when submit returns.
 async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
     for _ in 0..200 {
         if cond() {
@@ -179,13 +159,13 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 async fn a_migration_is_diverted_over_the_mixnet_and_the_operator_is_never_connected() {
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let mut sender = connect_h2(shim).await;
     let body = send_tx(&mut sender, shim, V6_MIGRATION).await;
 
     // The wallet gets a synthetic success carrying the LOCALLY computed txid:
-    // the ack carries none by design, so this is the shim's own hash of the
+    // the hub sends none back, so this is the shim's own hash of the
     // bytes it diverted, and it must match what any other party would compute.
     let resp = decode_send_response(&body);
     assert_eq!(resp.error_code, 0);
@@ -215,7 +195,7 @@ async fn a_migration_is_diverted_over_the_mixnet_and_the_operator_is_never_conne
 async fn a_pass_through_still_reaches_the_operator_and_never_the_mixnet() {
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let mut sender = connect_h2(shim).await;
     let body = send_tx(&mut sender, shim, V6_IRONWOOD_ONLY).await;
@@ -235,77 +215,12 @@ async fn a_pass_through_still_reaches_the_operator_and_never_the_mixnet() {
 }
 
 #[tokio::test]
-async fn a_hub_refusal_is_not_surfaced_under_best_effort() {
-    // Dispatch-only: the shim answers success once the frame is on the mixnet and
-    // does NOT await the hub's verdict, which is a full round trip away. A hub that
-    // would refuse (queue full) therefore does not surface that refusal to the
-    // wallet -- a deliberate trade for never blocking on the round trip. The
-    // migration still went ONLY to the hub, and the wallet learns the true outcome
-    // by confirmation; a resend is safe (D6 dedup at the hub).
-    let backend_conns = Arc::new(AtomicUsize::new(0));
-    let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(
-        backend,
-        OnSubmit::Refuse(AckRefusal::QueueFull),
-        OnLookup::NotFound,
-    )
-    .await;
-
-    let mut sender = connect_h2(shim).await;
-    let resp = decode_send_response(&send_tx(&mut sender, shim, V6_MIGRATION).await);
-
-    assert_eq!(
-        resp.error_code, 0,
-        "best-effort: the wallet is answered success on dispatch, not the refusal"
-    );
-    assert_eq!(resp.error_message, expected_txid(V6_MIGRATION));
-    assert!(
-        eventually(|| !seen.submits.lock().unwrap().is_empty()).await,
-        "the migration still reached the hub"
-    );
-    assert_eq!(
-        backend_conns.load(Ordering::SeqCst),
-        0,
-        "still never handed to the operator"
-    );
-}
-
-#[tokio::test]
-async fn a_silent_hub_answers_best_effort_success_and_never_the_operator() {
-    // A hub that never acks is the COMMON case under mixnet latency, so it must not
-    // fail the wallet: dispatch-only answers success as soon as the frame is on its
-    // way, and confirmation comes via the wallet's own sync. The invariant that
-    // survives unchanged: best-effort is NEVER a fallback to the operator's indexer.
-    let backend_conns = Arc::new(AtomicUsize::new(0));
-    let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Silent, OnLookup::NotFound).await;
-
-    let mut sender = connect_h2(shim).await;
-    let resp = decode_send_response(&send_tx(&mut sender, shim, V6_MIGRATION).await);
-
-    assert_eq!(
-        resp.error_code, 0,
-        "best-effort success on dispatch, despite the hub's silence"
-    );
-    assert_eq!(resp.error_message, expected_txid(V6_MIGRATION));
-    assert!(
-        eventually(|| !seen.submits.lock().unwrap().is_empty()).await,
-        "the hub was still sent the migration"
-    );
-    assert_eq!(
-        backend_conns.load(Ordering::SeqCst),
-        0,
-        "best-effort is never a fallback to the operator"
-    );
-}
-
-#[tokio::test]
 async fn a_padded_send_is_refused_and_reaches_neither_hub_nor_operator() {
     // The bytes do not parse as one transaction that occupies every byte, so
     // they are refused, as on the HTTP path.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let padded = [V6_MIGRATION, &[0x00]].concat();
     let mut sender = connect_h2(shim).await;
@@ -380,7 +295,7 @@ async fn a_transparent_only_spend_past_the_frame_passes_through() {
     // forwarded to the operator's indexer instead.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let oversized = v5_transparent_spend(MAX_NYM_TX_BYTES);
     assert!(oversized.len() > MAX_NYM_TX_BYTES);
@@ -412,7 +327,7 @@ async fn an_over_cap_transaction_is_resource_exhausted_not_a_retry_forever() {
     // them is wide and reachable.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     // A migration that parses and is past the frame budget. It touches
     // Orchard: a transparent-only spend that large passes through instead
@@ -444,7 +359,6 @@ async fn a_get_transaction_is_answered_over_the_mixnet_and_the_operator_is_never
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, seen) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: V6_MIGRATION.to_vec(),
             height: 0,
@@ -486,7 +400,6 @@ async fn a_queue_hit_with_no_bytes_is_relayed_as_pending() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, seen) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: Vec::new(),
             height: 0,
@@ -526,7 +439,6 @@ async fn an_empty_body_at_a_mined_height_is_refused() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, _) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: Vec::new(),
             height: 424_242,
@@ -546,7 +458,6 @@ async fn a_mined_height_from_the_hub_is_relayed() {
     let backend = spawn_counting_backend(Arc::new(AtomicUsize::new(0))).await;
     let (shim, _) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: V6_MIGRATION.to_vec(),
             height: 424_242,
@@ -569,7 +480,6 @@ async fn a_hub_reply_for_a_different_txid_is_refused_not_served() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, _) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: V6_MIGRATION.to_vec(),
             height: 0,
@@ -600,7 +510,6 @@ async fn a_hub_reply_with_a_trailing_byte_is_refused_not_served() {
     let backend = spawn_counting_backend(backend_conns.clone()).await;
     let (shim, _) = spawn_nym_shim(
         backend,
-        OnSubmit::Accept,
         OnLookup::Found {
             data: [V6_MIGRATION, &[0x00]].concat(),
             height: 0,
@@ -626,7 +535,7 @@ async fn a_hub_reply_with_a_trailing_byte_is_refused_not_served() {
 async fn an_unknown_txid_is_not_found_and_never_touches_the_operator() {
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let mut sender = connect_h2(shim).await;
     let reply = get_transaction(&mut sender, shim, &[0x55u8; 32]).await;
@@ -647,7 +556,7 @@ async fn an_error_reply_fails_closed_rather_than_claiming_not_found() {
     // never be rendered as the former.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, _) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::Error).await;
+    let (shim, _) = spawn_nym_shim(backend, OnLookup::Error).await;
 
     let mut sender = connect_h2(shim).await;
     let reply = get_transaction(&mut sender, shim, &[0x33u8; 32]).await;
@@ -660,7 +569,7 @@ async fn an_error_reply_fails_closed_rather_than_claiming_not_found() {
 async fn a_silent_hub_fails_the_lookup_closed() {
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::Silent).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::Silent).await;
 
     let mut sender = connect_h2(shim).await;
     let reply = get_transaction(&mut sender, shim, &[0x44u8; 32]).await;
@@ -680,7 +589,7 @@ async fn a_malformed_filter_is_rejected_locally_and_never_framed() {
     // frame is spent on a request the shim already knows is invalid.
     let backend_conns = Arc::new(AtomicUsize::new(0));
     let backend = spawn_counting_backend(backend_conns.clone()).await;
-    let (shim, seen) = spawn_nym_shim(backend, OnSubmit::Accept, OnLookup::NotFound).await;
+    let (shim, seen) = spawn_nym_shim(backend, OnLookup::NotFound).await;
 
     let mut sender = connect_h2(shim).await;
     let short = get_transaction(&mut sender, shim, &[0x77u8; 17]).await;

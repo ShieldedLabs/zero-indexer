@@ -45,8 +45,6 @@ module wireTest {
     tuples(BODIES, HEIGHTS).map(((body, height)) => WFound({ body: body, height: height }))
       .union(Set(WNotFound, WError))
 
-  pure val REFUSALS = Set(TipStale, HubDraining, ExpiryTooTight, SpentProof, BatchFull)
-
   /// Rendering an honest outcome and reading it back gives what the
   /// outcome means.
   run renderThenInterpretIsMeaningTest =
@@ -106,19 +104,4 @@ module wireTest {
   /// A hub error fails closed. It is never reported as not found.
   run errorIsNeverNotFoundTest =
     assert(QUERIES.forall(query => interpretReply(WError, query) == Unavailable))
-
-  /// A draining hub, a spent proof and a full batch refuse under the
-  /// queue-full code; a fresh admission and a duplicate are one acceptance.
-  /// Every other refusal has its own code.
-  run ackRenderingTest = all {
-    assert(renderAck(Refused(HubDraining)) == WRefused(WQueueFull)),
-    assert(renderAck(Refused(SpentProof)) == WRefused(WQueueFull)),
-    assert(renderAck(Refused(BatchFull)) == WRefused(WQueueFull)),
-    assert(renderAck(Admitted) == WAccepted),
-    assert(renderAck(Duplicate) == WAccepted),
-    assert(REFUSALS.forall(refusal => renderAck(Refused(refusal)) != WAccepted)),
-    assert(tuples(REFUSALS, REFUSALS).forall(((left, right)) =>
-      and { renderAck(Refused(left)) == renderAck(Refused(right)), renderAck(Refused(left)) != WRefused(WQueueFull) }
-        implies left == right)),
-  }
 }

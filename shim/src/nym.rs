@@ -1,5 +1,5 @@
-//! The shim's outbound path over the Nym mixnet: send a `SubmitV1` and await
-//! its `AckV1`; send a `LookupV1` and await its `LookupReplyV1`.
+//! The shim's outbound path over the Nym mixnet: send a `SubmitV1`, which gets
+//! no reply; send a `LookupV1` and await its `LookupReplyV1`.
 //!
 //! The design keeps the Nym SDK out of everything here, mirroring the hub's
 //! listener. A driver task (which lands with the SDK) owns the mixnet client
@@ -11,12 +11,10 @@
 //! SDK and no fake client.
 //!
 //! Correlation is the one job here (D5): every request carries a random nonce,
-//! the hub echoes it in the reply, and [`run_transport`] owns the
+//! the hub echoes a lookup's in its reply, and [`run_transport`] owns the
 //! nonce-to-waiter map as its private state — single owner, no lock. A reply
 //! for an unknown nonce is dropped (a duplicate, or one that raced its caller's
-//! timeout); a reply of the WRONG KIND for a known nonce is ignored and its
-//! waiter left pending, so a confused or hostile hub cannot answer a lookup
-//! with an ack; an empty inbound message is an SDK SURB-replenishment artifact
+//! timeout); an empty inbound message is an SDK SURB-replenishment artifact
 //! and is filtered before it reaches the codec (D12), exactly as the hub's
 //! listener filters them.
 //!
@@ -40,7 +38,7 @@ use rand::RngCore;
 use tokio::sync::{mpsc, oneshot};
 use zeroize::Zeroizing;
 
-use zero_indexer_wire::{self as wire, AckKind, LookupReply, Nonce, WireError};
+use zero_indexer_wire::{self as wire, LookupReply, Nonce, WireError};
 
 /// Ceiling on one LOOKUP round trip. (Submits no longer wait for the hub at all;
 /// they are bounded by [`SUBMIT_DISPATCH_TIMEOUT`] instead.)
@@ -79,20 +77,13 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// wallet retries rather than hanging.
 pub const SUBMIT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Reply SURBs attached to a `SubmitV1` (D3). The ack is a single 64-byte
-/// frame, so a small fixed count carries it with no re-request round trip;
-/// measured in the nymnet harness, where 13 acked with no re-request at all.
-/// Fixed, because the on-wire packet count is a function of frame size PLUS
+/// Reply SURBs attached to a `SubmitV1` (D3). Fixed, because the on-wire packet count is a function of frame size PLUS
 /// attached-SURB count (D4).
 ///
-/// NOTE (dispatch-only submit): the shim no longer awaits the ack, so most of
-/// these SURBs are now unused send-path overhead — the hub spends them replying
-/// into a dropped receiver. They stay NON-ZERO because a zero count is what would
-/// push the driver off the anonymous-send path (M6/D3); the count simply no
-/// longer needs to be large enough to carry an ack. Trimming it toward the
-/// anonymity minimum is a throughput follow-up, gated on validating
-/// SURB-replenishment behaviour on the localnet — and low priority, since submits
-/// are rare (a migration is ~0.77 per block) next to the continuous cover traffic.
+/// The hub sends nothing back for a submit, so these are unused send-path
+/// overhead. They stay NON-ZERO because a zero count is what would push the
+/// driver off the anonymous-send path (M6/D3). Trimming the count toward that
+/// minimum is gated on validating it on the localnet.
 pub const SUBMIT_REPLY_SURBS: u32 = 13;
 
 /// Reply SURBs attached to a `LookupV1` (D3 as corrected). The reply is a FULL
@@ -375,34 +366,14 @@ impl MixnetStatus {
     }
 }
 
-/// What a pending request is waiting for. The variants mirror the two reply
-/// frames the hub can send, so a reply that decodes as the wrong kind for its
-/// nonce can be recognised as no answer at all.
-enum Waiter {
-    Ack(oneshot::Sender<AckKind>),
-    Lookup(oneshot::Sender<LookupReply>),
-}
-
-impl Waiter {
-    /// Whether the caller has gone away (timed out, or its task was dropped),
-    /// so this entry can be swept rather than held until a reply that may
-    /// never come.
-    fn is_abandoned(&self) -> bool {
-        match self {
-            Waiter::Ack(tx) => tx.is_closed(),
-            Waiter::Lookup(tx) => tx.is_closed(),
-        }
-    }
-}
-
-/// One request awaiting its reply: the encoded frame, the nonce inside it, how
-/// many reply SURBs the driver must attach, and the waiter to fire when the
-/// matching reply arrives.
+/// One request for the transport: the encoded frame, the nonce inside it, how
+/// many reply SURBs the driver must attach, and, for a lookup, the waiter to fire
+/// when the matching reply arrives. A submit has no waiter: nothing answers it.
 pub struct Request {
     nonce: Nonce,
     frame: Zeroizing<Vec<u8>>,
     reply_surbs: u32,
-    waiter: Waiter,
+    waiter: Option<oneshot::Sender<LookupReply>>,
     target: usize,
 }
 
@@ -628,36 +599,22 @@ impl NymHandle {
 
     /// Frame `tx_bytes` and submit it, trying each configured hub address in
     /// Divert a transaction to the hub, BEST-EFFORT: answer success as soon as the
-    /// frame is dispatched to the mixnet, without waiting for the hub's end-to-end
-    /// ack.
+    /// frame is dispatched to the mixnet. The hub sends nothing back.
     ///
-    /// The ack is a full mixnet round trip (~10 s even healthy, minutes under the
-    /// gateway backpressure that caps our send rate) and, since neither the shim
-    /// nor the hub runs a validator (`hub/src/chain.rs`), it only ever confirmed
-    /// the hub QUEUED the frame — never that the transaction is valid or in a
-    /// mempool. A `SendTransaction` success has likewise never promised block
-    /// inclusion. So the diverted path already relies on the wallet's own
-    /// confirmation-via-sync for both validity and delivery, and blocking it on
-    /// the round trip only adds the very latency this system is fighting. We
-    /// therefore treat a successful hand-off to the transport as the answer.
-    ///
-    /// A waiter is registered so the frame carries a nonce the hub CAN ack against
-    /// (the frame still carries reply SURBs, M6), but its receiver is dropped and
-    /// the reply is never awaited; the correlator sweeps the unclaimed waiter, and
-    /// an unmatched ack is discarded. Emission does not depend on a live waiter:
-    /// `run_transport` sends the `OutFrame` before it records the waiter.
+    /// A reply could only ever say that the hub queued the frame, never that the
+    /// transaction is valid or in a mempool, and a `SendTransaction` success has
+    /// likewise never promised block inclusion. So the diverted path already
+    /// relies on the wallet's own confirmation-via-sync for both validity and
+    /// delivery, and waiting on a mixnet round trip would only add latency.
     ///
     /// Fail closed ONLY when the frame cannot be handed off at all: no hub address
     /// configured, the transport is gone, or it stays backpressured past
     /// [`SUBMIT_DISPATCH_TIMEOUT`] (the wallet then retries, safe by D6 dedup). A
     /// too-large frame stays a typed `Encode` error the wallet hears as its own
-    /// size failure. The txid the caller returns is computed locally (D5); the ack
-    /// carried none anyway.
+    /// size failure. The txid the caller returns is computed locally (D5).
     ///
-    /// Returns `Ok(())` for a dispatch, not an `AckKind`: since the ack is never
-    /// awaited there is no hub verdict to return, and claiming an `Accepted` we
-    /// never received would be a lie. The caller maps `Ok(())` to the wallet's
-    /// success.
+    /// Returns `Ok(())` for a dispatch: there is no hub verdict to return. The
+    /// caller maps it to the wallet's success.
     pub async fn submit(&self, tx_bytes: &[u8]) -> Result<(), NymError> {
         let targets = self.targets.load(Ordering::Relaxed);
         if targets == 0 {
@@ -674,12 +631,11 @@ impl NymHandle {
         // mints a new address on restart).
         //
         // Picking a single address per submit would be wrong here in a way that is
-        // invisible: no ack is awaited, so a frame sent to the address that is
+        // invisible: the hub sends no reply, so a frame sent to the address that is
         // currently down is dropped by the driver while the wallet has ALREADY been
         // told success. With a two-address failover list that silently loses about
-        // half of all migrations. The old ack-waiting path swept to the next
-        // address on timeout and so recovered; dispatch-only cannot, and must
-        // instead not choose.
+        // half of all migrations. Dispatch-only cannot sweep to the next address
+        // on a timeout, so it must instead not choose.
         //
         // WHAT MAKES THE DUPLICATES SAFE, precisely. Each hub deduplicates its OWN
         // queue on the payload hash (D6), which collapses a resend to the same hub.
@@ -719,8 +675,7 @@ impl NymHandle {
         let mut dispatched = 0usize;
 
         for target in 0..targets {
-            // A FRESH nonce per address: two hubs answering the same nonce would be
-            // indistinguishable to the correlator, and the ack is unread anyway.
+            // A FRESH nonce per address, so the frames share no handle.
             let nonce = fresh_nonce();
             // The one early return left, and not the trap the failure arms below
             // avoid: framing depends only on `tx_bytes` and a fixed-size nonce, so
@@ -728,12 +683,11 @@ impl NymHandle {
             // fire on the first pass with nothing dispatched yet. The wallet must
             // hear that as its own size failure rather than as unavailability.
             let frame = wire::encode_submit(&nonce, tx_bytes).map_err(NymError::Encode)?;
-            let (ack_tx, _drop_receiver) = oneshot::channel();
             let request = Request {
                 nonce,
                 frame,
                 reply_surbs: SUBMIT_REPLY_SURBS,
-                waiter: Waiter::Ack(ack_tx),
+                waiter: None,
                 target,
             };
             match tokio::time::timeout_at(deadline, self.requests.send(request)).await {
@@ -783,7 +737,7 @@ impl NymHandle {
                     nonce,
                     frame,
                     reply_surbs: LOOKUP_REPLY_SURBS,
-                    waiter: Waiter::Lookup(tx),
+                    waiter: Some(tx),
                     target,
                 },
                 rx,
@@ -917,7 +871,7 @@ async fn correlate(
     mut from_mixnet: mpsc::Receiver<Zeroizing<Vec<u8>>>,
     inflight: &InflightCount,
 ) {
-    let mut pending: HashMap<Nonce, Waiter> = HashMap::new();
+    let mut pending: HashMap<Nonce, oneshot::Sender<LookupReply>> = HashMap::new();
     let mut requests_open = true;
     // Capacity on the driver channel, taken BEFORE a request is accepted.
     //
@@ -953,7 +907,9 @@ async fn correlate(
                         .take()
                         .expect("the arm is guarded on holding a permit")
                         .send(OutFrame { frame, reply_surbs, target });
-                    pending.insert(nonce, waiter);
+                    if let Some(waiter) = waiter {
+                        pending.insert(nonce, waiter);
+                    }
                 }
                 None => requests_open = false,
             },
@@ -979,7 +935,7 @@ async fn correlate(
         // receivers; without this sweep their entries would accumulate for the
         // life of the process, since the reply that would remove them is
         // exactly the one that never came.
-        pending.retain(|_, waiter| !waiter.is_abandoned());
+        pending.retain(|_, waiter| !waiter.is_closed());
         // Published after the sweep, so it counts requests whose caller is
         // still listening: that is what the supervisor must not rotate out
         // from under.
@@ -1097,48 +1053,30 @@ async fn sleep_until_maybe(at: Option<tokio::time::Instant>) {
     }
 }
 
-/// Match one inbound reply frame to its waiter and fire it.
+/// Match one inbound lookup reply to its waiter and fire it.
 ///
-/// A reply for an unknown nonce is dropped (a duplicate, or one that raced its
-/// caller's timeout). A reply of the wrong KIND for a known nonce is not an
-/// answer: the waiter stays pending, so the caller fails closed on its timeout
-/// instead of a hostile or confused hub answering a lookup with an ack.
-fn deliver(pending: &mut HashMap<Nonce, Waiter>, bytes: &[u8]) {
-    match bytes.len() {
-        wire::ACK_BYTES => match wire::decode_ack(bytes) {
-            Ok((nonce, kind)) => match pending.remove(&nonce) {
-                Some(Waiter::Ack(waiter)) => {
-                    let _ = waiter.send(kind);
-                }
-                Some(other) => {
-                    pending.insert(nonce, other);
-                    tracing::warn!("an ack arrived for a lookup's nonce; ignoring it");
-                }
-                None => {}
-            },
-            // No nonce, no body: the log reaches the parent host, which is
-            // exactly who is withheld those.
-            Err(err) => {
-                tracing::warn!(reason = %err, "inbound message could not be decoded as an ack")
+/// A reply for an unknown nonce is dropped: a duplicate, or one that raced its
+/// caller's timeout.
+fn deliver(pending: &mut HashMap<Nonce, oneshot::Sender<LookupReply>>, bytes: &[u8]) {
+    if bytes.len() != wire::FRAME_BYTES {
+        tracing::warn!(
+            bytes = bytes.len(),
+            "inbound message is not a reply frame size"
+        );
+        return;
+    }
+    match wire::decode_lookup_reply(bytes) {
+        Ok((nonce, reply)) => {
+            if let Some(waiter) = pending.remove(&nonce) {
+                let _ = waiter.send(reply);
             }
-        },
-        wire::FRAME_BYTES => match wire::decode_lookup_reply(bytes) {
-            Ok((nonce, reply)) => match pending.remove(&nonce) {
-                Some(Waiter::Lookup(waiter)) => {
-                    let _ = waiter.send(reply);
-                }
-                Some(other) => {
-                    pending.insert(nonce, other);
-                    tracing::warn!("a lookup reply arrived for a submit's nonce; ignoring it");
-                }
-                None => {}
-            },
-            Err(err) => tracing::warn!(
-                reason = %err,
-                "inbound message could not be decoded as a lookup reply"
-            ),
-        },
-        other => tracing::warn!(bytes = other, "inbound message is not a reply frame size"),
+        }
+        // No nonce, no body: the log reaches the parent host, which is exactly
+        // who is withheld those.
+        Err(err) => tracing::warn!(
+            reason = %err,
+            "inbound message could not be decoded as a lookup reply"
+        ),
     }
 }
 
@@ -1312,25 +1250,21 @@ mod tests {
     /// again.
     #[test]
     fn the_sweep_drops_abandoned_waiters_and_keeps_live_ones() {
-        let mut pending: HashMap<Nonce, Waiter> = HashMap::new();
+        let mut pending: HashMap<Nonce, oneshot::Sender<LookupReply>> = HashMap::new();
 
         // A caller that timed out: its receiver is gone.
-        let (abandoned_tx, abandoned_rx) = oneshot::channel::<AckKind>();
+        let (abandoned_tx, abandoned_rx) = oneshot::channel();
         drop(abandoned_rx);
-        pending.insert([1u8; 16], Waiter::Ack(abandoned_tx));
+        pending.insert([1u8; 16], abandoned_tx);
 
-        // A caller still waiting, of each kind.
-        let (live_ack_tx, _live_ack_rx) = oneshot::channel::<AckKind>();
-        pending.insert([2u8; 16], Waiter::Ack(live_ack_tx));
-        let (live_lookup_tx, _live_lookup_rx) = oneshot::channel::<LookupReply>();
-        pending.insert([3u8; 16], Waiter::Lookup(live_lookup_tx));
+        // A caller still waiting.
+        let (live_tx, _live_rx) = oneshot::channel();
+        pending.insert([2u8; 16], live_tx);
 
-        pending.retain(|_, waiter| !waiter.is_abandoned());
+        pending.retain(|_, waiter| !waiter.is_closed());
 
-        assert_eq!(pending.len(), 2);
-        assert!(!pending.contains_key(&[1u8; 16]));
+        assert_eq!(pending.len(), 1);
         assert!(pending.contains_key(&[2u8; 16]));
-        assert!(pending.contains_key(&[3u8; 16]));
     }
 
     /// A best-effort submit must stay BOUNDED under backpressure, not hang. A full
@@ -1411,16 +1345,16 @@ mod tests {
         let inflight = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let task = tokio::spawn(run_transport(req_rx, out_tx, in_rx, inflight));
 
-        // One submit goes out: a permit is taken and a waiter is left pending.
+        // One lookup goes out: a permit is taken and a waiter is left pending.
         let nonce = [9u8; 16];
-        let frame = wire::encode_submit(&nonce, &[0u8; 8]).unwrap();
+        let frame = Zeroizing::new(wire::encode_lookup(&nonce, &[0u8; 32]).unwrap().to_vec());
         let (waiter_tx, waiter_rx) = oneshot::channel();
         req_tx
             .send(Request {
                 nonce,
                 frame,
-                reply_surbs: SUBMIT_REPLY_SURBS,
-                waiter: Waiter::Ack(waiter_tx),
+                reply_surbs: LOOKUP_REPLY_SURBS,
+                waiter: Some(waiter_tx),
                 target: 0,
             })
             .await
@@ -1432,14 +1366,14 @@ mod tests {
 
         // Close requests while the reply is still outstanding, then deliver it.
         drop(req_tx);
-        let ack = wire::encode_ack(&nonce, AckKind::Accepted);
-        in_tx.send(Zeroizing::new(ack.to_vec())).await.unwrap();
+        let reply = wire::encode_lookup_reply(&nonce, &LookupReply::NotFound).unwrap();
+        in_tx.send(reply).await.unwrap();
 
         let delivered = tokio::time::timeout(Duration::from_secs(2), waiter_rx)
             .await
             .expect("the reply must be delivered, not starved by a spin")
             .expect("the waiter fired");
-        assert_eq!(delivered, AckKind::Accepted);
+        assert_eq!(delivered, LookupReply::NotFound);
 
         // With the last reply drained and requests closed, the transport exits.
         drop(in_tx);
@@ -1519,7 +1453,7 @@ mod tests {
 }
 
 /// The display-order txid for the wallet's `SendResponse`, computed locally
-/// from the diverted bytes: the ack deliberately carries none (D5), and this is
+/// from the diverted bytes: the hub sends none back (D5), and this is
 /// `Transaction::hash().to_string()`, the exact computation the hub applies to
 /// the same bytes, so the wallet reads the identical txid either way. For a
 /// fail-safe divert whose bytes do not parse there is no txid and the wallet
