@@ -31,6 +31,10 @@ name: zero-indexer-latest-blocks
 #
 # A job whose variable is unset FAILS. One that skipped would look exactly
 # like one that passed.
+#
+# A pull request from a fork is the exception. Repository variables are
+# withheld from it, so every row would fail before reading a block. The job is
+# skipped there, and the daily run checks the pin after the merge.
 
 on:
   schedule:
@@ -65,6 +69,7 @@ concurrency:
 jobs:
   latest-blocks:
     name: latest blocks (${{ matrix.row }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:

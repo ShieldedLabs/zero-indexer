@@ -28,8 +28,8 @@
 # means the specification or the prediction changed: read README.md before
 # changing the row.
 #
-# QUINT defaults to `npx @informalsystems/quint@0.33.0`; any other QUINT must
-# report version 0.33.0 too. QUINT_BACKEND=typescript
+# QUINT defaults to `npx @informalsystems/quint@0.33.1`; any other QUINT must
+# report version 0.33.1 too. QUINT_BACKEND=typescript
 # skips the Rust evaluator, which is downloaded from GitHub on first use; the
 # sample counts and seeds below were settled on the Rust evaluator.
 # QUINT_JOBS is how many rows run at once. CHECK_TIERS picks what runs after
@@ -39,7 +39,7 @@
 set -u
 
 cd "$(dirname "$0")"
-QUINT_VERSION=0.33.0
+QUINT_VERSION=0.33.1
 QUINT=${QUINT:-"npx --yes @informalsystems/quint@$QUINT_VERSION"}
 BACKEND=${QUINT_BACKEND:-rust}
 SAMPLES=${QUINT_SAMPLES:-2000}

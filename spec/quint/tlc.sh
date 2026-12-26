@@ -32,14 +32,15 @@
 #
 # TLC_WORKERS and TLC_HEAP size the run, and TLC_TIMEOUT (seconds) bounds it: a
 # run that TLC has not finished by then is a failure, never a verdict. QUINT is
-# the Quint command. TLC_TRACE, if set, names a file that receives TLC's output
+# the Quint command. QUINT_HOME, as Quint reads it, holds the Apalache
+# distribution (default ~/.quint). TLC_TRACE, if set, names a file that receives TLC's output
 # when it finds a violation.
 set -u
 
-QUINT=${QUINT:-"npx --yes @informalsystems/quint@0.33.0"}
-QUINT_VERSION=0.33.0
-APALACHE_VERSION=0.62.1
-APALACHE=$HOME/.quint/apalache-dist-$APALACHE_VERSION/apalache
+QUINT=${QUINT:-"npx --yes @informalsystems/quint@0.33.1"}
+QUINT_VERSION=0.33.1
+APALACHE_VERSION=0.62.4
+APALACHE=${QUINT_HOME:-$HOME/.quint}/apalache-dist-$APALACHE_VERSION/apalache
 JAR=$APALACHE/lib/apalache.jar
 WORKERS=${TLC_WORKERS:-2}
 HEAP=${TLC_HEAP:-4g}
