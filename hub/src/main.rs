@@ -127,6 +127,9 @@ async fn main() -> Result<(), BoxError> {
         ),
     }
 
+    // After the seed above, so that the first reads have an answer.
+    chain.spawn_tip_monitors();
+
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
 
     // Shared with the mixnet driver, which fills it in on every (re)build, and

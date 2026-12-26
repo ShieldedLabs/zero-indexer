@@ -1454,7 +1454,7 @@ mod tests {
     //
     // `ChainClient` is not a trait, so it is faked the way the integration tests
     // fake it: with an in-process gRPC responder on an ephemeral port. This one
-    // is smaller than `tests/common`: it answers `GetLightdInfo` from a shared
+    // is smaller than `tests/common`: it answers `GetBlockId` from a shared
     // height (so the cadence loop can be driven) and `SendTransaction` from a
     // script, so a test can say "fail this call, then accept the next".
 
@@ -1475,9 +1475,9 @@ mod tests {
     use prost::Message;
     use tokio::net::TcpListener;
     use tokio::sync::Notify;
-    use zero_indexer_proto::service::{LightdInfo, RawTransaction, SendResponse};
+    use zero_indexer_proto::service::{BlockId, RawTransaction, SendResponse};
 
-    const GET_LIGHTD_INFO_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+    const GET_LATEST_BLOCK_PATH: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock";
     const TIP: u32 = 1020;
     const N: u32 = FLUSH_INTERVAL_BLOCKS;
     const MARGIN: u32 = MINING_MARGIN;
@@ -1509,7 +1509,7 @@ mod tests {
 
     struct MockIndexer {
         addr: SocketAddr,
-        /// What `GetLightdInfo` reports; a test moves it to advance the epoch.
+        /// What `GetBlockId` reports; a test moves it to advance the epoch.
         height: Arc<AtomicU64>,
         /// Every raw transaction the mock was asked to broadcast, in arrival
         /// order, whatever it answered.
@@ -1552,9 +1552,9 @@ mod tests {
                                     let path = req.uri().path().to_owned();
                                     let body = req.into_body().collect().await.unwrap().to_bytes();
                                     let message = if body.len() > 5 { &body[5..] } else { &[][..] };
-                                    if path == GET_LIGHTD_INFO_PATH {
-                                        let info = LightdInfo {
-                                            block_height: height.load(Ordering::SeqCst),
+                                    if path == GET_LATEST_BLOCK_PATH {
+                                        let info = BlockId {
+                                            height: height.load(Ordering::SeqCst),
                                             ..Default::default()
                                         };
                                         return Ok::<_, Infallible>(grpc_ok(info.encode_to_vec()));

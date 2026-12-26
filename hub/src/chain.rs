@@ -29,6 +29,7 @@
 //! trivial here.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,15 +38,15 @@ use futures_util::future::join_all;
 use futures_util::stream::StreamExt;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http2;
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use zero_indexer_proto::compact_formats::CompactBlock;
 use zero_indexer_proto::service::{
-    AddressList, Balance, BlockId, BlockRange, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
-    GetAddressUtxosReplyList, LightdInfo, PoolType, RawTransaction, SendResponse,
+    AddressList, Balance, BlockId, BlockRange, ChainSpec, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, PoolType, RawTransaction, SendResponse,
     TransparentAddressBlockFilter, TxFilter,
 };
 
@@ -57,20 +58,26 @@ use crate::BoxError;
 /// can push a migration past its expiry height.
 const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How often an idle indexer connection is pinged, and how long the ping may go
+/// unanswered before the connection counts as closed. The same values as the
+/// shim's connection to its indexer.
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often each tip monitor polls its indexer. A block takes 25 s, and the
+/// cadence and the nullifier sync read the last answer on their own timers.
+const TIP_POLL_INTERVAL: Duration = Duration::from_secs(5);
+
 /// How many of a flush's transactions may be in flight at once to one endpoint.
 ///
-/// Each endpoint has a window of its own, so the real descriptor cost is this
-/// times the endpoint count. Bounded because the queue's entry cap
-/// (`queue::MAX_QUEUE_ENTRIES`) is an order of magnitude larger, and dialling
-/// that many sockets simultaneously fails as fd exhaustion rather than as a
-/// slow flush. See `broadcast_batch` for why bounding this does not weaken the
+/// Each endpoint has a window of its own. Bounded because the queue's entry cap
+/// (`queue::MAX_QUEUE_ENTRIES`) is an order of magnitude larger, and an indexer
+/// receives only so many calls at once. See `broadcast_batch` for why bounding this does not weaken the
 /// simultaneity the anonymity set depends on.
 ///
 /// The value is 8 below the indexer's receive pool. Zinder v0.33.2 receives 32
-/// unary requests at once (`DEFAULT_GRPC_RECEIVE_SLOTS`), and each call here is
-/// a connection of its own, so Zinder counts it as a client of its own. At a
-/// full pool, a request from a new client evicts an older one with
-/// `UNAVAILABLE`. The flush reads that as `Retryable` and puts the entry back
+/// unary requests at once (`DEFAULT_GRPC_RECEIVE_SLOTS`). At a full pool, a
+/// request from a new client evicts an older one with `UNAVAILABLE`. The flush reads that as `Retryable` and puts the entry back
 /// for the next flush, apart from its batch, and the entry uses one of its
 /// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
 /// 112-member batch that way, and 32 lost none. The 8 free slots are for the
@@ -96,7 +103,7 @@ const FRESHNESS_MARGIN: u32 = 2;
 const GRPC_PREFIX_LEN: usize = 5;
 
 const SEND_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction";
-const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+const GET_LATEST_BLOCK: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock";
 const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 const GET_BLOCK_RANGE_NULLIFIERS: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers";
@@ -140,13 +147,15 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 /// shim's `MAX_HUB_RESPONSE_BYTES`, which bounds the mirror-image hop.
 const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The HTTP/2 receive window of an indexer call, per stream and per
-/// connection: what an indexer can send ahead of what the hub has read. It
-/// bounds the unread DATA frames queued in h2, which cost far more heap than
-/// their bytes when they are small. `tests/indexer_small_frames.rs` measures it.
+/// The HTTP/2 receive window of an indexer connection, per stream and for all
+/// its streams together: what an indexer can send ahead of what the hub has
+/// read. It bounds the unread DATA frames queued in h2, which cost far more heap
+/// than their bytes when they are small. `tests/indexer_small_frames.rs`
+/// measures it.
 const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 
-/// The same window for the calls with a large honest reply:
+/// The same window for the calls with a large honest reply, which go on a
+/// connection of their own:
 /// `GetBlockRangeNullifiers`, `GetTransaction` for a mined transaction of
 /// up to 2 MB, and the two transparent-history calls, which stream such
 /// transactions.
@@ -162,8 +171,8 @@ const INDEXER_RECEIVE_WINDOW: u32 = 256 * 1024;
 /// few. A 2 MB read still needs about 10 of them with the handshakes, so a
 /// round-trip time near 1 s reaches [`RPC_TIMEOUT`] at any window.
 ///
-/// Lookups run many at a time, and this window lets a hostile indexer hold
-/// about 3 MiB per call in 1-byte frames. A full reply of
+/// The calls on a connection share it, so a hostile indexer holds about 3 MiB
+/// per endpoint in 1-byte frames. A full reply of
 /// [`MAX_INDEXER_RESPONSE_BYTES`] costs about 8 MiB (the body and its copy) at
 /// any window, so the window does not set the worst case.
 const LARGE_REPLY_RECEIVE_WINDOW: u32 = 2 * 1024 * 1024;
@@ -261,7 +270,7 @@ impl std::error::Error for ResponseTooLarge {}
 /// A non-zero gRPC status from an endpoint, carried as a typed error so a caller
 /// can tell a real answer (NOT_FOUND on a lookup, INVALID_ARGUMENT on a publish)
 /// from a transport failure. Its `Display` is byte-for-byte the string
-/// `round_trip` used to format, so `tip_heights`, which only stringifies errors,
+/// the response reader used to format, so `tip_heights`, which only stringifies errors,
 /// is unchanged.
 #[derive(Debug)]
 pub(crate) struct GrpcStatusError {
@@ -358,6 +367,14 @@ const ZAINO_REJECTED: &str = "rejected by validator:";
 /// A client over one or more indexer endpoints.
 pub struct ChainClient {
     endpoints: Vec<SocketAddr>,
+    /// Two slots per endpoint, in configured order: one for each receive
+    /// window.
+    connections: Vec<[tokio::sync::Mutex<Connection>; 2]>,
+    /// Each endpoint's last tip answer, in configured order: `None` when the
+    /// last poll failed, so that a silent endpoint stops counting.
+    tips: Vec<tokio::sync::watch::Sender<Option<u32>>>,
+    /// Set once [`Self::spawn_tip_monitors`] keeps `tips` current.
+    monitored: AtomicBool,
     /// `None` means plaintext h2c, which is correct only for a test or a
     /// trusted local path. A deployed enclave always sets this.
     tls: Option<Arc<IndexerTls>>,
@@ -386,6 +403,9 @@ impl ChainClient {
             return Err("at least one indexer endpoint is required".into());
         }
         Ok(Self {
+            connections: endpoints.iter().map(|_| Default::default()).collect(),
+            tips: endpoints.iter().map(|_| Default::default()).collect(),
+            monitored: AtomicBool::new(false),
             endpoints,
             tls: tls.map(Arc::new),
             lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
@@ -412,27 +432,12 @@ impl ChainClient {
     /// though, so the tracker judges each answer before the MAX, and an honest
     /// answer survives beside a dropped one.
     pub async fn tip_heights(&self) -> Result<Vec<u32>, BoxError> {
-        let queries = self.endpoints.iter().map(|addr| async move {
-            let info: LightdInfo = self.unary(*addr, GET_LIGHTD_INFO, Empty {}).await?;
-            // Checked, not `as`: a wrapped u64 is still a height, just a wrong one.
-            u32::try_from(info.block_height).map_err(|_| -> BoxError {
-                format!("indexer reported height {} beyond u32", info.block_height).into()
-            })
-        });
-
-        let results = join_all(queries).await;
-        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(results.iter().map(|r| r.as_ref().ok().copied()).collect());
-        let heights: Vec<u32> = results
-            .into_iter()
-            .filter_map(|result| match result {
-                Ok(height) => Some(height),
-                Err(err) => {
-                    tracing::debug!(%err, "tip query failed");
-                    None
-                }
-            })
-            .collect();
+        if !self.monitored.load(Ordering::Acquire) {
+            join_all((0..self.endpoints.len()).map(|index| self.refresh_tip(index))).await;
+        }
+        let results: Vec<Option<u32>> = self.tips.iter().map(|tip| *tip.borrow()).collect();
+        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) = Some(results.clone());
+        let heights: Vec<u32> = results.into_iter().flatten().collect();
         if heights.is_empty() {
             return Err("no indexer answered a tip query".into());
         }
@@ -481,10 +486,49 @@ impl ChainClient {
 
     /// One endpoint's best-chain height.
     pub async fn tip_height_of(&self, addr: SocketAddr) -> Result<u32, BoxError> {
-        let info: LightdInfo = self.unary(addr, GET_LIGHTD_INFO, Empty {}).await?;
-        u32::try_from(info.block_height).map_err(|_| -> BoxError {
-            format!("indexer reported height {} beyond u32", info.block_height).into()
-        })
+        let index = self
+            .endpoints
+            .iter()
+            .position(|endpoint| *endpoint == addr)
+            .ok_or_else(|| format!("{addr} is not a configured indexer"))?;
+        if !self.monitored.load(Ordering::Acquire) {
+            self.refresh_tip(index).await;
+        }
+        let tip = *self.tips[index].borrow();
+        tip.ok_or_else(|| "the last tip query failed".into())
+    }
+
+    /// Poll each indexer's tip every [`TIP_POLL_INTERVAL`] from now on. Until
+    /// this is called, each read of a tip queries the indexer itself.
+    pub fn spawn_tip_monitors(self: &Arc<Self>) {
+        self.monitored.store(true, Ordering::Release);
+        for index in 0..self.endpoints.len() {
+            let chain = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(TIP_POLL_INTERVAL).await;
+                    chain.refresh_tip(index).await;
+                }
+            });
+        }
+    }
+
+    /// Ask one indexer for its tip and publish the answer.
+    async fn refresh_tip(&self, index: usize) {
+        let addr = self.endpoints[index];
+        let tip = self
+            .unary::<_, BlockId>(addr, GET_LATEST_BLOCK, ChainSpec {})
+            .await
+            .and_then(|block| {
+                // Checked, not `as`: a wrapped u64 is still a height, just a wrong one.
+                u32::try_from(block.height).map_err(|_| -> BoxError {
+                    format!("indexer reported height {} beyond u32", block.height).into()
+                })
+            });
+        let tip = tip
+            .inspect_err(|err| tracing::debug!(%addr, %err, "tip query failed"))
+            .ok();
+        self.tips[index].send_replace(tip);
     }
 
     /// The nullifiers of `pools` in blocks `start..=end` as one endpoint
@@ -806,42 +850,42 @@ impl ChainClient {
         // requeue-on-transport-failure change: a hung flush never returns, so
         // nothing requeues either. The whole call now fails closed inside the
         // budget, which is what "per-call budget" was always meant to mean.
-        tokio::time::timeout(
+        let mut used = None;
+        match tokio::time::timeout(
             RPC_TIMEOUT,
-            self.call_inner(addr, path, message, require_status),
+            self.call_inner(addr, path, message, require_status, &mut used),
         )
         .await
-        .map_err(|_| -> BoxError {
-            format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into()
-        })?
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // It may be dead without the keepalive having noticed yet, so
+                // the next call dials afresh. Calls already on it carry on.
+                if let Some(generation) = used {
+                    self.discard(addr, path, generation).await;
+                }
+                Err(format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into())
+            }
+        }
     }
 
     /// The body of [`Self::call`], without the deadline; kept separate so the
-    /// deadline wraps EVERY await below, including the handshakes.
+    /// deadline wraps EVERY await below, including the handshakes. `used` is set
+    /// to the connection the request went out on.
     async fn call_inner<Req: Message>(
         &self,
         addr: SocketAddr,
         path: &str,
         message: Req,
         require_status: bool,
+        used: &mut Option<u64>,
     ) -> Result<Bytes, BoxError> {
-        let stream = TcpStream::connect(addr).await?;
-        stream.set_nodelay(true)?;
-
         // The :authority is the VERIFIED NAME, not the dialled address. Any
         // ingress in front of the indexer routes on it, so an address here
         // matches no host rule and answers 404 over a healthy connection.
         let authority = match &self.tls {
             Some(tls) => tls.authority().to_owned(),
             None => addr.to_string(),
-        };
-
-        let window = match path {
-            GET_BLOCK_RANGE_NULLIFIERS
-            | GET_TRANSACTION
-            | GET_TADDRESS_TXIDS
-            | GET_TADDRESS_TRANSACTIONS => LARGE_REPLY_RECEIVE_WINDOW,
-            _ => INDEXER_RECEIVE_WINDOW,
         };
 
         let request = hyper::Request::builder()
@@ -851,30 +895,104 @@ impl ChainClient {
             .header("te", "trailers")
             .body(Full::new(frame(&message)))?;
 
-        match &self.tls {
-            Some(tls) => {
-                let stream = tls.connect(addr, stream).await?;
-                round_trip(stream, request, window, require_status).await
+        let (mut sender, generation, reused) = self.connection(addr, path).await?;
+        *used = Some(generation);
+        let response = match sender.send_request(request.clone()).await {
+            Ok(response) => response,
+            // A connection kept from an earlier call may have been closed while
+            // it sat idle. No response arrived, so try once on a fresh one. Every
+            // call here is safe to repeat: the indexer answers a second
+            // `SendTransaction` as already known.
+            Err(_) if reused => {
+                self.discard(addr, path, generation).await;
+                let (mut sender, generation, _) = self.connection(addr, path).await?;
+                *used = Some(generation);
+                sender.send_request(request).await?
             }
-            None => round_trip(stream, request, window, require_status).await,
+            Err(err) => return Err(err.into()),
+        };
+        read_response(response, require_status).await
+    }
+
+    /// The connection to `addr` for calls to `path`, dialled if there is none or it has closed, with
+    /// its generation and whether an earlier call made it. The lock is held
+    /// across the dial, so that concurrent calls share one dial.
+    async fn connection(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+    ) -> Result<(Sender, u64, bool), BoxError> {
+        let (slot, window) = self.slot(addr, path)?;
+        let mut connection = slot.lock().await;
+        if let Some(sender) = &connection.sender {
+            if !sender.is_closed() {
+                return Ok((sender.clone(), connection.generation, true));
+            }
         }
+        let stream = TcpStream::connect(addr).await?;
+        stream.set_nodelay(true)?;
+        let sender = match &self.tls {
+            Some(tls) => handshake(tls.connect(addr, stream).await?, window).await?,
+            None => handshake(stream, window).await?,
+        };
+        connection.generation += 1;
+        connection.sender = Some(sender.clone());
+        Ok((sender, connection.generation, false))
+    }
+
+    /// Drop the connection of this generation, unless a newer one replaced it.
+    async fn discard(&self, addr: SocketAddr, path: &str, generation: u64) {
+        if let Ok((slot, _)) = self.slot(addr, path) {
+            let mut connection = slot.lock().await;
+            if connection.generation == generation {
+                connection.sender = None;
+            }
+        }
+    }
+
+    /// The slot for calls to `path` on `addr`, and its receive window.
+    fn slot(
+        &self,
+        addr: SocketAddr,
+        path: &str,
+    ) -> Result<(&tokio::sync::Mutex<Connection>, u32), BoxError> {
+        let index = self
+            .endpoints
+            .iter()
+            .position(|endpoint| *endpoint == addr)
+            .ok_or_else(|| format!("{addr} is not a configured indexer"))?;
+        let [small, large] = &self.connections[index];
+        Ok(match path {
+            GET_BLOCK_RANGE_NULLIFIERS
+            | GET_TRANSACTION
+            | GET_TADDRESS_TXIDS
+            | GET_TADDRESS_TRANSACTIONS => (large, LARGE_REPLY_RECEIVE_WINDOW),
+            _ => (small, INDEXER_RECEIVE_WINDOW),
+        })
     }
 }
 
-/// One HTTP/2 request/response over an already-connected stream, TLS or not.
-///
-/// Returns the response body only after checking `grpc-status`, so a call that
-/// failed at the gRPC layer is an `Err` here rather than an empty success.
-async fn round_trip<IO>(
-    stream: IO,
-    request: hyper::Request<Full<Bytes>>,
-    window: u32,
-    require_status: bool,
-) -> Result<Bytes, BoxError>
+/// The request half of an HTTP/2 connection.
+type Sender = http2::SendRequest<Full<Bytes>>;
+
+/// One of an endpoint's connections, shared by the calls that use its window.
+#[derive(Default)]
+struct Connection {
+    sender: Option<Sender>,
+    /// Counts the dials, to tell a connection from the one that replaced it.
+    generation: u64,
+}
+
+/// Start HTTP/2 on an already-connected stream, TLS or not.
+async fn handshake<IO>(stream: IO, window: u32) -> Result<Sender, BoxError>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (mut sender, conn) = http2::Builder::new(TokioExecutor::new())
+    let (sender, conn) = http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .keep_alive_interval(KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true)
         .initial_stream_window_size(window)
         .initial_connection_window_size(window)
         .handshake(TokioIo::new(stream))
@@ -882,9 +1000,17 @@ where
     tokio::spawn(async move {
         let _ = conn.await;
     });
+    Ok(sender)
+}
 
-    let response = sender.send_request(request).await?;
-
+/// Read one call's response.
+///
+/// Returns the response body only after checking `grpc-status`, so a call that
+/// failed at the gRPC layer is an `Err` here rather than an empty success.
+async fn read_response(
+    response: hyper::Response<hyper::body::Incoming>,
+    require_status: bool,
+) -> Result<Bytes, BoxError> {
     // A gRPC error can arrive in the HEADERS (a trailers-only response) or in
     // the trailers after the body. Capture the header form before consuming the
     // body, because collecting it discards the parts.

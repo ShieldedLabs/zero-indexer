@@ -585,8 +585,8 @@ async fn submits_and_lookups_interleave_on_one_listener() {
 /// the hub answered every fresh lookup 30-60 s late while reporting itself
 /// healthy. That is what the deployed hub was doing on 2026-08-17.
 ///
-/// The bound is observed from OUTSIDE the crate: the hanging indexer holds every
-/// accepted socket, so its accept count is exactly the number of lookups at the
+/// The bound is observed from OUTSIDE the crate: the hanging indexer answers
+/// nothing, so its request count is exactly the number of lookups at the
 /// indexer. It plateaus at the 7 indexer slots that lookups share with address
 /// queries (`chain::MAX_LOOKUP_AND_QUERY_CALLS`) however many lookups arrive;
 /// the listener holds the rest of its 64 waiting for a slot and drops the excess.
