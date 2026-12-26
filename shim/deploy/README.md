@@ -22,7 +22,7 @@ An attestation contains PCR measurements of the loaded image. It does not contai
 | `EXPECTED_SHA256` | The published binary hash of the source in this repository. `reproduce.sh` and CI read it. |
 | `caution/` | The attested Nitro-enclave deploy. See [caution/README.md](caution/README.md). |
 
-`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/`, `wire/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
+`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push to `main` and each pull request that touches `shim/`, `vendor/`, `proto/`, `wire/`, `.gitattributes` or the workflow file. On other pull requests its check, `reproduce-shim`, reports as skipped. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
 
 Run the three scripts from a directory in a checkout. Each script finds the repository root with `git rev-parse --show-toplevel`.
 
@@ -109,7 +109,7 @@ A change to `shim/src/`, `shim/Cargo.toml`, `shim/Cargo.lock`, `proto/src/`, `wi
 1. Commit the source change.
 2. From that commit, run `EXPECTED= sh shim/deploy/reproduce.sh`. Both builds must agree.
 3. Write the new hash into `EXPECTED_SHA256`. Add a `| **current**` row to the table below, and change the old current row to superseded. Put the two files in one commit.
-4. Run `sh shim/deploy/reproduce.sh` again, or let CI run on the push. The output must show `MATCHES PUBLISHED`.
+4. Run `sh shim/deploy/reproduce.sh` again, or let CI run on the pull request. The output must show `MATCHES PUBLISHED`.
 
 The commit in step 3 changes no compiled input, so the hash from step 2 stays correct. `guards.sh` fails if the current row and `EXPECTED_SHA256` are different.
 
