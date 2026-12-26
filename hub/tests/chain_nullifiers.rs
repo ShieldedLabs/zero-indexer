@@ -1,4 +1,4 @@
-//! The chain nullifier set end to end: mock indexers serve `GetLightdInfo` and
+//! The chain nullifier set end to end: mock indexers serve `GetBlockId` and
 //! `GetBlockRangeNullifiers`, one sync round reads them, and the queue refuses a
 //! copy of a transaction they report mined. The pinned Sapling file holds the
 //! blocks below the live range.
@@ -26,7 +26,7 @@ use zero_indexer_hub::spent::{encode_pinned, sync_from, sync_once, ChainNullifie
 use zero_indexer_proto::compact_formats::{
     CompactBlock, CompactOrchardAction, CompactSaplingSpend, CompactTx,
 };
-use zero_indexer_proto::service::{BlockRange, LightdInfo, PoolType};
+use zero_indexer_proto::service::{BlockId, BlockRange, PoolType};
 
 const PROVEN_A: &[u8] = include_bytes!("fixtures/v6_proven_a.bin");
 const PROVEN_B: &[u8] = include_bytes!("fixtures/v6_proven_b.bin");
@@ -155,8 +155,8 @@ async fn spawn_limited_indexer(
                                         })
                                         .collect()
                                 } else {
-                                    vec![LightdInfo {
-                                        block_height: u64::from(TIP),
+                                    vec![BlockId {
+                                        height: u64::from(TIP),
                                         ..Default::default()
                                     }
                                     .encode_to_vec()]

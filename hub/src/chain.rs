@@ -29,6 +29,7 @@
 //! trivial here.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -44,8 +45,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use zero_indexer_proto::compact_formats::CompactBlock;
 use zero_indexer_proto::service::{
-    AddressList, Balance, BlockId, BlockRange, Empty, GetAddressUtxosArg, GetAddressUtxosReply,
-    GetAddressUtxosReplyList, LightdInfo, PoolType, RawTransaction, SendResponse,
+    AddressList, Balance, BlockId, BlockRange, ChainSpec, GetAddressUtxosArg,
+    GetAddressUtxosReply, GetAddressUtxosReplyList, PoolType, RawTransaction, SendResponse,
     TransparentAddressBlockFilter, TxFilter,
 };
 
@@ -62,6 +63,10 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// shim's connection to its indexer.
 const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 const KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often each tip monitor polls its indexer. A block takes 25 s, and the
+/// cadence and the nullifier sync read the last answer on their own timers.
+const TIP_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// How many of a flush's transactions may be in flight at once to one endpoint.
 ///
@@ -98,7 +103,7 @@ const FRESHNESS_MARGIN: u32 = 2;
 const GRPC_PREFIX_LEN: usize = 5;
 
 const SEND_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/SendTransaction";
-const GET_LIGHTD_INFO: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLightdInfo";
+const GET_LATEST_BLOCK: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetLatestBlock";
 const GET_TRANSACTION: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetTransaction";
 const GET_BLOCK_RANGE_NULLIFIERS: &str =
     "/cash.z.wallet.sdk.rpc.CompactTxStreamer/GetBlockRangeNullifiers";
@@ -365,6 +370,11 @@ pub struct ChainClient {
     /// Two slots per endpoint, in configured order: one for each receive
     /// window.
     connections: Vec<[tokio::sync::Mutex<Connection>; 2]>,
+    /// Each endpoint's last tip answer, in configured order: `None` when the
+    /// last poll failed, so that a silent endpoint stops counting.
+    tips: Vec<tokio::sync::watch::Sender<Option<u32>>>,
+    /// Set once [`Self::spawn_tip_monitors`] keeps `tips` current.
+    monitored: AtomicBool,
     /// `None` means plaintext h2c, which is correct only for a test or a
     /// trusted local path. A deployed enclave always sets this.
     tls: Option<Arc<IndexerTls>>,
@@ -394,6 +404,8 @@ impl ChainClient {
         }
         Ok(Self {
             connections: endpoints.iter().map(|_| Default::default()).collect(),
+            tips: endpoints.iter().map(|_| Default::default()).collect(),
+            monitored: AtomicBool::new(false),
             endpoints,
             tls: tls.map(Arc::new),
             lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
@@ -420,27 +432,12 @@ impl ChainClient {
     /// though, so the tracker judges each answer before the MAX, and an honest
     /// answer survives beside a dropped one.
     pub async fn tip_heights(&self) -> Result<Vec<u32>, BoxError> {
-        let queries = self.endpoints.iter().map(|addr| async move {
-            let info: LightdInfo = self.unary(*addr, GET_LIGHTD_INFO, Empty {}).await?;
-            // Checked, not `as`: a wrapped u64 is still a height, just a wrong one.
-            u32::try_from(info.block_height).map_err(|_| -> BoxError {
-                format!("indexer reported height {} beyond u32", info.block_height).into()
-            })
-        });
-
-        let results = join_all(queries).await;
-        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) =
-            Some(results.iter().map(|r| r.as_ref().ok().copied()).collect());
-        let heights: Vec<u32> = results
-            .into_iter()
-            .filter_map(|result| match result {
-                Ok(height) => Some(height),
-                Err(err) => {
-                    tracing::debug!(%err, "tip query failed");
-                    None
-                }
-            })
-            .collect();
+        if !self.monitored.load(Ordering::Acquire) {
+            join_all((0..self.endpoints.len()).map(|index| self.refresh_tip(index))).await;
+        }
+        let results: Vec<Option<u32>> = self.tips.iter().map(|tip| *tip.borrow()).collect();
+        *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) = Some(results.clone());
+        let heights: Vec<u32> = results.into_iter().flatten().collect();
         if heights.is_empty() {
             return Err("no indexer answered a tip query".into());
         }
@@ -489,10 +486,49 @@ impl ChainClient {
 
     /// One endpoint's best-chain height.
     pub async fn tip_height_of(&self, addr: SocketAddr) -> Result<u32, BoxError> {
-        let info: LightdInfo = self.unary(addr, GET_LIGHTD_INFO, Empty {}).await?;
-        u32::try_from(info.block_height).map_err(|_| -> BoxError {
-            format!("indexer reported height {} beyond u32", info.block_height).into()
-        })
+        let index = self
+            .endpoints
+            .iter()
+            .position(|endpoint| *endpoint == addr)
+            .ok_or_else(|| format!("{addr} is not a configured indexer"))?;
+        if !self.monitored.load(Ordering::Acquire) {
+            self.refresh_tip(index).await;
+        }
+        let tip = *self.tips[index].borrow();
+        tip.ok_or_else(|| "the last tip query failed".into())
+    }
+
+    /// Poll each indexer's tip every [`TIP_POLL_INTERVAL`] from now on. Until
+    /// this is called, each read of a tip queries the indexer itself.
+    pub fn spawn_tip_monitors(self: &Arc<Self>) {
+        self.monitored.store(true, Ordering::Release);
+        for index in 0..self.endpoints.len() {
+            let chain = self.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(TIP_POLL_INTERVAL).await;
+                    chain.refresh_tip(index).await;
+                }
+            });
+        }
+    }
+
+    /// Ask one indexer for its tip and publish the answer.
+    async fn refresh_tip(&self, index: usize) {
+        let addr = self.endpoints[index];
+        let tip = self
+            .unary::<_, BlockId>(addr, GET_LATEST_BLOCK, ChainSpec {})
+            .await
+            .and_then(|block| {
+                // Checked, not `as`: a wrapped u64 is still a height, just a wrong one.
+                u32::try_from(block.height).map_err(|_| -> BoxError {
+                    format!("indexer reported height {} beyond u32", block.height).into()
+                })
+            });
+        let tip = tip
+            .inspect_err(|err| tracing::debug!(%addr, %err, "tip query failed"))
+            .ok();
+        self.tips[index].send_replace(tip);
     }
 
     /// The nullifiers of `pools` in blocks `start..=end` as one endpoint
