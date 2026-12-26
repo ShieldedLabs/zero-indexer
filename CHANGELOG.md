@@ -10,6 +10,7 @@ changelog under `zero-indexer`.
 
 ### Added
 
+- At startup the hub logs an error for each indexer whose chain is not the one `--network` names.
 - The hub logs, 22 blocks or more after each flush, how many of its proven
   entries were mined and in how many blocks, and logs an error when some were
   not. It waits until enough indexer views have read those 22 blocks, and logs
