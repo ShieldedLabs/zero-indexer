@@ -38,8 +38,8 @@ compute both from the bytes. An Ack that echoes a computed txid breaks the
 shim's correlation when the two txids disagree. A request nonce cannot
 disagree.
 
-**Status.** Implemented as `SubmitV1` and `AckV1` in `wire/src/lib.rs`. The Ack
-echoes the 16-byte nonce. The Nym mixnet encrypts the frame, and the code has
+**Status.** Implemented as `SubmitV1` in `wire/src/lib.rs`. Over the mixnet the
+hub sends no Ack. The Nym mixnet encrypts the frame, and the code has
 no separate sealing layer. Over HTTP, the hub returns the txid that it
 computes from the bytes.
 
@@ -54,8 +54,8 @@ next scheduled flush, no entry is ever urgent. A bound against
 
 **Status.** Implemented in `src/queue.rs`. The flush height also waits for the
 holdoff: `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks after each non-empty
-flush. Over the mixnet the shim does not read the Ack. Thus a refusal reaches
-neither the shim nor the wallet.
+flush. Over the mixnet the hub sends no Ack. Thus a refusal reaches neither
+the shim nor the wallet.
 
 ### 3. Fix the parameters against the expiry ceiling explicitly: `N = 10`, `mining_margin = 4`, and enforce the invariant `N + mining_margin + max_delivery_lag <= min_wallet_expiry (20)`, which leaves 6 blocks (~7.5 min) for wallet-to-shim lag, Nym round trips (measured 9-10 s unary), Ack retries and hub failover. Write the inequality into the code as a startup assertion over the configured values.
 
@@ -250,8 +250,7 @@ is left, so the outbound path must NOT be dripped out.
 
 **Status.** The 64 KiB frame (`FRAME_BYTES`) is implemented for mixnet and
 HTTP submissions. The fixed 5-second Ack tick is not implemented. Over the
-mixnet, the hub gives each Ack to the driver at once, and the shim does not
-wait for it. `THREAT-MODEL.md` states what the hub host sees.
+mixnet, the hub sends no Ack. `THREAT-MODEL.md` states what the hub host sees.
 
 ## Implementation rules
 

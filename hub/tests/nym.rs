@@ -19,9 +19,8 @@ use zero_indexer_hub::nym::{run_listener, Received, Reply, SenderTag};
 use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::Hub;
 use zero_indexer_wire::{
-    decode_ack, decode_lookup_reply, encode_lookup, encode_submit, AckKind, AckRefusal,
-    LookupReply, Nonce, LOOKUP_BYTES, MAX_LOOKUP_HASH_BYTES, MAX_LOOKUP_REPLY_TX_BYTES,
-    MAX_NYM_TX_BYTES,
+    decode_lookup_reply, encode_lookup, encode_submit, LookupReply, Nonce, LOOKUP_BYTES,
+    MAX_LOOKUP_HASH_BYTES, MAX_LOOKUP_REPLY_TX_BYTES, MAX_NYM_TX_BYTES,
 };
 
 mod common;
@@ -99,12 +98,22 @@ async fn run_round(hub: Hub, submissions: Vec<Received>) -> Vec<Reply> {
     replies
 }
 
-fn ack(reply: &Reply) -> AckKind {
-    decode_ack(&reply.frame).expect("a well-formed ack").1
+/// A submission gets no reply, so the queue is the only sign it was admitted.
+async fn wait_for_queue(hub: &Hub, len: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while hub.queue.len() < len {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the submissions reach the queue");
+    assert_eq!(hub.queue.len(), len);
 }
 
-fn ack_nonce(reply: &Reply) -> Nonce {
-    decode_ack(&reply.frame).expect("a well-formed ack").0
+/// Long enough for an admission that has nothing to wait for. Used where the
+/// assertion is that the queue did NOT grow.
+async fn settle() {
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 }
 
 fn lookup_verdict(reply: &Reply) -> (Nonce, LookupReply) {
@@ -112,37 +121,31 @@ fn lookup_verdict(reply: &Reply) -> (Nonce, LookupReply) {
 }
 
 #[tokio::test]
-async fn a_framed_migration_is_admitted_and_acked_accepted() {
+async fn a_framed_migration_is_admitted_and_gets_no_reply() {
     let hub = test_hub(Some(TIP));
     let frame = encode_submit(&nonce(1), V6_MIGRATION).unwrap().to_vec();
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert_eq!(replies.len(), 1);
-    assert_eq!(ack(&replies[0]), AckKind::Accepted);
-    assert_eq!(
-        ack_nonce(&replies[0]),
-        nonce(1),
-        "the ack echoes the request nonce"
+    assert!(
+        replies.is_empty(),
+        "the hub sends nothing back for a submit"
     );
-    assert_eq!(
-        replies[0].sender_tag, TAG,
-        "the reply goes back to the sender"
-    );
-    assert_eq!(hub.queue.len(), 1, "the migration is held for the batch");
+    wait_for_queue(&hub, 1).await;
 }
 
 #[tokio::test]
-async fn a_duplicate_frame_is_acked_accepted_and_does_not_inflate_the_queue() {
+async fn a_duplicate_frame_does_not_inflate_the_queue() {
     // Cross-hub submission and honest retries are designed behaviour, so identical
-    // bytes collapse to one entry while both submissions still ack accepted.
+    // bytes collapse to one entry.
     let hub = test_hub(Some(TIP));
     let frame = encode_submit(&nonce(2), V6_MIGRATION).unwrap().to_vec();
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame.clone()), msg(TAG, frame)]).await;
 
-    assert_eq!(replies.len(), 2);
-    assert!(replies.iter().all(|reply| ack(reply) == AckKind::Accepted));
+    assert!(replies.is_empty());
+    wait_for_queue(&hub, 1).await;
+    settle().await;
     assert_eq!(hub.queue.len(), 1, "identical bytes collapse to one entry");
 }
 
@@ -152,32 +155,31 @@ async fn a_burst_on_one_tag_is_admitted_in_full() {
     // frame, so a burst on one tag is honest. It waits its turn, and none of it
     // is lost.
     let hub = test_hub(Some(TIP));
-    let burst = (0..8)
+    let burst = (0..8u8)
         .map(|seed| {
             msg(
                 TAG,
-                encode_submit(&nonce(seed), V6_MIGRATION).unwrap().to_vec(),
+                encode_submit(&nonce(seed), &[seed; 64]).unwrap().to_vec(),
             )
         })
         .collect();
 
     let replies = run_round(hub.clone(), burst).await;
 
-    assert_eq!(replies.len(), 8);
-    assert!(replies.iter().all(|reply| ack(reply) == AckKind::Accepted));
-    assert_eq!(hub.queue.len(), 1);
+    assert!(replies.is_empty());
+    wait_for_queue(&hub, 8).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_waiting_submission_is_admitted_across_many_tags() {
-    // Sixteen tags with four submissions each, served on several threads:
-    // every one waits its turn and is acked.
+    // Four tags with four submissions each, served on several threads:
+    // every one waits its turn, and the lane has room for all sixteen.
     let hub = test_hub(Some(TIP));
-    let submissions = (0..64u8)
+    let submissions = (0..16u8)
         .map(|i| {
             let payload = vec![i; 64];
             msg(
-                SenderTag([i % 16; 16]),
+                SenderTag([i % 4; 16]),
                 encode_submit(&nonce(i), &payload).unwrap().to_vec(),
             )
         })
@@ -185,8 +187,8 @@ async fn every_waiting_submission_is_admitted_across_many_tags() {
 
     let replies = run_round(hub.clone(), submissions).await;
 
-    assert_eq!(replies.len(), 64);
-    assert_eq!(hub.queue.len(), 16, "the unverified lane is full");
+    assert!(replies.is_empty());
+    wait_for_queue(&hub, 16).await; // every submission was admitted
 }
 
 #[tokio::test]
@@ -197,51 +199,39 @@ async fn an_unparseable_payload_is_admitted_not_refused() {
     let hub = test_hub(Some(TIP));
     let frame = encode_submit(&nonce(3), &[0xab; 64]).unwrap().to_vec();
 
-    let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
+    run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert_eq!(ack(&replies[0]), AckKind::Accepted);
-    assert_eq!(hub.queue.len(), 1);
+    wait_for_queue(&hub, 1).await;
 }
 
 #[tokio::test]
-async fn a_frame_with_a_bad_tx_len_is_acked_bad_frame_with_the_recovered_nonce() {
+async fn a_frame_with_a_bad_tx_len_is_dropped_with_no_reply() {
     let hub = test_hub(Some(TIP));
     let mut frame = encode_submit(&nonce(4), V6_MIGRATION).unwrap().to_vec();
-    // Corrupt only tx_len so it overruns the frame; the magic and nonce survive,
-    // so the listener can still send a correlatable bad_frame ack.
     frame[20..24].copy_from_slice(&((MAX_NYM_TX_BYTES + 1) as u32).to_be_bytes());
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert_eq!(replies.len(), 1);
-    assert_eq!(ack(&replies[0]), AckKind::Refused(AckRefusal::BadFrame));
-    assert_eq!(
-        ack_nonce(&replies[0]),
-        nonce(4),
-        "the recoverable nonce is echoed"
-    );
+    assert!(replies.is_empty());
+    settle().await;
     assert_eq!(hub.queue.len(), 0);
 }
 
 #[tokio::test]
-async fn an_unrecoverable_frame_gets_logged_and_dropped_with_no_reply() {
+async fn a_frame_with_the_wrong_magic_is_dropped_with_no_reply() {
     let hub = test_hub(Some(TIP));
-    // Right size, wrong magic: there is no trustworthy nonce, so there is nothing
-    // to correlate and the shim falls back to its submit timeout.
     let mut frame = encode_submit(&nonce(5), V6_MIGRATION).unwrap().to_vec();
     frame[0] ^= 0xff;
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert!(
-        replies.is_empty(),
-        "a frame with no recoverable nonce gets no reply"
-    );
+    assert!(replies.is_empty());
+    settle().await;
     assert_eq!(hub.queue.len(), 0);
 }
 
 #[tokio::test]
-async fn a_stale_tip_is_acked_tip_stale() {
+async fn a_stale_tip_admits_nothing() {
     // A tracker that never observed a height is stale by definition, so admission
     // stops and fails closed rather than trusting an unknown schedule.
     let hub = test_hub(None);
@@ -249,8 +239,8 @@ async fn a_stale_tip_is_acked_tip_stale() {
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert_eq!(ack(&replies[0]), AckKind::Refused(AckRefusal::TipStale));
-    assert_eq!(ack_nonce(&replies[0]), nonce(6));
+    assert!(replies.is_empty());
+    settle().await;
     assert_eq!(hub.queue.len(), 0);
 }
 
@@ -271,15 +261,15 @@ async fn each_reply_goes_back_to_its_own_senders_tag() {
     let hub = test_hub(Some(TIP));
     let a = SenderTag([0xaa; 16]);
     let b = SenderTag([0xbb; 16]);
-    let frame_a = encode_submit(&nonce(10), V6_MIGRATION).unwrap().to_vec();
-    let frame_b = encode_submit(&nonce(11), V6_MIGRATION).unwrap().to_vec();
+    let frame_a = encode_lookup(&nonce(10), &[0x5a; 32]).unwrap().to_vec();
+    let frame_b = encode_lookup(&nonce(11), &[0x5b; 32]).unwrap().to_vec();
 
     let replies = run_round(hub, vec![msg(a, frame_a), msg(b, frame_b)]).await;
 
     assert_eq!(replies.len(), 2);
     // Match each reply to its sender by the nonce it carries.
     for reply in &replies {
-        match ack_nonce(reply) {
+        match lookup_verdict(reply).0 {
             n if n == nonce(10) => assert_eq!(reply.sender_tag, a),
             n if n == nonce(11) => assert_eq!(reply.sender_tag, b),
             other => panic!("unexpected nonce {other:?}"),
@@ -435,31 +425,18 @@ async fn a_migration_is_admitted_while_lookups_are_stuck_on_the_indexer() {
     }
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
 
-    // Now a migration. It must be admitted and acked promptly.
+    // Now a migration. It must be admitted promptly.
     let started = std::time::Instant::now();
     let submit = encode_submit(&nonce(50), V6_MIGRATION).unwrap().to_vec();
     in_tx.send(msg(TAG, submit)).await.unwrap();
 
-    let ack = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        while let Some(reply) = out_rx.recv().await {
-            // The 64-byte reply is the ack; the lookups' full frames are not
-            // coming, but filter by size rather than assume that.
-            if reply.frame.len() == 64 {
-                return decode_ack(&reply.frame).expect("a well-formed ack").1;
-            }
-        }
-        panic!("the listener stopped before acking");
-    })
-    .await
-    .expect("a migration must not wait behind stuck lookups");
-
-    assert_eq!(ack, AckKind::Accepted);
-    assert_eq!(hub.queue.len(), 1, "and it really was admitted");
+    wait_for_queue(&hub, 1).await;
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
         "admission took {:?}",
         started.elapsed()
     );
+    assert!(out_rx.try_recv().is_err(), "the submit got no reply");
 }
 
 #[tokio::test]
@@ -545,29 +522,17 @@ async fn submits_and_lookups_interleave_on_one_listener() {
     )
     .await;
 
-    assert_eq!(replies.len(), 2);
-    for reply in &replies {
-        match reply.frame.len() {
-            // The 64-byte frame is the ack; the full frame is the lookup reply.
-            64 => {
-                assert_eq!(ack(reply), AckKind::Accepted);
-                assert_eq!(ack_nonce(reply), nonce(30));
-                assert_eq!(reply.sender_tag, submitter);
-            }
-            _ => {
-                let (echoed, verdict) = lookup_verdict(reply);
-                assert_eq!(echoed, nonce(31));
-                assert_eq!(reply.sender_tag, poller);
-                match verdict {
-                    LookupReply::Found { height: 0, tx } => {
-                        // Interleaving is what this test is about; the body is
-                        // withheld pre-publication on both transports.
-                        assert!(tx.is_empty(), "the queued body must not be served")
-                    }
-                    other => panic!("expected a mempool-sentinel found, got {other:?}"),
-                }
-            }
+    assert_eq!(replies.len(), 1, "only the lookup is answered");
+    let (echoed, verdict) = lookup_verdict(&replies[0]);
+    assert_eq!(echoed, nonce(31));
+    assert_eq!(replies[0].sender_tag, poller);
+    match verdict {
+        LookupReply::Found { height: 0, tx } => {
+            // Interleaving is what this test is about; the body is withheld
+            // pre-publication on both transports.
+            assert!(tx.is_empty(), "the queued body must not be served")
         }
+        other => panic!("expected a mempool-sentinel found, got {other:?}"),
     }
 }
 

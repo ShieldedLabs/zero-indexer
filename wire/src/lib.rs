@@ -1,5 +1,5 @@
 //! The shim-to-hub wire frames, version 1: `SubmitV1` from the shim to the hub
-//! and `AckV1` back for a diverted migration; `LookupV1` from the shim to the
+//! for a diverted migration, which gets no reply; `LookupV1` from the shim to the
 //! hub and `LookupReplyV1` back for a hub-served `GetTransaction` (the shim is
 //! stateless and routes every lookup to the hub).
 //!
@@ -11,7 +11,7 @@
 //! Two properties this layer exists to hold:
 //!
 //! * **Fixed size.** Every `SubmitV1` and every `LookupReplyV1` is exactly
-//!   [`FRAME_BYTES`], every `AckV1` is exactly [`ACK_BYTES`], and every
+//!   [`FRAME_BYTES`], and every
 //!   `LookupV1` is exactly [`LOOKUP_BYTES`], padded with zeros, so a record's
 //!   length carries no information to any layer that can see it. In particular
 //!   a lookup reply's size hides found-versus-not-found as well as the
@@ -31,13 +31,6 @@
 //!   20   tx_len   4   u32 big-endian
 //!   24   tx       tx_len bytes
 //!   ..   padding  zeros to FRAME_BYTES
-//!
-//! AckV1, exactly ACK_BYTES:
-//!   0    magic    4   b"ZNA1"
-//!   4    nonce   16   echoed request nonce
-//!   20   disp     1   0 accepted, 1 refused
-//!   21   refusal  1   0 none, else an AckRefusal code
-//!   ..   padding  zeros to ACK_BYTES
 //!
 //! LookupV1, exactly LOOKUP_BYTES:
 //!   0    magic     4   b"ZNL1"
@@ -59,7 +52,7 @@
 //! Decode is strict about the header and deliberately lax about the padding: a
 //! wrong total length, a bad magic, a length field that overruns the frame, or
 //! a reply whose disposition and payload fields disagree is a [`WireError`]
-//! (the hub answers a bad request as `bad_frame`), but the bytes past the
+//! (the hub drops a bad submission and answers a bad lookup `error`), but the bytes past the
 //! declared region are never read, so nothing downstream can smuggle meaning
 //! into the padding.
 //!
@@ -78,9 +71,6 @@ use zeroize::Zeroizing;
 /// budget and the frame the batching design pads to.
 pub const FRAME_BYTES: usize = 64 * 1024;
 
-/// The fixed on-wire size of every `AckV1`.
-pub const ACK_BYTES: usize = 64;
-
 /// The fixed on-wire size of every `LookupV1`. Small on purpose: the request
 /// carries only a hash, and padding it to [`FRAME_BYTES`] would spend a full
 /// frame of bandwidth per wallet poll to hide only "this shim did a lookup",
@@ -92,14 +82,12 @@ pub const LOOKUP_BYTES: usize = 64;
 pub const NONCE_BYTES: usize = 16;
 
 /// A 16-byte request nonce, minted per submission by the shim from `OsRng` and
-/// echoed in the ack. It is the ONLY correlation handle on the wire.
+/// carried by each request. A `LookupReplyV1` echoes it, and it is the ONLY
+/// correlation handle on the wire.
 pub type Nonce = [u8; NONCE_BYTES];
 
 /// `SubmitV1` magic. The final byte is the version.
 const SUBMIT_MAGIC: [u8; 4] = *b"ZNS1";
-
-/// `AckV1` magic. The final byte is the version.
-const ACK_MAGIC: [u8; 4] = *b"ZNA1";
 
 /// `LookupV1` magic. The final byte is the version.
 const LOOKUP_MAGIC: [u8; 4] = *b"ZNL1";
@@ -141,8 +129,8 @@ pub const MAX_LOOKUP_HASH_BYTES: usize = LOOKUP_BYTES - LOOKUP_HEADER_BYTES;
 /// fails closed at the shim.
 pub const MAX_LOOKUP_REPLY_TX_BYTES: usize = FRAME_BYTES - LOOKUP_REPLY_HEADER_BYTES;
 
-/// Why a frame could not be built or read. Every decode failure means the same
-/// thing to the hub (answer `bad_frame`); the variants exist so the reason can be
+/// Why a frame could not be built or read. The hub drops a submission that fails to
+/// decode and answers such a lookup `error`; the variants exist so the reason can be
 /// logged without a per-entry identifier.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WireError {
@@ -162,11 +150,9 @@ pub enum WireError {
     HashLenOverrunsFrame { declared: usize },
     /// Decode side: the disposition byte was not a known value for the frame.
     UnknownDisposition(u8),
-    /// Decode side: the refusal byte was not a known [`AckRefusal`] code.
-    UnknownRefusal(u8),
     /// Decode side: a `not_found` or `error` lookup reply carried a nonzero
-    /// height or `tx_len`, exactly as forbidden as an accepted ack with a
-    /// nonzero refusal byte.
+    /// height or `tx_len`, which would be a second meaning hidden in a
+    /// frame that has none.
     StrayReplyPayload,
 }
 
@@ -198,7 +184,6 @@ impl std::fmt::Display for WireError {
                 write!(f, "declared hash_len {declared} overruns the frame")
             }
             WireError::UnknownDisposition(byte) => write!(f, "unknown disposition byte {byte}"),
-            WireError::UnknownRefusal(byte) => write!(f, "unknown refusal byte {byte}"),
             WireError::StrayReplyPayload => {
                 f.write_str("not_found/error reply carries a height or transaction bytes")
             }
@@ -207,78 +192,6 @@ impl std::fmt::Display for WireError {
 }
 
 impl std::error::Error for WireError {}
-
-/// The disposition an `AckV1` carries: the hub took responsibility for the
-/// submission, or it refused it with a typed reason.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
-pub enum AckKind {
-    /// The hub holds the bytes and will publish them. Covers both a fresh
-    /// admission and a duplicate, exactly as the HTTP path does.
-    Accepted,
-    /// The hub declined the submission. Every refusal fails closed at the shim.
-    Refused(AckRefusal),
-}
-
-/// The typed refusal an `AckV1` can carry (refusal byte 1..5; byte 0 is the
-/// "none" that rides with an [`AckKind::Accepted`]). The strings match the hub's
-/// own `queue::Refusal` reasons, plus `bad_frame` for a frame the hub could not
-/// decode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(kani, derive(kani::Arbitrary))]
-pub enum AckRefusal {
-    /// The transaction would expire on or before the flush that would publish it.
-    ExpiryTooTight,
-    /// Larger than the fixed frame.
-    TooLarge,
-    /// The hub cannot take it: a lane, the byte budget, the entry cap or the
-    /// flush budget is full, or every verification slot is busy. Also sent for
-    /// a draining hub and for `rejected` (see the hub's `From<queue::Refusal>`
-    /// impl in `hub/src/nym.rs`).
-    QueueFull,
-    /// The chain tip is stale, so admission cannot be trusted.
-    TipStale,
-    /// The hub could not decode the frame at all.
-    BadFrame,
-}
-
-impl AckRefusal {
-    /// The on-wire code. `0` is reserved for "none" and is never an `AckRefusal`.
-    pub fn code(self) -> u8 {
-        match self {
-            AckRefusal::ExpiryTooTight => 1,
-            AckRefusal::TooLarge => 2,
-            AckRefusal::QueueFull => 3,
-            AckRefusal::TipStale => 4,
-            AckRefusal::BadFrame => 5,
-        }
-    }
-
-    /// Parse an on-wire refusal code. `None` for `0` (there is no refusal) or any
-    /// unknown value.
-    pub fn from_code(code: u8) -> Option<Self> {
-        match code {
-            1 => Some(AckRefusal::ExpiryTooTight),
-            2 => Some(AckRefusal::TooLarge),
-            3 => Some(AckRefusal::QueueFull),
-            4 => Some(AckRefusal::TipStale),
-            5 => Some(AckRefusal::BadFrame),
-            _ => None,
-        }
-    }
-
-    /// A stable machine-readable reason, safe to log. Carries no per-entry
-    /// information.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            AckRefusal::ExpiryTooTight => "expiry_too_tight",
-            AckRefusal::TooLarge => "too_large",
-            AckRefusal::QueueFull => "queue_full",
-            AckRefusal::TipStale => "tip_stale",
-            AckRefusal::BadFrame => "bad_frame",
-        }
-    }
-}
 
 /// Build a `SubmitV1` frame carrying `tx` under `nonce`, padded to
 /// [`FRAME_BYTES`]. The buffer holds the transaction bytes, so it is
@@ -333,65 +246,6 @@ pub fn decode_submit(frame: &[u8]) -> Result<(Nonce, Zeroizing<Vec<u8>>), WireEr
     }
     let tx = Zeroizing::new(frame[SUBMIT_HEADER_BYTES..SUBMIT_HEADER_BYTES + declared].to_vec());
     Ok((nonce, tx))
-}
-
-/// Best-effort recovery of the request nonce from a frame that FAILED to decode,
-/// so a `bad_frame` acknowledgement can still be correlated when the failure was
-/// only in the `tx_len` field (the magic and nonce are intact). Returns `None`
-/// when the frame is too short or lacks the submit magic, in which case there is
-/// no trustworthy nonce and the sender falls back to its submit timeout.
-pub fn peek_nonce(frame: &[u8]) -> Option<Nonce> {
-    if frame.len() < SUBMIT_HEADER_BYTES || frame[0..4] != SUBMIT_MAGIC {
-        return None;
-    }
-    let mut nonce = [0u8; NONCE_BYTES];
-    nonce.copy_from_slice(&frame[4..20]);
-    Some(nonce)
-}
-
-/// Build an `AckV1` frame echoing `nonce` and carrying `kind`, padded to
-/// [`ACK_BYTES`]. No transaction bytes, so no zeroizing needed.
-pub fn encode_ack(nonce: &Nonce, kind: AckKind) -> [u8; ACK_BYTES] {
-    let mut frame = [0u8; ACK_BYTES];
-    frame[0..4].copy_from_slice(&ACK_MAGIC);
-    frame[4..20].copy_from_slice(nonce);
-    let (disp, refusal) = match kind {
-        AckKind::Accepted => (0u8, 0u8),
-        AckKind::Refused(refusal) => (1u8, refusal.code()),
-    };
-    frame[20] = disp;
-    frame[21] = refusal;
-    frame
-}
-
-/// Read an `AckV1` frame back to its nonce and disposition.
-pub fn decode_ack(frame: &[u8]) -> Result<(Nonce, AckKind), WireError> {
-    if frame.len() != ACK_BYTES {
-        return Err(WireError::WrongLength {
-            expected: ACK_BYTES,
-            got: frame.len(),
-        });
-    }
-    if frame[0..4] != ACK_MAGIC {
-        return Err(WireError::BadMagic);
-    }
-    let mut nonce = [0u8; NONCE_BYTES];
-    nonce.copy_from_slice(&frame[4..20]);
-    let (disp, refusal) = (frame[20], frame[21]);
-    let kind = match disp {
-        0 => {
-            // Accepted rides with refusal byte 0; anything else is a malformed ack.
-            if refusal != 0 {
-                return Err(WireError::UnknownRefusal(refusal));
-            }
-            AckKind::Accepted
-        }
-        1 => AckKind::Refused(
-            AckRefusal::from_code(refusal).ok_or(WireError::UnknownRefusal(refusal))?,
-        ),
-        other => return Err(WireError::UnknownDisposition(other)),
-    };
-    Ok((nonce, kind))
 }
 
 /// The disposition a `LookupReplyV1` carries. `Found` serves the transaction at
@@ -472,8 +326,8 @@ pub fn decode_lookup(frame: &[u8]) -> Result<(Nonce, Vec<u8>), WireError> {
 }
 
 /// Best-effort recovery of the request nonce from a `LookupV1` that FAILED to
-/// decode, mirroring [`peek_nonce`]: when only the `hash_len` field is bad the
-/// listener can still answer a correlatable `error` reply. `None` when the
+/// decode, for the listener: when only the `hash_len` field is bad it
+/// can still answer a correlatable `error` reply. `None` when the
 /// frame is too short or lacks the lookup magic.
 pub fn peek_lookup_nonce(frame: &[u8]) -> Option<Nonce> {
     if frame.len() < LOOKUP_HEADER_BYTES || frame[0..4] != LOOKUP_MAGIC {
@@ -517,8 +371,7 @@ pub fn encode_lookup_reply(
 
 /// Read a `LookupReplyV1` back to its nonce and disposition. Strict on every
 /// header field: a `not_found` or `error` that smuggles a height or transaction
-/// bytes is rejected, exactly as an accepted ack with a nonzero refusal byte
-/// is. The returned transaction is [`Zeroizing`].
+/// bytes is rejected. The returned transaction is [`Zeroizing`].
 pub fn decode_lookup_reply(frame: &[u8]) -> Result<(Nonce, LookupReply), WireError> {
     if frame.len() != FRAME_BYTES {
         return Err(WireError::WrongLength {
@@ -609,24 +462,13 @@ mod tests {
         ]
     }
 
-    /// Build the canonical vector stream: one SubmitV1, AckV1 accepted and one
-    /// AckV1 for every refusal in code order, then one LookupV1 and one
+    /// Build the canonical vector stream: one SubmitV1, one LookupV1 and one
     /// LookupReplyV1 for every disposition (found at a height, found in the
     /// mempool, not_found, error).
     fn build_vectors() -> Vec<u8> {
         let nonce = vector_nonce();
         let mut out = Vec::new();
         out.extend_from_slice(&encode_submit(&nonce, &vector_tx()).expect("fits the frame"));
-        out.extend_from_slice(&encode_ack(&nonce, AckKind::Accepted));
-        for refusal in [
-            AckRefusal::ExpiryTooTight,
-            AckRefusal::TooLarge,
-            AckRefusal::QueueFull,
-            AckRefusal::TipStale,
-            AckRefusal::BadFrame,
-        ] {
-            out.extend_from_slice(&encode_ack(&nonce, AckKind::Refused(refusal)));
-        }
         out.extend_from_slice(&encode_lookup(&nonce, &vector_hash()).expect("fits the frame"));
         for reply in vector_replies() {
             out.extend_from_slice(&encode_lookup_reply(&nonce, &reply).expect("fits the frame"));
@@ -639,10 +481,7 @@ mod tests {
         // Byte-equality pins the encoder on every byte, padding included. The
         // hub and the shim both use this encoder, so the two ends agree.
         assert_eq!(build_vectors().as_slice(), VECTORS);
-        assert_eq!(
-            VECTORS.len(),
-            5 * FRAME_BYTES + 6 * ACK_BYTES + LOOKUP_BYTES
-        );
+        assert_eq!(VECTORS.len(), 5 * FRAME_BYTES + LOOKUP_BYTES);
     }
 
     #[test]
@@ -751,79 +590,6 @@ mod tests {
                 declared: MAX_NYM_TX_BYTES + 1
             })
         );
-    }
-
-    #[test]
-    fn every_ack_disposition_round_trips() {
-        let nonce = vector_nonce();
-        for kind in [
-            AckKind::Accepted,
-            AckKind::Refused(AckRefusal::ExpiryTooTight),
-            AckKind::Refused(AckRefusal::TooLarge),
-            AckKind::Refused(AckRefusal::QueueFull),
-            AckKind::Refused(AckRefusal::TipStale),
-            AckKind::Refused(AckRefusal::BadFrame),
-        ] {
-            let frame = encode_ack(&nonce, kind);
-            assert_eq!(frame.len(), ACK_BYTES);
-            let (got_nonce, got_kind) = decode_ack(&frame).unwrap();
-            assert_eq!(got_nonce, nonce);
-            assert_eq!(got_kind, kind);
-        }
-    }
-
-    #[test]
-    fn a_malformed_ack_is_rejected() {
-        let nonce = vector_nonce();
-        let good = encode_ack(&nonce, AckKind::Accepted);
-
-        assert!(matches!(
-            decode_ack(&good[..ACK_BYTES - 1]),
-            Err(WireError::WrongLength { .. })
-        ));
-
-        let mut bad_magic = good;
-        bad_magic[0] ^= 0xff;
-        assert_eq!(decode_ack(&bad_magic), Err(WireError::BadMagic));
-
-        let mut bad_disp = good;
-        bad_disp[20] = 7;
-        assert_eq!(decode_ack(&bad_disp), Err(WireError::UnknownDisposition(7)));
-
-        let mut bad_refusal = good;
-        bad_refusal[20] = 1;
-        bad_refusal[21] = 99;
-        assert_eq!(decode_ack(&bad_refusal), Err(WireError::UnknownRefusal(99)));
-    }
-
-    #[test]
-    fn refusal_codes_are_stable_and_total() {
-        for refusal in [
-            AckRefusal::ExpiryTooTight,
-            AckRefusal::TooLarge,
-            AckRefusal::QueueFull,
-            AckRefusal::TipStale,
-            AckRefusal::BadFrame,
-        ] {
-            assert_eq!(AckRefusal::from_code(refusal.code()), Some(refusal));
-        }
-        // 0 is "none", never a refusal.
-        assert_eq!(AckRefusal::from_code(0), None);
-    }
-
-    #[test]
-    fn peek_nonce_recovers_only_when_the_frame_is_structurally_ours() {
-        let nonce = vector_nonce();
-        let mut frame = encode_submit(&nonce, &vector_tx()).unwrap().to_vec();
-        // Only tx_len is wrong: decode fails, but the nonce is still recoverable
-        // for a correlatable bad_frame ack.
-        frame[20..24].copy_from_slice(&((MAX_NYM_TX_BYTES + 1) as u32).to_be_bytes());
-        assert!(decode_submit(&frame).is_err());
-        assert_eq!(peek_nonce(&frame), Some(nonce));
-        // Wrong magic or too short: no trustworthy nonce.
-        frame[0] ^= 0xff;
-        assert_eq!(peek_nonce(&frame), None);
-        assert_eq!(peek_nonce(&[0u8; 10]), None);
     }
 
     #[test]
@@ -974,8 +740,7 @@ mod tests {
             })
         );
 
-        // not_found or error smuggling a height or transaction bytes is exactly
-        // as forbidden as an accepted ack with a nonzero refusal byte.
+        // not_found or error smuggling a height or transaction bytes is rejected.
         let mut stray_height = good.clone();
         stray_height[21..29].copy_from_slice(&7u64.to_be_bytes());
         assert_eq!(
@@ -1005,7 +770,6 @@ mod tests {
             peek_lookup_nonce(&encode_submit(&nonce, &[]).unwrap()),
             None
         );
-        assert_eq!(peek_nonce(&frame), None);
         frame[0] ^= 0xff;
         assert_eq!(peek_lookup_nonce(&frame), None);
         assert_eq!(peek_lookup_nonce(&[0u8; 10]), None);
@@ -1023,7 +787,7 @@ mod tests {
     }
 }
 
-/// Kani proof harnesses for the `SubmitV1`, `AckV1`, `LookupV1` and
+/// Kani proof harnesses for the `SubmitV1`, `LookupV1` and
 /// `LookupReplyV1` codecs. Run with `cargo kani --lib` from `wire`. Each harness
 /// covers every input within its stated bound, not a sample.
 #[cfg(kani)]
@@ -1036,40 +800,7 @@ mod kani_proofs {
 
     // The never-panic proofs reach the wrong-length arms from both sides only
     // while the input bound exceeds both frame sizes.
-    const _: () = assert!(MAX_INPUT > ACK_BYTES && MAX_INPUT > LOOKUP_BYTES);
-
-    /// `decode_ack` returns (never panics) on any byte string of length 0..=72.
-    #[kani::proof]
-    #[kani::unwind(80)]
-    fn decode_ack_never_panics() {
-        let buf: [u8; MAX_INPUT] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= MAX_INPUT);
-        let decoded = decode_ack(&buf[..len]);
-        kani::cover!(decoded.is_ok(), "an ack decodes");
-        kani::cover!(
-            matches!(decoded, Ok((_, AckKind::Refused(_)))),
-            "a refusal decodes"
-        );
-    }
-
-    /// Every refusal's code parses back to that refusal. `AckRefusal` derives
-    /// `kani::Arbitrary`, so a new variant is covered here and in
-    /// `ack_round_trips` without editing either harness.
-    #[kani::proof]
-    fn every_refusal_code_round_trips() {
-        let refusal: AckRefusal = kani::any();
-        assert_eq!(AckRefusal::from_code(refusal.code()), Some(refusal));
-    }
-
-    /// Every nonce and every disposition survives encode then decode.
-    #[kani::proof]
-    #[kani::unwind(80)]
-    fn ack_round_trips() {
-        let nonce: Nonce = kani::any();
-        let kind: AckKind = kani::any();
-        assert_eq!(decode_ack(&encode_ack(&nonce, kind)), Ok((nonce, kind)));
-    }
+    const _: () = assert!(MAX_INPUT > LOOKUP_BYTES);
 
     /// `decode_lookup` returns (never panics) on any byte string of length 0..=72.
     #[kani::proof]
@@ -1130,35 +861,19 @@ mod kani_proofs {
         }
     }
 
-    /// `peek_nonce` returns (never panics) on any byte string of length 0..=72,
-    /// and recovers a nonce exactly when the string is at least a submit
-    /// header long and carries the submit magic.
-    #[kani::proof]
-    #[kani::unwind(80)]
-    fn peek_nonce_matches_the_header() {
-        let buf: [u8; MAX_INPUT] = kani::any();
-        let len: usize = kani::any();
-        kani::assume(len <= MAX_INPUT);
-        let frame = &buf[..len];
-        let shaped = len >= SUBMIT_HEADER_BYTES && frame[0..4] == SUBMIT_MAGIC;
-        assert_eq!(peek_nonce(frame).is_some(), shaped);
-    }
-
     /// `decode_submit` returns (never panics) on every `FRAME_BYTES` frame and
     /// on every shorter prefix of one. When it decodes, the transaction is
-    /// exactly the declared length, within the budget, and `peek_nonce`
-    /// recovers the same nonce.
+    /// exactly the declared length, within the budget.
     #[kani::proof]
     fn decode_submit_never_panics() {
         let buf: Box<[u8; FRAME_BYTES]> = Box::new(kani::any());
         let len: usize = kani::any();
         kani::assume(len <= FRAME_BYTES);
         let frame = &buf[..len];
-        if let Ok((nonce, tx)) = decode_submit(frame) {
+        if let Ok((_, tx)) = decode_submit(frame) {
             let declared = u32::from_be_bytes([frame[20], frame[21], frame[22], frame[23]]);
             assert_eq!(tx.len(), declared as usize);
             assert!(tx.len() <= MAX_NYM_TX_BYTES);
-            assert_eq!(peek_nonce(frame), Some(nonce));
             // Skip the zeroizing drop: it wipes up to MAX_NYM_TX_BYTES one
             // byte at a time, which Kani unrolls, and wiping is not what this
             // proof is about.

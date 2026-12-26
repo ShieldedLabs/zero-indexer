@@ -360,10 +360,9 @@ impl HubTransport {
             HubTransport::Http(client) => client.submit(tx_bytes).await,
             HubTransport::Nym(handle) => match handle.submit(tx_bytes).await {
                 // Best-effort dispatch: a successful hand-off to the mixnet is the
-                // wallet's success, carrying the locally-computed txid (the ack
-                // never carried one, D5, and is no longer awaited). There is no
-                // Refused arm: the hub's verdict is a full round trip away and is
-                // deliberately not waited for (see `NymHandle::submit`), so a
+                // wallet's success, carrying the locally-computed txid (D5).
+                // There is no Refused arm: the hub sends no verdict back for a
+                // submit (see `NymHandle::submit`), so a
                 // refusal is never surfaced here.
                 Ok(()) => Ok(Submit::Accepted {
                     txid: crate::nym::local_txid(tx_bytes),

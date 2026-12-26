@@ -14,8 +14,7 @@ use zero_indexer_shim::nym::{
     run_transport, NymError, NymHandle, OutFrame, LOOKUP_REPLY_SURBS, SUBMIT_REPLY_SURBS,
 };
 use zero_indexer_wire::{
-    self as wire, AckKind, AckRefusal, LookupReply, FRAME_BYTES, LOOKUP_BYTES,
-    MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES,
+    self as wire, LookupReply, FRAME_BYTES, LOOKUP_BYTES, MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES,
 };
 use zeroize::Zeroizing;
 
@@ -115,36 +114,15 @@ async fn a_submit_is_framed_and_dispatched() {
     let submit = tokio::spawn(async move { handle.submit(b"tx bytes").await });
 
     // Best-effort dispatch: the submit answers as soon as the frame is on the
-    // mixnet, so the outbound frame is what we assert, not a hub ack (which is
-    // never awaited). The frame still carries the exact bytes.
+    // mixnet, so the outbound frame is what we assert: the hub sends nothing back.
+    // The frame still carries the exact bytes.
     let (_nonce, tx) = next_frame(&mut driver).await;
     assert_eq!(tx, b"tx bytes");
     assert_eq!(submit.await.unwrap(), Ok(()));
 }
 
-#[test]
-fn every_refusal_round_trips_through_the_ack_codec() {
-    // Dispatch-only submit no longer surfaces the hub's typed refusals (they are
-    // a round trip away and not awaited), but the ack wire codec still carries
-    // them -- an unmatched ack is decoded before it is dropped -- and the
-    // vocabulary must stay stable. Tested at the codec rather than through submit.
-    let nonce = [0x5a; 16];
-    for refusal in [
-        AckRefusal::ExpiryTooTight,
-        AckRefusal::TooLarge,
-        AckRefusal::QueueFull,
-        AckRefusal::TipStale,
-        AckRefusal::BadFrame,
-    ] {
-        let frame = wire::encode_ack(&nonce, AckKind::Refused(refusal));
-        let (got_nonce, got_kind) = wire::decode_ack(&frame).expect("an ack decodes");
-        assert_eq!(got_nonce, nonce);
-        assert_eq!(got_kind, AckKind::Refused(refusal));
-    }
-}
-
 #[tokio::test]
-async fn a_submit_needs_no_ack_to_succeed() {
+async fn a_submit_needs_no_reply_to_succeed() {
     let mut driver = start(Duration::from_millis(50));
     let handle = driver.handle.clone();
     let submit = tokio::spawn(async move { handle.submit(b"tx").await });
@@ -309,7 +287,7 @@ async fn the_transport_arm_maps_a_dispatch_to_the_wallet() {
     let transport = HubTransport::from(driver.handle.clone());
 
     // A dispatch answers Submit::Accepted with the txid computed locally from the
-    // bytes (the ack carries none and is not awaited), with the same computation
+    // bytes (the hub sends none back), with the same computation
     // the hub applies, so a real parseable transaction yields a real display-order
     // txid. There is no Refused mapping: dispatch-only never returns a hub verdict.
     let submit = tokio::spawn(async move { transport.submit(V6_MIGRATION).await });
@@ -470,26 +448,6 @@ async fn an_oversized_lookup_hash_is_refused_before_anything_is_sent() {
         NymError::Encode(wire::WireError::HashTooLarge { .. })
     ));
     assert!(driver.from_transport.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn a_reply_of_the_wrong_kind_is_not_an_answer() {
-    // A confused or hostile hub must not be able to answer a lookup with an
-    // ack: the waiter stays pending and its caller fails closed on the timeout,
-    // rather than the wrong verdict reaching a wallet.
-    let mut driver = start(Duration::from_millis(150));
-
-    let lookup_handle = driver.handle.clone();
-    let lookup = tokio::spawn(async move { lookup_handle.get_transaction(&[0x41; 32]).await });
-    let (lookup_nonce, _) = next_lookup(&mut driver).await;
-    driver
-        .to_transport
-        .send(Zeroizing::new(
-            wire::encode_ack(&lookup_nonce, AckKind::Accepted).to_vec(),
-        ))
-        .await
-        .unwrap();
-    assert_eq!(lookup.await.unwrap(), Err(NymError::Timeout));
 }
 
 #[tokio::test]
@@ -672,7 +630,7 @@ async fn lookups_start_at_rotating_addresses() {
 async fn a_submit_goes_to_every_hub_address() {
     // The deployment is many shims to ONE hub, and that hub FAILS OVER, so
     // `--hub-nym` lists the addresses it may currently be at. Dispatch-only submit
-    // awaits no ack, so it cannot discover that an address is dead and move on:
+    // gets no reply, so it cannot discover that an address is dead and move on:
     // sending to only one would silently drop every migration that happened to
     // pick the address that is down, while the wallet had already been told
     // success. So it sends to all of them, and the hub deduplicates (D6).

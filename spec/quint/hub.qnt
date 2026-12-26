@@ -133,6 +133,8 @@ module hub {
     | RestartHInput
 
   type HubOutput =
+    // The verdict on a submission. The HTTP transport returns it to the caller;
+    // over the mixnet nothing is sent back.
     | AckOutput({ nonce: Nonce, kind: AckKind })
     | LookupReplyOutput({ nonce: Nonce, outcome: HubOutcome })
     | BroadcastOutput(Set[Payload])

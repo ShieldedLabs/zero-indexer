@@ -512,7 +512,7 @@ module hubTest {
 
   pure def replyOf(output: HubOutput): Option[AReply] =
     match output {
-      | AckOutput(ack) => Some(AAck(renderAck(ack.kind)))
+      | AckOutput(_) => Some(ASilent)
       | LookupReplyOutput(reply) => Some(AWire(render(reply.outcome)))
       | _ => None
     }
@@ -551,8 +551,8 @@ module hubTest {
 
   run realisesTest = all {
     // accept, refuse
-    assert(realises(running(5), submit(pA), { queue: Set(pA), held: Set() }, Some(AAck(WAccepted)))),
-    assert(realises(draining, submit(pB), draining.project(), Some(AAck(WRefused(WQueueFull))))),
+    assert(realises(running(5), submit(pA), { queue: Set(pA), held: Set() }, Some(ASilent))),
+    assert(realises(draining, submit(pB), draining.project(), Some(ASilent))),
     // take, settle, a retryable verdict that moves nothing
     assert(realises(holding.after(TipHInput(6)), FlushDueHInput, holding.project().take(), None)),
     assert(realises(flushing, verdict(pA, Accepted), flushing.project().settle(pA), None)),

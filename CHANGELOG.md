@@ -8,6 +8,11 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+### Removed
+
+- **Breaking wire change.** `AckV1` is gone. The hub admits a `SubmitV1` and
+  sends nothing back, over the mixnet. An older shim already ignored the ack.
+
 ### Added
 
 - The hub logs, 22 blocks or more after each flush, how many of its proven

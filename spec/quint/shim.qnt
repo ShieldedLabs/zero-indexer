@@ -107,7 +107,6 @@ module shim {
     match input {
       | FrameSInput(msg) =>
         match msg {
-          | Ack(ack) => Some(ack.nonce)
           | LookupReply(reply) => Some(reply.nonce)
           | _ => None
         }
@@ -120,8 +119,8 @@ module shim {
   // ------------------------------------------------------------------------
 
   /// Divert a migration: one frame to the hub, under a fresh nonce. The wallet
-  /// is told ok as soon as the frame has been handed over, and no ack is
-  /// waited for.
+  /// is told ok as soon as the frame has been handed over. The hub sends
+  /// nothing back.
   pure def divert(state: ShimState, payload: Payload, handedOver: bool): ShimResult =
     if (not(handedOver))
       state.toSendDoneOutput(Clean(payload), SendUnavailable)
@@ -165,11 +164,9 @@ module shim {
   // ------------------------------------------------------------------------
 
   /// A frame arrives. A lookup reply is matched to its lookup by its nonce
-  /// alone; under an unknown nonce it is dropped. An ack is dropped: nobody
-  /// waits for one.
+  /// alone; under an unknown nonce it is dropped.
   pure def receive(state: ShimState, msg: Msg): ShimResult =
     match msg {
-      | Ack(_) => state.toNoShimOutput()
       | LookupReply(reply) =>
         if (not(state.hasWaiter(reply.nonce))) state.toNoShimOutput()
         else

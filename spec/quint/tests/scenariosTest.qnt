@@ -126,9 +126,9 @@ module scenariosTest {
   run toldOkThenRefusedTest =
     initBaseline
       .then(sendToHub(tight))
-      .then(answerSubmitFrom(ShimAddr, 0, tight, WRefused(WExpiryTooTight)))
+      .then(answerSubmitFrom(ShimAddr, 0, tight, false))
       .expect(s.wallet.log == [Sent({ input: Clean(tight), obs: SentOk })])
-      .expect(s.acks(ShimAddr) == Set({ nonce: 0, ack: WRefused(WExpiryTooTight) }))
+      .expect(s.fromHub(ShimAddr) == Set())
       .expect(s.hub == emptyAHub)
 
   /// K1b. The frame is never delivered. Nothing obliges the network to.

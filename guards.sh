@@ -118,7 +118,7 @@ done
 # encoder can carry a changed file through the encoder test. This literal is
 # the pin that a reviewer reads: a diff to it is a diff to the v1 wire bytes.
 wire_vectors=wire/tests/fixtures/wire_v1_vectors.bin
-wire_pin=ec6bc802e958a51187b7188022dba123ddd7d8ad017a3a6f27ef8a1e4b639f85
+wire_pin=2bb928362c7e332077745aa836a8be1ddf1958963b06747c06dd412ff3c54230
 wire_got=$(sha256sum < "$wire_vectors" 2>/dev/null || shasum -a 256 < "$wire_vectors")
 wire_got=$(echo "$wire_got" | cut -d' ' -f1)
 if [ "$wire_got" = "$wire_pin" ]; then

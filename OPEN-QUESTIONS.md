@@ -6,7 +6,7 @@ This file is an internal agenda. It has platform questions for Caution (Anton), 
 
 ### 1. STEVE wire form over Nym
 
-STEVE is planned for the shim-to-hub channel only. Over Nym, each side's `nym-sdk` client sends fixed-size `SubmitV1` and `AckV1` frames as anonymous messages with reply SURBs. No TCP tunnel or h2 session runs over the mixnet.
+STEVE is planned for the shim-to-hub channel only. Over Nym, each side's `nym-sdk` client sends fixed-size frames as anonymous messages with reply SURBs: `SubmitV1` from the shim, which gets no reply, and `LookupV1` with its `LookupReplyV1`. No TCP tunnel or h2 session runs over the mixnet.
 
 **The question for Anton:** does a STEVE session wrap these fixed-size frames as records under the session key? Or must STEVE own the transport?
 
