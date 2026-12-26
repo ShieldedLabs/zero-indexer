@@ -144,6 +144,18 @@ pub enum Network {
     Regtest,
 }
 
+impl Network {
+    /// The `chain_name` an indexer of this network reports. `None` for regtest,
+    /// where the indexers differ.
+    pub fn chain_name(self) -> Option<&'static str> {
+        match self {
+            Self::Mainnet => Some("main"),
+            Self::Testnet => Some("test"),
+            Self::Regtest => None,
+        }
+    }
+}
+
 impl Config {
     /// The TLS verifier for indexer connections, if one is configured.
     pub fn indexer_tls(&self) -> Result<Option<IndexerTls>, BoxError> {

@@ -439,6 +439,20 @@ impl ChainClient {
         Ok(heights)
     }
 
+    /// The endpoints that report a chain other than `expected`, each with the
+    /// name it gave. An endpoint that does not answer is not listed.
+    pub async fn other_chains(&self, expected: &str) -> Vec<(SocketAddr, String)> {
+        let queries = self.endpoints.iter().map(|addr| async move {
+            let info: LightdInfo = self
+                .unary(*addr, GET_LIGHTD_INFO, Empty {})
+                .await
+                .inspect_err(|err| tracing::debug!(%addr, %err, "chain name query failed"))
+                .ok()?;
+            (info.chain_name != expected).then_some((*addr, info.chain_name))
+        });
+        join_all(queries).await.into_iter().flatten().collect()
+    }
+
     /// The endpoints, in configured order, fit to answer an address query: those
     /// whose tip in the last [`Self::tip_heights`] round is at most
     /// [`FRESHNESS_MARGIN`] below `accepted`, the tip the hub's `TipTracker`
