@@ -66,8 +66,10 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
-      # YAML 1.1 reads the bare key `on` as true, so look up both. If the list
-      # cannot be read, `paths` is empty and any difference counts.
+      # The list comes from the base commit, so a pull request that edits this
+      # file always builds. YAML 1.1 reads the bare key `on` as true, so look up
+      # both. If the list cannot be read, `paths` is empty and any difference
+      # counts.
       - name: Diff against the base
         id: scope
         env:
@@ -75,9 +77,9 @@ jobs:
           WORKFLOW: .github/workflows/zero-indexer-shim-reproduce.yml
         run: |
           paths=()
-          while IFS= read -r p; do paths+=(":(glob)$p"); done < <(ruby -ryaml -e '
-            y = YAML.load_file(ARGV[0])
-            puts (y["on"] || y[true]).dig("push", "paths")' "$WORKFLOW")
+          while IFS= read -r p; do paths+=(":(glob)$p"); done < <(git show "$BASE:$WORKFLOW" | ruby -ryaml -e '
+            y = YAML.load($stdin.read)
+            puts (y["on"] || y[true]).dig("push", "paths")')
           run=true
           if [ -n "$BASE" ] && git diff --quiet "$BASE" HEAD -- "${paths[@]}"; then
             run=false
