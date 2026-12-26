@@ -38,6 +38,7 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- The hub reuses its connections to each indexer in place of dialling one for every call.
 - The hub's transparent lane holds 560 entries, up from 112, and the proven
   lane 448, down from 896. The total stays 1024 entries and 64 MiB. On mainnet,
   13 of the 128 windows of 60 blocks from 3,701,100 had more than 112
