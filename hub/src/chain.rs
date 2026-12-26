@@ -45,8 +45,8 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use zero_indexer_proto::compact_formats::CompactBlock;
 use zero_indexer_proto::service::{
-    AddressList, Balance, BlockId, BlockRange, ChainSpec, GetAddressUtxosArg,
-    GetAddressUtxosReply, GetAddressUtxosReplyList, PoolType, RawTransaction, SendResponse,
+    AddressList, Balance, BlockId, BlockRange, ChainSpec, GetAddressUtxosArg, GetAddressUtxosReply,
+    GetAddressUtxosReplyList, PoolType, RawTransaction, SendResponse,
     TransparentAddressBlockFilter, TxFilter,
 };
 
