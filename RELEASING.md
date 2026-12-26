@@ -40,7 +40,7 @@ Delete `release-vX.Y.Z` after the release is out.
 
 ## 3. Check the builds
 
-A red reproduce run blocks no merge, so check both builds for the release commit. For each workflow, the script reads the push paths from the workflow file at `$SHA`. It finds the last commit at or before `$SHA` that touches those paths, and looks for a green run that proves that commit:
+The `reproduce-hub` and `reproduce-shim` checks on a pull request build its merge with `main` as `main` was then. `main` can move before the merge, so check both builds for the release commit. For each workflow, the script reads the push paths from the workflow file at `$SHA`. It finds the last commit at or before `$SHA` that touches those paths, and looks for a green run that proves that commit:
 
 - A green `push` run on that commit counts.
 - A green `workflow_dispatch` run on `$SHA` also counts. Use it when a later push cancelled the push run.

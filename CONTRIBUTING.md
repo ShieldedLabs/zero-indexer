@@ -53,7 +53,7 @@ CHECK_TIERS=simulation sh spec/quint/check.sh
 
 ## Reproducible builds
 
-`hub/deploy/EXPECTED_SHA256` and `shim/deploy/EXPECTED_SHA256` hold the hash of each binary as built from `main`. The reproduce workflows build each binary two times from cold and compare the result with that hash.
+`hub/deploy/EXPECTED_SHA256` and `shim/deploy/EXPECTED_SHA256` hold the hash of each binary as built from `main`. The reproduce workflows build each binary two times from cold and compare the result with that hash. Their checks, `reproduce-hub` and `reproduce-shim`, report on every pull request. A check is skipped when the pull request changes none of the paths in its workflow's `push` filter.
 
 The hash depends on `src/`, `Cargo.toml`, `Cargo.lock`, `proto/src/` and `wire/src/`. Any edit to them changes the hash, even an edit that only moves lines in `src/`. The deploy READMEs for the [hub](./hub/deploy/README.md) and the [shim](./shim/deploy/README.md) list the other inputs.
 
