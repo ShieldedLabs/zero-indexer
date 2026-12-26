@@ -1023,6 +1023,34 @@ module protocol {
     shimReceive, hubReceive, hubTake, indexerVerdict,
   }
 
+  /// The shim gives up on its oldest lookup. The code gives every lookup the
+  /// same timeout, so its lookups time out in the order they were sent, where
+  /// `shimLookupTimeout` lets any of them go first.
+  action shimLookupTimeoutOldest = all {
+    s.shim.waiters.keys() != Set(),
+    {
+      val waiting = s.shim.waiters.keys()
+      nondet nonce = oneOf(waiting.filter(n => waiting.forall(m => n <= m)))
+      shimLookupTimeoutWith(nonce)
+    },
+  }
+
+  action mbtFaultStep = any {
+    shimLookupTimeoutOldest, hubLose,
+  }
+
+  /// `step` with the code's timeout order: the step relation the shim's
+  /// model-based test replays (`shim/tests/mbt_shim.rs`). Every step it takes
+  /// is a step of `step`.
+  action shimMbtStep = any {
+    walletSend, walletGet,
+    shimReceive,
+    hubReceive, hubTake, indexerVerdict, hubReturn,
+    chainMine,
+    mbtFaultStep,
+    outsiderStep,
+  }
+
   // ------------------------------------------------------------------------
   // Guarantees
   // ------------------------------------------------------------------------
