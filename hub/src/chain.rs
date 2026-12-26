@@ -253,28 +253,79 @@ fn request_status(code: &str) -> Option<u16> {
     }
 }
 
-/// An indexer reply over [`MAX_INDEXER_RESPONSE_BYTES`]. Typed so that an
-/// address query can answer RESOURCE_EXHAUSTED rather than try the next
-/// endpoint.
+/// Why a call to an indexer failed. Each variant displays its cause alone, so
+/// the flush log's `sample_failure` reads as the cause does.
 #[derive(Debug)]
-struct ResponseTooLarge;
+pub enum Error {
+    /// No whole reply came back: the dial, TLS, HTTP/2, a budget, or no
+    /// indexer able to take the call.
+    Transport(BoxError),
+    /// The indexer answered with a non-zero gRPC status.
+    Status(GrpcStatusError),
+    /// A reply came back that is not what the call returns.
+    Malformed(String),
+    /// The reply is over [`MAX_INDEXER_RESPONSE_BYTES`]. An address query
+    /// answers RESOURCE_EXHAUSTED rather than try the next endpoint.
+    TooLarge,
+}
 
-impl std::fmt::Display for ResponseTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("indexer response exceeded the size limit")
+impl Error {
+    fn transport(cause: impl Into<BoxError>) -> Self {
+        Self::Transport(cause.into())
+    }
+
+    fn malformed(what: impl Into<String>) -> Self {
+        Self::Malformed(what.into())
     }
 }
 
-impl std::error::Error for ResponseTooLarge {}
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Transport(cause) => cause.fmt(f),
+            Self::Status(status) => status.fmt(f),
+            Self::Malformed(what) => f.write_str(what),
+            Self::TooLarge => f.write_str("indexer response exceeded the size limit"),
+        }
+    }
+}
 
-/// A non-zero gRPC status from an endpoint, carried as a typed error so a caller
+impl std::error::Error for Error {}
+
+impl From<std::io::Error> for Error {
+    fn from(err: std::io::Error) -> Self {
+        Self::transport(err)
+    }
+}
+
+impl From<hyper::Error> for Error {
+    fn from(err: hyper::Error) -> Self {
+        Self::transport(err)
+    }
+}
+
+impl From<hyper::http::Error> for Error {
+    fn from(err: hyper::http::Error) -> Self {
+        Self::transport(err)
+    }
+}
+
+impl From<prost::DecodeError> for Error {
+    fn from(err: prost::DecodeError) -> Self {
+        Self::malformed(err.to_string())
+    }
+}
+
+/// A non-zero gRPC status from an endpoint, kept apart so a caller
 /// can tell a real answer (NOT_FOUND on a lookup, INVALID_ARGUMENT on a publish)
 /// from a transport failure. Its `Display` is byte-for-byte the string
 /// the response reader used to format, so `tip_heights`, which only stringifies errors,
 /// is unchanged.
 #[derive(Debug)]
-pub(crate) struct GrpcStatusError {
+pub struct GrpcStatusError {
+    /// The `grpc-status` code, as sent.
     pub code: String,
+    /// The `grpc-message`, percent-decoded.
     pub message: Option<String>,
 }
 
@@ -288,20 +339,14 @@ impl std::fmt::Display for GrpcStatusError {
     }
 }
 
-impl std::error::Error for GrpcStatusError {}
-
 /// Whether `err` is a gRPC status that means the indexer rejected a pool.
 ///
 /// `3` is INVALID_ARGUMENT, `12` is UNIMPLEMENTED. lightwalletd and Zaino use
 /// one of these when `PoolType::Ironwood` is not a pool they serve. A size
 /// limit and a dropped connection are other errors, and the sync retries those
 /// with a smaller chunk instead of giving up on the pool.
-pub(crate) fn grpc_status_rejects_pool(err: &crate::BoxError) -> bool {
-    matches!(
-        err.downcast_ref::<GrpcStatusError>()
-            .map(|status| status.code.as_str()),
-        Some("3" | "12")
-    )
+pub(crate) fn grpc_status_rejects_pool(err: &Error) -> bool {
+    matches!(err, Error::Status(status) if matches!(status.code.as_str(), "3" | "12"))
 }
 
 /// The outcome of publishing one transaction.
@@ -416,11 +461,13 @@ impl ChainClient {
     /// One of the [`MAX_LOOKUP_AND_QUERY_CALLS`] slots, waited for within
     /// [`RPC_TIMEOUT`]. Each call it covers holds one receive slot on each
     /// indexer it dials.
-    async fn lookup_or_query_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BoxError> {
+    async fn lookup_or_query_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, Error> {
         tokio::time::timeout(RPC_TIMEOUT, self.lookup_and_query_slots.acquire())
             .await
-            .map_err(|_| -> BoxError { "no indexer slot came free for a lookup or query".into() })?
-            .map_err(|_| "the indexer slots are closed".into())
+            .map_err(|_| -> Error {
+                Error::transport("no indexer slot came free for a lookup or query")
+            })?
+            .map_err(|_| Error::transport("the indexer slots are closed"))
     }
 
     /// Every endpoint's best-chain height, one per endpoint that answered. An
@@ -431,7 +478,7 @@ impl ChainClient {
     /// endpoint to slow the flush clock. It favours whoever reports HIGHEST,
     /// though, so the tracker judges each answer before the MAX, and an honest
     /// answer survives beside a dropped one.
-    pub async fn tip_heights(&self) -> Result<Vec<u32>, BoxError> {
+    pub async fn tip_heights(&self) -> Result<Vec<u32>, Error> {
         if !self.monitored.load(Ordering::Acquire) {
             join_all((0..self.endpoints.len()).map(|index| self.refresh_tip(index))).await;
         }
@@ -439,7 +486,7 @@ impl ChainClient {
         *self.last_tips.lock().unwrap_or_else(|e| e.into_inner()) = Some(results.clone());
         let heights: Vec<u32> = results.into_iter().flatten().collect();
         if heights.is_empty() {
-            return Err("no indexer answered a tip query".into());
+            return Err(Error::transport("no indexer answered a tip query"));
         }
         Ok(heights)
     }
@@ -485,17 +532,17 @@ impl ChainClient {
     }
 
     /// One endpoint's best-chain height.
-    pub async fn tip_height_of(&self, addr: SocketAddr) -> Result<u32, BoxError> {
+    pub async fn tip_height_of(&self, addr: SocketAddr) -> Result<u32, Error> {
         let index = self
             .endpoints
             .iter()
             .position(|endpoint| *endpoint == addr)
-            .ok_or_else(|| format!("{addr} is not a configured indexer"))?;
+            .ok_or_else(|| Error::transport(format!("{addr} is not a configured indexer")))?;
         if !self.monitored.load(Ordering::Acquire) {
             self.refresh_tip(index).await;
         }
         let tip = *self.tips[index].borrow();
-        tip.ok_or_else(|| "the last tip query failed".into())
+        tip.ok_or_else(|| Error::transport("the last tip query failed"))
     }
 
     /// Poll each indexer's tip every [`TIP_POLL_INTERVAL`] from now on. Until
@@ -521,8 +568,11 @@ impl ChainClient {
             .await
             .and_then(|block| {
                 // Checked, not `as`: a wrapped u64 is still a height, just a wrong one.
-                u32::try_from(block.height).map_err(|_| -> BoxError {
-                    format!("indexer reported height {} beyond u32", block.height).into()
+                u32::try_from(block.height).map_err(|_| -> Error {
+                    Error::malformed(format!(
+                        "indexer reported height {} beyond u32",
+                        block.height
+                    ))
                 })
             });
         let tip = tip
@@ -548,7 +598,7 @@ impl ChainClient {
         start: u32,
         end: u32,
         pools: &[PoolType],
-    ) -> Result<Vec<(u32, HeightNullifiers)>, BoxError> {
+    ) -> Result<Vec<(u32, HeightNullifiers)>, Error> {
         let range = BlockRange {
             start: Some(BlockId {
                 height: u64::from(start),
@@ -656,14 +706,14 @@ impl ChainClient {
     /// not mask another that has the transaction. An OK answer with no body, at
     /// any height, counts as that endpoint failing, not as `Found`. The whole
     /// lookup, the slot wait included, runs within [`LOOKUP_BUDGET`].
-    pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+    pub async fn get_transaction(&self, wire_hash: &[u8]) -> Result<TxLookup, Error> {
         tokio::time::timeout(LOOKUP_BUDGET, self.lookup_in_slot(wire_hash))
             .await
-            .map_err(|_| -> BoxError { "transaction lookup exceeded its budget".into() })?
+            .map_err(|_| -> Error { Error::transport("transaction lookup exceeded its budget") })?
     }
 
     /// [`Self::get_transaction`] without its budget.
-    async fn lookup_in_slot(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
+    async fn lookup_in_slot(&self, wire_hash: &[u8]) -> Result<TxLookup, Error> {
         let _slot = self.lookup_or_query_slot().await?;
         let calls = self.endpoints.iter().map(|addr| {
             let filter = TxFilter {
@@ -679,9 +729,9 @@ impl ChainClient {
                     // Found with no bytes is the hub's own queue-hit reply, and
                     // only the queue may say it. An indexer that answers OK with
                     // nothing in it has not answered.
-                    Ok(raw) if raw.data.is_empty() => {
-                        Err("an indexer answered a lookup with an empty transaction".into())
-                    }
+                    Ok(raw) if raw.data.is_empty() => Err(Error::malformed(
+                        "an indexer answered a lookup with an empty transaction",
+                    )),
                     Ok(raw) => Ok(TxLookup::Found {
                         // `RawTransaction.data` is `Bytes` (see proto/gen);
                         // copy it out because `TxLookup` feeds `Zeroizing`, which
@@ -691,11 +741,7 @@ impl ChainClient {
                     }),
                     // NOT_FOUND is a real answer, not a fault; anything else is a
                     // transport or protocol failure the caller must surface as 502.
-                    Err(err)
-                        if err
-                            .downcast_ref::<GrpcStatusError>()
-                            .is_some_and(|status| status.code == GRPC_NOT_FOUND) =>
-                    {
+                    Err(Error::Status(status)) if status.code == GRPC_NOT_FOUND => {
                         Ok(TxLookup::NotFound)
                     }
                     Err(err) => Err(err),
@@ -704,7 +750,7 @@ impl ChainClient {
         });
 
         let mut saw_not_found = false;
-        let mut last_error: Option<BoxError> = None;
+        let mut last_error: Option<Error> = None;
         for outcome in join_all(calls).await {
             match outcome {
                 Ok(found @ TxLookup::Found { .. }) => return Ok(found),
@@ -716,7 +762,7 @@ impl ChainClient {
         if saw_not_found {
             Ok(TxLookup::NotFound)
         } else {
-            Err(last_error.unwrap_or_else(|| "no indexer answered the lookup".into()))
+            Err(last_error.unwrap_or_else(|| Error::transport("no indexer answered the lookup")))
         }
     }
 
@@ -736,9 +782,9 @@ impl ChainClient {
         &self,
         query: &AddressQuery,
         accepted_tip: impl Fn() -> Option<u32>,
-    ) -> Result<AddressAnswer, BoxError> {
+    ) -> Result<AddressAnswer, Error> {
         if self.fresh_endpoints(accepted_tip()).is_empty() {
-            return Err("no indexer has a current tip".into());
+            return Err(Error::transport("no indexer has a current tip"));
         }
         let tries = async {
             let _slot = self.lookup_or_query_slot().await?;
@@ -746,9 +792,9 @@ impl ChainClient {
             // endpoints are chosen again once the slot is held.
             let fresh = self.fresh_endpoints(accepted_tip());
             if fresh.is_empty() {
-                return Err("no indexer has a current tip".into());
+                return Err(Error::transport("no indexer has a current tip"));
             }
-            let mut last_error: Option<BoxError> = None;
+            let mut last_error: Option<Error> = None;
             for addr in &fresh {
                 let reply = match query {
                     AddressQuery::TaddressTxids(filter) => self
@@ -774,13 +820,14 @@ impl ChainClient {
                 };
                 match reply {
                     Ok(body) => return Ok(AddressAnswer::Messages(body)),
-                    Err(err) if err.is::<ResponseTooLarge>() => {
+                    Err(Error::TooLarge) => {
                         return Ok(AddressAnswer::Status(GRPC_RESOURCE_EXHAUSTED))
                     }
                     Err(err) => {
-                        let answer = err
-                            .downcast_ref::<GrpcStatusError>()
-                            .and_then(|status| request_status(&status.code));
+                        let answer = match &err {
+                            Error::Status(status) => request_status(&status.code),
+                            _ => None,
+                        };
                         if let Some(code) = answer {
                             return Ok(AddressAnswer::Status(code));
                         }
@@ -788,11 +835,12 @@ impl ChainClient {
                     }
                 }
             }
-            Err(last_error.unwrap_or_else(|| "no indexer answered the address query".into()))
+            Err(last_error
+                .unwrap_or_else(|| Error::transport("no indexer answered the address query")))
         };
         tokio::time::timeout(ADDRESS_QUERY_BUDGET, tries)
             .await
-            .map_err(|_| -> BoxError { "address query exceeded its budget".into() })?
+            .map_err(|_| -> Error { Error::transport("address query exceeded its budget") })?
     }
 
     /// One unary gRPC call: dial, optionally wrap in TLS, frame, send, unframe.
@@ -801,7 +849,7 @@ impl ChainClient {
         addr: SocketAddr,
         path: &str,
         message: Req,
-    ) -> Result<Resp, BoxError>
+    ) -> Result<Resp, Error>
     where
         Req: Message,
         Resp: Message + Default,
@@ -816,7 +864,7 @@ impl ChainClient {
         addr: SocketAddr,
         path: &str,
         message: Req,
-    ) -> Result<Bytes, BoxError> {
+    ) -> Result<Bytes, Error> {
         self.call_with(addr, path, message, false).await
     }
 
@@ -827,7 +875,7 @@ impl ChainClient {
         addr: SocketAddr,
         path: &str,
         message: Req,
-    ) -> Result<Bytes, BoxError> {
+    ) -> Result<Bytes, Error> {
         self.call_with(addr, path, message, true).await
     }
 
@@ -837,7 +885,7 @@ impl ChainClient {
         path: &str,
         message: Req,
         require_status: bool,
-    ) -> Result<Bytes, BoxError> {
+    ) -> Result<Bytes, Error> {
         // ONE deadline over the whole call -- connect, TLS handshake, h2
         // handshake, request, and body -- not a timer on the connect alone.
         // Before this only TcpStream::connect was inside RPC_TIMEOUT; the TLS
@@ -864,7 +912,9 @@ impl ChainClient {
                 if let Some(generation) = used {
                     self.discard(addr, path, generation).await;
                 }
-                Err(format!("{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget").into())
+                Err(Error::transport(format!(
+                    "{path} to {addr} exceeded the {RPC_TIMEOUT:?} call budget"
+                )))
             }
         }
     }
@@ -879,7 +929,7 @@ impl ChainClient {
         message: Req,
         require_status: bool,
         used: &mut Option<u64>,
-    ) -> Result<Bytes, BoxError> {
+    ) -> Result<Bytes, Error> {
         // The :authority is the VERIFIED NAME, not the dialled address. Any
         // ingress in front of the indexer routes on it, so an address here
         // matches no host rule and answers 404 over a healthy connection.
@@ -917,11 +967,7 @@ impl ChainClient {
     /// The connection to `addr` for calls to `path`, dialled if there is none or it has closed, with
     /// its generation and whether an earlier call made it. The lock is held
     /// across the dial, so that concurrent calls share one dial.
-    async fn connection(
-        &self,
-        addr: SocketAddr,
-        path: &str,
-    ) -> Result<(Sender, u64, bool), BoxError> {
+    async fn connection(&self, addr: SocketAddr, path: &str) -> Result<(Sender, u64, bool), Error> {
         let (slot, window) = self.slot(addr, path)?;
         let mut connection = slot.lock().await;
         if let Some(sender) = &connection.sender {
@@ -932,7 +978,13 @@ impl ChainClient {
         let stream = TcpStream::connect(addr).await?;
         stream.set_nodelay(true)?;
         let sender = match &self.tls {
-            Some(tls) => handshake(tls.connect(addr, stream).await?, window).await?,
+            Some(tls) => {
+                handshake(
+                    tls.connect(addr, stream).await.map_err(Error::Transport)?,
+                    window,
+                )
+                .await?
+            }
             None => handshake(stream, window).await?,
         };
         connection.generation += 1;
@@ -955,12 +1007,12 @@ impl ChainClient {
         &self,
         addr: SocketAddr,
         path: &str,
-    ) -> Result<(&tokio::sync::Mutex<Connection>, u32), BoxError> {
+    ) -> Result<(&tokio::sync::Mutex<Connection>, u32), Error> {
         let index = self
             .endpoints
             .iter()
             .position(|endpoint| *endpoint == addr)
-            .ok_or_else(|| format!("{addr} is not a configured indexer"))?;
+            .ok_or_else(|| Error::transport(format!("{addr} is not a configured indexer")))?;
         let [small, large] = &self.connections[index];
         Ok(match path {
             GET_BLOCK_RANGE_NULLIFIERS
@@ -984,7 +1036,7 @@ struct Connection {
 }
 
 /// Start HTTP/2 on an already-connected stream, TLS or not.
-async fn handshake<IO>(stream: IO, window: u32) -> Result<Sender, BoxError>
+async fn handshake<IO>(stream: IO, window: u32) -> Result<Sender, Error>
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1010,7 +1062,7 @@ where
 async fn read_response(
     response: hyper::Response<hyper::body::Incoming>,
     require_status: bool,
-) -> Result<Bytes, BoxError> {
+) -> Result<Bytes, Error> {
     // A gRPC error can arrive in the HEADERS (a trailers-only response) or in
     // the trailers after the body. Capture the header form before consuming the
     // body, because collecting it discards the parts.
@@ -1037,7 +1089,7 @@ async fn read_response(
             Ok(data) => {
                 let needed = buffer.len().saturating_add(data.len());
                 if needed > MAX_INDEXER_RESPONSE_BYTES {
-                    return Err(Box::new(ResponseTooLarge));
+                    return Err(Error::TooLarge);
                 }
                 // Double the buffer, but never past the limit.
                 if needed > buffer.capacity() {
@@ -1064,7 +1116,9 @@ async fn read_response(
     // only on a trailers-only reply, which carries no body and no trailers.
     let trailers_only = body.is_empty() && trailers.is_none();
     if require_status && trailer_status.is_none() && !(trailers_only && header_status.is_some()) {
-        return Err("a streaming reply ended without a grpc-status".into());
+        return Err(Error::malformed(
+            "a streaming reply ended without a grpc-status",
+        ));
     }
     let status = trailer_status.or(header_status);
     // Percent-encoded on the wire, so a space arrives as `%20`. Decoded here so
@@ -1082,7 +1136,7 @@ async fn read_response(
         None | Some("0") => Ok(body),
         // Typed so a lookup can distinguish NOT_FOUND from a transport fault. The
         // Display of this error is the same string this arm used to build.
-        Some(code) => Err(Box::new(GrpcStatusError {
+        Some(code) => Err(Error::Status(GrpcStatusError {
             code: code.to_owned(),
             message,
         })),
@@ -1100,43 +1154,51 @@ fn frame<M: Message>(message: &M) -> Bytes {
 }
 
 /// Strip the gRPC length prefix and decode the message.
-fn unframe<M: Message + Default>(body: &[u8]) -> Result<M, BoxError> {
+fn unframe<M: Message + Default>(body: &[u8]) -> Result<M, Error> {
     if body.len() < GRPC_PREFIX_LEN {
-        return Err("gRPC response shorter than its frame header".into());
+        return Err(Error::malformed(
+            "gRPC response shorter than its frame header",
+        ));
     }
     if body[0] != 0 {
         // The hub never advertises compression, so a compressed reply means the
         // peer ignored that. Refuse rather than guess at an encoding.
-        return Err("gRPC response is compressed, which was not negotiated".into());
+        return Err(Error::malformed(
+            "gRPC response is compressed, which was not negotiated",
+        ));
     }
     let declared = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
     let message = GRPC_PREFIX_LEN
         .checked_add(declared)
         .and_then(|end| body.get(GRPC_PREFIX_LEN..end))
-        .ok_or_else(|| -> BoxError { "gRPC frame length overruns the body".into() })?;
+        .ok_or_else(|| -> Error { Error::malformed("gRPC frame length overruns the body") })?;
     Ok(M::decode(message)?)
 }
 
 /// A check that a reply body holds messages of type `M`, exactly one when
 /// `unary`, and that passes the body on unchanged. Each message is decoded and
 /// dropped in turn, so a reply of many small frames holds one at a time.
-fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<Bytes, BoxError> {
+fn checked<M: Message + Default>(unary: bool) -> impl FnOnce(Bytes) -> Result<Bytes, Error> {
     move |body| {
         let count = for_each_frame::<M>(&body, |seen, _| {
             if unary && seen > 1 {
-                return Err("a unary reply carried more than one message".into());
+                return Err(Error::malformed(
+                    "a unary reply carried more than one message",
+                ));
             }
             Ok(())
         })?;
         if unary && count != 1 {
-            return Err(format!("a unary reply carried {count} messages").into());
+            return Err(Error::malformed(format!(
+                "a unary reply carried {count} messages"
+            )));
         }
         Ok(body)
     }
 }
 
 /// Every message of a server-streaming response body, in order.
-fn unframe_all<M: Message + Default>(body: &[u8]) -> Result<Vec<M>, BoxError> {
+fn unframe_all<M: Message + Default>(body: &[u8]) -> Result<Vec<M>, Error> {
     let mut messages = Vec::new();
     for_each_frame(body, |_, message| {
         messages.push(message);
@@ -1149,18 +1211,18 @@ fn unframe_all<M: Message + Default>(body: &[u8]) -> Result<Vec<M>, BoxError> {
 /// to `each` with its position from 1, and return how many there were.
 fn for_each_frame<M: Message + Default>(
     mut body: &[u8],
-    mut each: impl FnMut(usize, M) -> Result<(), BoxError>,
-) -> Result<usize, BoxError> {
+    mut each: impl FnMut(usize, M) -> Result<(), Error>,
+) -> Result<usize, Error> {
     let mut seen = 0;
     while !body.is_empty() {
         if body.len() < GRPC_PREFIX_LEN {
-            return Err("gRPC response ends inside a frame header".into());
+            return Err(Error::malformed("gRPC response ends inside a frame header"));
         }
         let declared = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
         let end = GRPC_PREFIX_LEN
             .checked_add(declared)
             .filter(|end| *end <= body.len())
-            .ok_or_else(|| -> BoxError { "gRPC frame length overruns the body".into() })?;
+            .ok_or_else(|| -> Error { Error::malformed("gRPC frame length overruns the body") })?;
         seen += 1;
         each(seen, unframe(&body[..end])?)?;
         body = &body[end..];
@@ -1213,7 +1275,7 @@ fn nullifiers_of(
     start: u32,
     end: u32,
     pools: &[PoolType],
-) -> Result<Vec<(u32, HeightNullifiers)>, BoxError> {
+) -> Result<Vec<(u32, HeightNullifiers)>, Error> {
     let sapling = pools.contains(&PoolType::Sapling);
     let orchard = pools.contains(&PoolType::Orchard);
     let ironwood = pools.contains(&PoolType::Ironwood);
@@ -1222,16 +1284,17 @@ fn nullifiers_of(
         let height = u32::try_from(block.height)
             .ok()
             .filter(|height| (start..=end).contains(height))
-            .ok_or_else(|| -> BoxError {
-                format!(
+            .ok_or_else(|| -> Error {
+                Error::malformed(format!(
                     "indexer returned block {} for {start}..={end}",
                     block.height
-                )
-                .into()
+                ))
             })?;
         let expected = out.last().map_or(start, |(last, _)| last.saturating_add(1));
         if height != expected {
-            return Err(format!("indexer returned block {height} where {expected} was due").into());
+            return Err(Error::malformed(format!(
+                "indexer returned block {height} where {expected} was due"
+            )));
         }
         let spends = block
             .vtx
@@ -1239,7 +1302,9 @@ fn nullifiers_of(
             .flat_map(|tx| &tx.spends)
             .filter(|_| sapling);
         if spends.clone().count() > MAX_SAPLING_SPENDS_PER_BLOCK {
-            return Err(format!("indexer returned too many Sapling spends at {height}").into());
+            return Err(Error::malformed(format!(
+                "indexer returned too many Sapling spends at {height}"
+            )));
         }
         let actions = block
             .vtx
@@ -1247,7 +1312,9 @@ fn nullifiers_of(
             .flat_map(|tx| &tx.actions)
             .filter(|_| orchard);
         if actions.clone().count() > MAX_ORCHARD_ACTIONS_PER_BLOCK {
-            return Err(format!("indexer returned too many Orchard actions at {height}").into());
+            return Err(Error::malformed(format!(
+                "indexer returned too many Orchard actions at {height}"
+            )));
         }
         let ironwood_actions = block
             .vtx
@@ -1255,22 +1322,27 @@ fn nullifiers_of(
             .flat_map(|tx| &tx.ironwood_actions)
             .filter(|_| ironwood);
         if ironwood_actions.clone().count() > MAX_ORCHARD_ACTIONS_PER_BLOCK {
-            return Err(format!("indexer returned too many Ironwood actions at {height}").into());
+            return Err(Error::malformed(format!(
+                "indexer returned too many Ironwood actions at {height}"
+            )));
         }
         let shielded = spends
             .map(|spend| {
-                <[u8; 32]>::try_from(spend.nf.as_slice())
-                    .map_err(|_| -> BoxError { "a Sapling nullifier is not 32 bytes".into() })
+                <[u8; 32]>::try_from(spend.nf.as_slice()).map_err(|_| -> Error {
+                    Error::malformed("a Sapling nullifier is not 32 bytes")
+                })
             })
             .chain(actions.map(|action| {
-                <[u8; 32]>::try_from(action.nullifier.as_slice())
-                    .map_err(|_| -> BoxError { "an Orchard nullifier is not 32 bytes".into() })
+                <[u8; 32]>::try_from(action.nullifier.as_slice()).map_err(|_| -> Error {
+                    Error::malformed("an Orchard nullifier is not 32 bytes")
+                })
             }))
             .collect::<Result<Vec<_>, _>>()?;
         let ironwood_nullifiers = ironwood_actions
             .map(|action| {
-                <[u8; 32]>::try_from(action.nullifier.as_slice())
-                    .map_err(|_| -> BoxError { "an Ironwood nullifier is not 32 bytes".into() })
+                <[u8; 32]>::try_from(action.nullifier.as_slice()).map_err(|_| -> Error {
+                    Error::malformed("an Ironwood nullifier is not 32 bytes")
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         out.push((
@@ -1282,7 +1354,9 @@ fn nullifiers_of(
         ));
     }
     if out.last().map(|(last, _)| *last) != Some(end) {
-        return Err(format!("indexer reply stopped short of {end}").into());
+        return Err(Error::malformed(format!(
+            "indexer reply stopped short of {end}"
+        )));
     }
     Ok(out)
 }
@@ -1401,9 +1475,13 @@ fn best_of(outcomes: Vec<Publish>) -> Publish {
 /// call per flush until its expiry or `MAX_REQUEUE_ATTEMPTS`, while dropping a
 /// valid migration on a misread error is unrecoverable, because the shim has
 /// already told the wallet it was sent.
-fn classify_publish_failure(err: &BoxError) -> Publish {
+fn classify_publish_failure(err: &Error) -> Publish {
     let reason = err.to_string();
-    match err.downcast_ref::<GrpcStatusError>() {
+    let status = match err {
+        Error::Status(status) => Some(status),
+        _ => None,
+    };
+    match status {
         Some(status)
             if status.code == GRPC_INVALID_ARGUMENT || status.code == GRPC_FAILED_PRECONDITION =>
         {
@@ -1947,7 +2025,7 @@ mod tests {
         }
 
         // zaino relays the same node error as gRPC INTERNAL.
-        let status: BoxError = Box::new(GrpcStatusError {
+        let status = Error::Status(GrpcStatusError {
             code: "13".into(),
             message: Some(
                 "RPC error: could not find transparent input UTXO in the best chain or mempool"
@@ -1980,7 +2058,7 @@ mod tests {
 
         // zaino names the same answer as its own `Malformed` rejection, inside
         // an INTERNAL.
-        let status: BoxError = Box::new(GrpcStatusError {
+        let status = Error::Status(GrpcStatusError {
             code: GRPC_INTERNAL.into(),
             message: Some(
                 "InternalServerError: error receiving data from backing node: critical error \
@@ -2005,7 +2083,7 @@ mod tests {
             ),
             ("transaction already exists in mempool", false),
         ] {
-            let status: BoxError = Box::new(GrpcStatusError {
+            let status = Error::Status(GrpcStatusError {
                 code: GRPC_INTERNAL.into(),
                 message: Some(format!(
                     "InternalServerError: error receiving data from backing node: critical \
@@ -2037,7 +2115,7 @@ mod tests {
              backing block source: validator rejected the query: rejected by validator: \
              transaction did not pass consensus validation",
         ] {
-            let status: BoxError = Box::new(GrpcStatusError {
+            let status = Error::Status(GrpcStatusError {
                 code: GRPC_INTERNAL.into(),
                 message: Some(message.into()),
             });
@@ -2061,7 +2139,7 @@ mod tests {
             format!("rejected by validator: {text}"),
             format!("validator unreachable: {text}"),
         ] {
-            let status: BoxError = Box::new(GrpcStatusError {
+            let status = Error::Status(GrpcStatusError {
                 code: GRPC_INTERNAL.into(),
                 message: Some(message.clone()),
             });
@@ -2072,7 +2150,7 @@ mod tests {
                 other => panic!("{message:?} gave {other:?}"),
             }
         }
-        let status: BoxError = Box::new(GrpcStatusError {
+        let status = Error::Status(GrpcStatusError {
             code: "14".into(),
             message: Some(text.into()),
         });
@@ -2089,15 +2167,15 @@ mod tests {
         // The shapes `unary` produces when nothing judged the transaction: the
         // call timeout and a raw I/O error carry no gRPC status at all, and
         // UNAVAILABLE / DEADLINE_EXCEEDED are the transport-flavoured statuses.
-        let plain: BoxError =
-            format!("/x/SendTransaction to 127.0.0.1:9 exceeded the {RPC_TIMEOUT:?} call budget")
-                .into();
+        let plain = Error::transport(format!(
+            "/x/SendTransaction to 127.0.0.1:9 exceeded the {RPC_TIMEOUT:?} call budget"
+        ));
         assert!(matches!(
             classify_publish_failure(&plain),
             Publish::Retryable { .. }
         ));
         for code in ["14", "4", "8", "2", "13"] {
-            let status: BoxError = Box::new(GrpcStatusError {
+            let status = Error::Status(GrpcStatusError {
                 code: code.into(),
                 message: None,
             });
@@ -2111,7 +2189,7 @@ mod tests {
     #[test]
     fn invalid_argument_and_failed_precondition_are_verdicts() {
         for code in [GRPC_INVALID_ARGUMENT, GRPC_FAILED_PRECONDITION] {
-            let status: BoxError = Box::new(GrpcStatusError {
+            let status = Error::Status(GrpcStatusError {
                 code: code.into(),
                 message: Some("bad anchor".into()),
             });
