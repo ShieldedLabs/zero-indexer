@@ -1,7 +1,7 @@
 //! A full flush fits the indexer's receive pool.
 //!
-//! The hub dials a connection for each call, and Zinder counts each connection
-//! as a client. At a full pool, Zinder evicts a request with `UNAVAILABLE`, and
+//! Zinder receives a set number of calls at once. At a full pool, Zinder evicts
+//! a request with `UNAVAILABLE`, and
 //! the flush puts that entry back for the next flush, apart from its batch.
 //! This test publishes one full transparent batch to a mock with Zinder's pool
 //! size, less the slots that the hub's own lookups and other wallets may hold

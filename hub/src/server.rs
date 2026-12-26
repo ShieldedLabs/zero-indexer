@@ -652,15 +652,12 @@ async fn serve_until<E: std::fmt::Display>(
 /// Each connection holds a task and a descriptor for its whole life, and
 /// hyper re-arms `header_read_timeout` on every keep-alive request, so one
 /// request every 29 s holds a connection indefinitely. Uncapped, enough of them
-/// take every descriptor the process has. The flush's publish dials and the tip
-/// reads then fail as EMFILE: each entry requeues until `MAX_REQUEUE_ATTEMPTS`
+/// take every descriptor the process has. The hub's dials to its indexers then
+/// fail as EMFILE: each entry requeues until `MAX_REQUEUE_ATTEMPTS`
 /// drops it, and admission refuses `TipStale` (external report, @ouicate).
 ///
 /// 256 matches the shim's bound. It leaves the outbound side its own room under
-/// a 1024 soft limit: each endpoint takes up to `MAX_PUBLISHES_IN_FLIGHT` (24)
-/// publish dials, and each in-flight lookup, HTTP or mixnet, dials every
-/// endpoint, so three endpoints need about 3 x (24 + 64 + 64) = 456 descriptors.
-/// The `MAX_CONCURRENT_HTTP_QUERIES` (8) address queries dial one endpoint each.
+/// a 1024 soft limit: the calls to an indexer share two connections.
 ///
 /// A connection over the limit is closed at once. Parking it would rebuild the
 /// same pile one layer up, and a refused shim retries. The mixnet listener sits

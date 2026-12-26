@@ -543,7 +543,7 @@ async fn a_query_past_the_bound_waits_then_is_refused_without_a_dial() {
     let indexer = spawn_hanging_indexer_counting(accepted.clone()).await;
     let hub = spawn_hub(vec![indexer], true).await;
 
-    // Eight queries pass the bound. Seven hold the indexer, one connection
+    // Eight queries pass the bound. Seven hold the indexer, one call
     // each, and the eighth waits for one of the indexer slots that queries
     // share with lookups.
     for _ in 0..8 {
