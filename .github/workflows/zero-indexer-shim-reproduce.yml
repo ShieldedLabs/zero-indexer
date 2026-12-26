@@ -29,10 +29,14 @@ on:
   # A hash could therefore be published, deployed and verified by a third
   # party without this job ever confirming it reproduces.
   #
-  # This is the only list of what the build reads. `reproduce-shim-scope` and
+  # On `main` only, so that a pull request gets one `reproduce-shim` result, from
+  # its merge with `main`.
+  #
+  # `paths` is the only list of what the build reads. `reproduce-shim-scope` and
   # .github/scripts/release.sh read it from here. `git archive` applies
   # .gitattributes, so that file is an input too.
   push:
+    branches: [main]
     paths:
       - ".github/workflows/zero-indexer-shim-reproduce.yml"
       - ".gitattributes"
