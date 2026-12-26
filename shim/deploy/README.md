@@ -22,7 +22,7 @@ An attestation contains PCR measurements of the loaded image. It does not contai
 | `EXPECTED_SHA256` | The published binary hash of the source in this repository. `reproduce.sh` and CI read it. |
 | `caution/` | The attested Nitro-enclave deploy. See [caution/README.md](caution/README.md). |
 
-`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/`, `wire/` or the workflow file. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
+`.github/workflows/zero-indexer-shim-reproduce.yml` runs `reproduce.sh` on a native x86_64 runner on each push and pull request that touches `shim/`, `vendor/`, `proto/`, `wire/`, `.gitattributes` or the workflow file. On other pull requests its check, `reproduce-shim`, reports as skipped. The workflow runs the script itself, so CI does the same command that an auditor does, with the same `EXPECTED_SHA256` comparison.
 
 Run the three scripts from a directory in a checkout. Each script finds the repository root with `git rev-parse --show-toplevel`.
 

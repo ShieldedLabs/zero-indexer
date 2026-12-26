@@ -21,29 +21,67 @@ on:
   # only on PRs meant the one automated check on the attested binaries had
   # never run on a commit that published a hash (Hornby review, 2026-08-19).
   # A hash could therefore be published, deployed and verified by a third
-  # party without this job ever confirming it reproduces. Keep both path
-  # lists identical.
+  # party without this job ever confirming it reproduces.
+  #
+  # This is the only list of what the build reads. `reproduce-hub-scope` and
+  # .github/scripts/release.sh read it from here. `git archive` applies
+  # .gitattributes, so that file is an input too.
   push:
     paths:
       - ".github/workflows/zero-indexer-hub-reproduce.yml"
+      - ".gitattributes"
       - "hub/**"
       - "vendor/**"
       - "proto/**"
       - "wire/**"
+  # No path filter, so that `reproduce-hub` reports on every pull request.
+  # `reproduce-hub-scope` decides whether it builds.
   pull_request:
-    paths:
-      - ".github/workflows/zero-indexer-hub-reproduce.yml"
-      - "hub/**"
-      - "vendor/**"
-      - "proto/**"
-      - "wire/**"
 
 concurrency:
   group: zero-indexer-hub-reproduce-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  reproduce:
+  # Whether a pull request changes what `reproduce-hub` builds. `run` is `false`
+  # only when the diff from the base commit touches none of `on.push.paths`.
+  # Without a base (a push, a manual run) the answer is `true`: a push can
+  # cancel the run of the push before it, and release.sh takes a green push run
+  # as proof of a build.
+  reproduce-hub-scope:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # YAML 1.1 reads the bare key `on` as true, so look up both. If the list
+      # cannot be read, `paths` is empty and any difference counts.
+      - name: Diff against the base
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          WORKFLOW: .github/workflows/zero-indexer-hub-reproduce.yml
+        run: |
+          paths=()
+          while IFS= read -r p; do paths+=(":(glob)$p"); done < <(ruby -ryaml -e '
+            y = YAML.load_file(ARGV[0])
+            puts (y["on"] || y[true]).dig("push", "paths")' "$WORKFLOW")
+          run=true
+          if [ -n "$BASE" ] && git diff --quiet "$BASE" HEAD -- "${paths[@]}"; then
+            run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+  # A skipped job counts as a pass. If the scope job fails, this job runs.
+  reproduce-hub:
+    needs: reproduce-hub-scope
+    if: ${{ !cancelled() && needs.reproduce-hub-scope.outputs.run != 'false' }}
     runs-on: blacksmith-16vcpu-ubuntu-2404
     timeout-minutes: 90
     steps:
