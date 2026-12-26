@@ -642,6 +642,11 @@ criteria = "safe-to-deploy"
 version = "2.2.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.colored]]
+version = "3.1.1"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
+
 [[exemptions.combine]]
 version = "4.6.7"
 criteria = "safe-to-deploy"
@@ -857,6 +862,16 @@ criteria = "safe-to-deploy"
 [[exemptions.dashmap]]
 version = "5.5.3"
 criteria = "safe-to-deploy"
+
+[[exemptions.dashu-base]]
+version = "0.4.3"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
+
+[[exemptions.dashu-int]]
+version = "0.4.3"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
 
 [[exemptions.data-encoding]]
 version = "2.11.0"
@@ -1346,6 +1361,11 @@ criteria = "safe-to-deploy"
 version = "0.10.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.itf]]
+version = "0.4.0"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
+
 [[exemptions.itoa]]
 version = "1.0.18"
 criteria = "safe-to-deploy"
@@ -1577,6 +1597,16 @@ criteria = "safe-to-deploy"
 [[exemptions.num-iter]]
 version = "0.1.46"
 criteria = "safe-to-deploy"
+
+[[exemptions.num-modular]]
+version = "0.6.5"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
+
+[[exemptions.num-order]]
+version = "1.2.0"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
 
 [[exemptions.num_cpus]]
 version = "1.17.0"
@@ -2161,6 +2191,16 @@ criteria = "safe-to-deploy"
 [[exemptions.quinn-udp]]
 version = "0.5.15"
 criteria = "safe-to-deploy"
+
+[[exemptions.quint-connect]]
+version = "0.1.2"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
+
+[[exemptions.quint-connect-macros]]
+version = "0.1.2"
+criteria = "safe-to-run"
+notes = "Dev-dependency of tests/mbt_shim.rs (quint-connect model-based test); not in any shipped binary."
 
 [[exemptions.r-efi]]
 version = "5.3.0"
