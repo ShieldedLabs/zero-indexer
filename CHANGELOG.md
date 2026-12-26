@@ -46,7 +46,8 @@ changelog under `zero-indexer`.
   junk can now hold 560 entries. Against a hung indexer, a flush of full free
   lanes takes about 240 s, up from about 60 s. With a full proven flush budget
   as well it takes about 420 s, up from about 240 s, and past about 300 s the
-  hub refuses submissions as `tip_stale` until the flush ends.
+  hub refuses submissions as `tip_stale` until the flush ends. It refuses
+  address queries for the same time, and the shim answers them `UNAVAILABLE`.
 - `hub/deploy/assemble.sh` stops when git-lfs is absent or a pinned nullifier
   file is a pointer, so `build.sh` and `assemble-caution.sh` stop before the
   build.
@@ -72,6 +73,13 @@ changelog under `zero-indexer`.
   It drops an entry whose branch ends before the block after the next
   scheduled flush. The `flush published` line and the two give-up lines count
   it as `dropped_branch` (#116).
+- After a flush, the hub puts back only entries that this flush took from the
+  queue, with the same bundle keys and nullifiers. Before, an entry drained
+  outside the flush could come back and spend the same note as an entry in
+  flight. A flush that starts while another runs now publishes nothing. The hub
+  runs one flush at a time and puts back only that flush's entries, so a
+  deployed hub reached neither case. The two give-up lines count a refused
+  entry as `dropped_foreign`, and a count there is a defect (#112).
 - The hub with one endpoint reports a selective hold-back also when requeue
   drops the entries that the endpoint left unplaced. The line has a new
   `unplaced` field.
