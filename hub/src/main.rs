@@ -127,6 +127,23 @@ async fn main() -> Result<(), BoxError> {
         ),
     }
 
+    // A wrong `--network` leaves the tip guard judging another chain's heights
+    // (`Config::network`). Logged rather than refused, and off the startup path,
+    // so that an indexer's answer cannot keep the hub down.
+    if let Some(expected) = config.network.chain_name() {
+        let chain = chain.clone();
+        tokio::spawn(async move {
+            for (addr, name) in chain.other_chains(expected).await {
+                tracing::error!(
+                    %addr,
+                    chain_name = %name,
+                    expected,
+                    "this indexer serves another network than --network names"
+                );
+            }
+        });
+    }
+
     let listener = tokio::net::TcpListener::bind(config.listen).await?;
 
     // Shared with the mixnet driver, which fills it in on every (re)build, and

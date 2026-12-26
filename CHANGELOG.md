@@ -10,6 +10,7 @@ changelog under `zero-indexer`.
 
 ### Added
 
+- At startup the hub logs an error for each indexer whose chain is not the one `--network` names.
 - The hub logs, 22 blocks or more after each flush, how many of its proven
   entries were mined and in how many blocks, and logs an error when some were
   not. It waits until enough indexer views have read those 22 blocks, and logs
@@ -68,6 +69,13 @@ changelog under `zero-indexer`.
 
 ### Fixed
 
+- The hub judges the consensus branch again when a flush puts an entry back.
+  It drops an entry whose branch ends before the block after the next
+  scheduled flush. The `flush published` line and the two give-up lines count
+  it as `dropped_branch` (#116).
+- The hub with one endpoint reports a selective hold-back also when requeue
+  drops the entries that the endpoint left unplaced. The line has a new
+  `unplaced` field.
 - The `sapling_nullifiers` example grows its chunk again after a good read.
 - A clearnet shim (`--hub`) reports `diversion_configured: true` on
   `/nym-status`. It reported `false`, which read exactly like a forward-only
