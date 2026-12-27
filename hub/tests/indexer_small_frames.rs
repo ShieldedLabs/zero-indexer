@@ -10,10 +10,11 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
@@ -24,6 +25,7 @@ use hyper::{HeaderMap, Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use prost::Message;
 use tokio::net::TcpListener;
+use tokio::sync::Notify;
 use zero_indexer_hub::chain::{ChainClient, Publish, TxLookup};
 use zero_indexer_hub::spent::SYNC_CHUNK_BLOCKS;
 use zero_indexer_proto::compact_formats::CompactBlock;
@@ -69,6 +71,9 @@ const MESSAGE_BYTES: usize = 300_000;
 /// The size of the largest mined transaction, about one full block.
 const TRANSACTION_BYTES: usize = 2_000_000;
 const EMPTY_FRAME_FLOOD: usize = 200_000;
+/// How long a reply in 1-byte frames may stay unread. The hub ends the
+/// connection long before; without its bound, the test fails after this.
+const UNREAD_LIMIT: Duration = Duration::from_secs(30);
 
 /// A gRPC body sent `chunk` bytes per DATA frame (or `EMPTY_FRAME_FLOOD`
 /// 0-byte DATA frames when `chunk == 0`), then `grpc-status: 0`.
@@ -120,6 +125,12 @@ fn framed(message: &impl Message) -> Vec<u8> {
 /// Spawn the mock on its own single-threaded runtime (excluded from the
 /// allocator counter), run one `call` against it, shut the mock down, and
 /// return the outcome and the hub-only peak heap over the start.
+///
+/// h2 charges a 1-byte frame only while it is unread, so a hub that keeps up
+/// with the mock reads the whole reply. With `chunk == 1` the call is therefore
+/// not polled from the start of the reply until the connection ends: the
+/// frames pile up, and every run measures the most that the hub holds. Empty
+/// frames need no such pause, because h2 counts them whether read or not.
 async fn peak_of<T>(
     body: Vec<u8>,
     chunk: usize,
@@ -128,6 +139,9 @@ async fn peak_of<T>(
     let framed = Bytes::from(body);
     let (addr_tx, addr_rx) = mpsc::channel();
     let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let reply_started = Arc::new(Notify::new());
+    let connection_ended = Arc::new(Notify::new());
+    let (started, ended) = (reply_started.clone(), connection_ended.clone());
 
     let mock_thread = std::thread::spawn(move || {
         IN_MOCK.with(|flag| flag.set(true));
@@ -147,14 +161,17 @@ async fn peak_of<T>(
                     accepted = listener.accept() => {
                         let Ok((stream, _)) = accepted else { break };
                         let framed = framed.clone();
+                        let (started, ended) = (started.clone(), ended.clone());
                         tokio::spawn(async move {
                             let _ = http2::Builder::new(TokioExecutor::new())
                                 .serve_connection(
                                     TokioIo::new(stream),
                                     service_fn(move |req: Request<Incoming>| {
                                         let framed = framed.clone();
+                                        let started = started.clone();
                                         async move {
                                             let _ = req.into_body().collect().await;
+                                            started.notify_one();
                                             Ok::<_, Infallible>(
                                                 Response::builder()
                                                     .status(200)
@@ -171,6 +188,7 @@ async fn peak_of<T>(
                                     }),
                                 )
                                 .await;
+                            ended.notify_one();
                         });
                     }
                 }
@@ -182,7 +200,18 @@ async fn peak_of<T>(
     let chain = ChainClient::new(vec![addr], None).unwrap();
     let base = LIVE.load(Ordering::Relaxed);
     PEAK.store(base, Ordering::Relaxed);
-    let outcome = call(&chain, addr).await;
+    let outcome = {
+        let mut call = pin!(call(&chain, addr));
+        if chunk == 1 {
+            tokio::select! {
+                biased;
+                () = reply_started.notified() => {}
+                _ = &mut call => panic!("the call ended before its reply started"),
+            }
+            let _ = tokio::time::timeout(UNREAD_LIMIT, connection_ended.notified()).await;
+        }
+        call.await
+    };
     let over = PEAK.load(Ordering::Relaxed).saturating_sub(base);
 
     let _ = stop_tx.send(());
@@ -236,13 +265,14 @@ async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
     assert!(matches!(found, Ok(TxLookup::Found { .. })));
     assert!(over < SMALL_REPLY_PEAK, "small: {} KiB", over >> 10);
 
-    // Empty frames, then 1-byte frames: h2 ends the connection once too many
-    // wait unread, so this is no timeout.
+    // Empty frames, then 1-byte frames: h2 ends the connection once it has too
+    // many empty frames, or too many 1-byte frames unread, so this is no
+    // timeout.
     for chunk in [0, 1] {
         let (reason, over) = broadcast_in_frames_of(chunk).await;
+        assert!(over < BROADCAST_PEAK, "{chunk}: {} KiB", over >> 10);
         assert!(!reason.contains("call budget"), "{chunk}: {reason}");
         assert_ne!(reason, "unrecognised node response", "{chunk}");
-        assert!(over < BROADCAST_PEAK, "{chunk}: {} KiB", over >> 10);
     }
 
     // 256-byte frames, at h2's small-frame threshold: the whole reply is read
@@ -279,9 +309,9 @@ async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
 
     for chunk in [0, 1] {
         let (read, over) = nullifiers_in_frames_of(chunk).await;
+        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
         let reason = read.unwrap_err().to_string();
         assert!(!reason.contains("call budget"), "{chunk}: {reason}");
-        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
     }
 
     // A reply of exactly the limit. Doubling from 16,383 bytes lands just below
@@ -318,11 +348,11 @@ async fn a_reply_in_small_frames_has_a_bounded_heap_cost() {
     }
     for chunk in [0, 1] {
         let (found, over) = lookup_in_frames_of(chunk).await;
+        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
         let Err(err) = found else {
             panic!("{chunk}: hostile frames were read");
         };
         let reason = err.to_string();
         assert!(!reason.contains("call budget"), "{chunk}: {reason}");
-        assert!(over < LARGE_REPLY_PEAK, "{chunk}: {} KiB", over >> 10);
     }
 }
