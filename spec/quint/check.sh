@@ -395,30 +395,41 @@ if ! QUINT=$QUINT sh ./tlc.sh --fetch; then
 fi
 
 G6B=conformingFirstOfferBeforeExpiry
+G6BH=conformingFirstOfferUnlessHeldStale
 K5=ackedIsHeldOrSettled
 K6=conformingEveryOfferBeforeExpiry
+K6H=conformingEveryOfferUnlessHeldStale
 G8=admissionMatchesCadence
 G6C=conformingMinedBeforeExpiry
+P8=spentAtMostBest
 
 # The schedule guarantee with every component honest: under a timely tip, and
 # under a tip that may be reported behind the chain.
 # G8 on flakyTip is finding 6, and on staleLagWithSlack finding 2's admission
-# half, both fixed by the admission fix. G6c is block capacity, and flakyTipBudget the
-# flush-budget fix under a tip that may be reported behind the chain. The
-# properties of one configuration share one exploration.
-job tlc_holds    initTimely             step $G6B,$K6,$G8,$G6C
-job tlc_holds    initFlakyTip           step $G6B,$G8
-job tlc_holds    initStaleLagWithSlack  step $G8
-job tlc_holds    initFlakyTipBudget     step $G6C,withinBudget,$G6B,$G8
+# half, both fixed by the admission fix. G6b' is G6b for an entry the hub held
+# through no stale period: on staleLagWithSlack it is finding 2 fixed in full,
+# and on flakyStaleLagWithSlack it is K11 closed. G6c is block capacity, and
+# flakyTipBudget the flush-budget fix under a tip that may be reported behind
+# the chain. staleLagBudget adds a tip that can go silent. Under patientStep
+# the final flush always waits for its holdoff. The properties of one
+# configuration and one step share one exploration.
+job tlc_holds    initTimely             step $G6B,$K6,$G8,$G6C,$P8
+job tlc_holds    initFlakyTip           step $G6B,$G8,$P8
+job tlc_holds    initStaleLagWithSlack  step $G8,$G6BH,$P8
+job tlc_holds    initFlakyStaleLagWithSlack step $G6BH,$G8,$P8
+job tlc_holds    initFlakyTipBudget     step withinBudget,$G6B,$G8,$P8
+job tlc_holds    initFlakyTipBudget     patientStep $G6C
+job tlc_holds    initStaleLagBudget     step $G6BH,$G8,withinBudget,$P8
+job tlc_holds    initStaleLagBudget     patientStep $G6C
 
 # The known gaps, each on the configuration that isolates its cause. The last
 # argument is the length of TLC's counterexample.
 job tlc_violated initFlakyTipNoSlack    step $G6B 12                    # K3'
-job tlc_violated initStaleLag           step $G6B 13                    # K4
-job tlc_violated initStaleLag           step $K6 13                     # K6
-job tlc_violated initStaleLagWithSlack  step $G6B 19                    # finding 2's spent epoch, not fixed by the admission fix
-job tlc_violated initFlakyStaleLagWithSlack step $G6B 15                # K11
+job tlc_violated initStaleLag           step $G6BH 13                   # K4
+job tlc_violated initStaleLagWithSlack  step $K6H 19                    # K6
+job tlc_violated initStaleLagWithSlack  step $G6B 14                    # K9: a stale hub holds its batch
 job tlc_violated initFlakyTip           step $G6C 20                    # K12
+job tlc_violated initFlakyTipBudget     step $G6C 23                    # K13: the final flush at its deadline
 # K5, three causes: a crash; without one, a final flush nothing judged; with
 # no shutdown either, a requeue that gives the entry up as expired.
 job tlc_violated initTimely             step $K5 5
@@ -450,17 +461,24 @@ job tlc_violated initFlakyTip           step "not(wTimelyQueuedBehindEpoch)" 6
 job tlc_violated initStaleLag           step "not(wStale)" 6
 job tlc_violated initStaleLagWithSlack  step "not(wStale)" 6
 job tlc_violated initFlakyTip           step "not(wAdmittedAheadOfTip)" 6
-job tlc_violated initStaleLagWithSlack  step "not(wAdmittedAheadOfTip)" 9
 job tlc_violated initTimely             step "not(wMined)" 8
 job tlc_violated initFlakyTip           step "not(wHeldOver)" 20
-job tlc_violated initFlakyTipBudget     step "not(wConformingFirstOffer)" 8
+# Under patientStep each of these keeps its meaning: with the deadline in the
+# step, a final flush inside the holdoff gives a shorter path to each.
+job tlc_violated initFlakyTipBudget     patientStep "not(wConformingFirstOffer)" 8
 job tlc_violated initFlakyTipBudget     step "not(wRequeued)" 10
 job tlc_violated initFlakyTipBudget     step "not(wDown)" 2
 job tlc_violated initFlakyTipBudget     step "not(wRestartedOwing)" 6
-job tlc_violated initFlakyTipBudget     step "not(wBlockInFlight)" 9
-job tlc_violated initFlakyTipBudget     step "not(wStopped)" 8
-job tlc_violated initFlakyTipBudget     step "not(wLaggedRelay)" 12      # the tip catch-up after a relay
-job tlc_violated initFlakyTipBudget     step "not(wDeferred)" 18      # one supported tx mined, another waiting
+job tlc_violated initFlakyTipBudget     patientStep "not(wBlockInFlight)" 9
+job tlc_violated initFlakyTipBudget     patientStep "not(wStopped)" 8
+job tlc_violated initFlakyTipBudget     patientStep "not(wLaggedRelay)" 12      # the tip catch-up after a relay
+job tlc_violated initFlakyTipBudget     patientStep "not(wDeferred)" 18      # one supported tx mined, another waiting
+# The stale hold and the shutdown deadline. The last two carry a silence past
+# the staleness window: the case the deadline exists for.
+job tlc_violated initFlakyTipBudget     step "not(wFinalAtDeadline)" 6
+job tlc_violated initStaleLagWithSlack  step "not(wHeldStale)" 7
+job tlc_violated initStaleLagBudget     step "not(wStaleDraining)" 7
+job tlc_violated initStaleLagBudget     step "not(wFinalAtDeadlineAfterSilence)" 9
 finish
 fi
 
