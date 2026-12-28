@@ -256,11 +256,6 @@ struct TipState {
     /// the front, then every one from the last [`RATE_HISTORY`]. Each starts a
     /// window the next new high must be plausible over.
     history: VecDeque<(Instant, u32)>,
-    /// The boundary height of the flush epoch the cadence last recorded, by
-    /// adopting it at startup or by flushing for it. `None` until the first;
-    /// height 0 is the real boundary of epoch 0. The flush at that boundary is
-    /// spent, whatever the observed height says now.
-    last_flush_boundary: Option<u32>,
 }
 
 impl TipState {
@@ -301,7 +296,6 @@ impl TipTracker {
                 observed: false,
                 warm_until: None,
                 history: VecDeque::new(),
-                last_flush_boundary: None,
             }),
             queue: OnceLock::new(),
         }
@@ -490,23 +484,6 @@ impl TipTracker {
         self.read().height
     }
 
-    /// The boundary the cadence last recorded, `None` before the first. This is
-    /// the cadence loop's only memory of what it has acted on.
-    fn last_flush_boundary(&self) -> Option<u32> {
-        self.read().last_flush_boundary
-    }
-
-    /// Record the boundary of the epoch the cadence has just adopted or is
-    /// about to flush for. Only the cadence loop calls this. The record never
-    /// goes down: a spent flush stays spent, whatever a caller passes.
-    pub(crate) fn record_flush_boundary(&self, boundary: u32) {
-        let mut state = self.write();
-        state.last_flush_boundary = Some(match state.last_flush_boundary {
-            None => boundary,
-            Some(recorded) => recorded.max(boundary),
-        });
-    }
-
     /// The height the cadence runs on: the observed height, or, while the tip is
     /// stale, a free-running estimate from the last known good height.
     fn cadence_height(&self) -> u32 {
@@ -589,25 +566,18 @@ async fn run_with_poll_interval(
             // height down, so it cannot overflow.
             let interval = params.flush_interval.max(1);
             let boundary = tip.cadence_height() / interval * interval;
-            match tip.last_flush_boundary() {
+            // The queue holds the one record of the spent epoch.
+            match queue.spent_boundary() {
                 // First observation: adopt the current epoch without
                 // flushing, so a restart does not publish a partial batch
                 // off-cadence.
-                None => {
-                    // On the queue before the tip, so an admit already past
-                    // its snapshot sees the spent epoch under the queue lock.
-                    queue.note_boundary(boundary);
-                    tip.record_flush_boundary(boundary);
-                }
+                None => queue.note_boundary(boundary),
                 // The holdoff waits on the cadence clock, as the spec's
                 // `isFlushDue` does, so it runs ahead while the tip is stale.
                 // A held boundary is not recorded: the first poll past the
                 // hold flushes.
                 Some(previous) if boundary > previous && hold_over(&queue, &tip, params) => {
-                    // Recorded before the flush. The order does not matter
-                    // while only this loop observes the tip, since the tip
-                    // cannot change during the flush; it would if that moved.
-                    tip.record_flush_boundary(boundary);
+                    // The flush spends the boundary under the drain lock.
                     flush(&queue, &chain, &tip, params).await;
                 }
                 _ => {}
@@ -742,9 +712,11 @@ pub async fn flush(
     // the tip during a flush, so blocks mined in flight are not counted.
     // It starts before any verdict: a relay can land while its answer is lost.
     let hold_at = tip.observed_height();
-    // The boundary the cadence just recorded. Spent here, under the drain
-    // lock, including when the batch is empty.
-    let (batch, flight) = queue.begin_flight(hold_at, tip.last_flush_boundary());
+    // The boundary of the cadence height. Spent here, under the drain lock,
+    // including when the batch is empty.
+    let interval = params.flush_interval.max(1);
+    let (batch, flight) =
+        queue.begin_flight(hold_at, Some(tip.cadence_height() / interval * interval));
     let size = batch.len();
 
     if size == 0 {
@@ -1390,14 +1362,6 @@ mod tests {
         assert_eq!(tip.admission_tip(), None, "no tip observed yet");
         tip.observe(&[995]);
         assert_eq!(tip.admission_tip(), Some(995));
-        tip.record_flush_boundary(1000);
-        assert_eq!(tip.admission_tip(), Some(995));
-        tip.record_flush_boundary(980);
-        assert_eq!(
-            tip.last_flush_boundary(),
-            Some(1000),
-            "a spent flush stays spent"
-        );
         tip.observe(&[1003]);
         assert_eq!(tip.admission_tip(), Some(1003));
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
@@ -2315,7 +2279,7 @@ mod tests {
             },
             Duration::from_millis(10),
         ));
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
         mock.height.store(u64::from(TIP - 1), Ordering::SeqCst);
         wait_until("the regression", || tip.observed_height() == TIP - 1).await;
 
@@ -2418,10 +2382,7 @@ mod tests {
             },
             Duration::from_millis(10),
         ));
-        wait_until("the adoption", || {
-            tip.last_flush_boundary() == Some(TIP - N)
-        })
-        .await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP - N)).await;
         tip.age_last_advance_for_test(
             TIP_STALE_AFTER + Duration::from_secs(14 * NOMINAL_BLOCK_SECS),
         );
@@ -2572,7 +2533,7 @@ mod tests {
         let queue = queue_holding(&[junk(1)]);
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         // The second height only shows that the poll which saw 1080 has ended.
         for height in [1080, 1081] {
@@ -2605,7 +2566,7 @@ mod tests {
         let queue = queue_holding(&[junk(1)]);
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, mut cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         assert!(
@@ -2642,7 +2603,7 @@ mod tests {
         ));
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         // Inside the epoch of 1020, so no scheduled flush runs first.
@@ -2661,7 +2622,7 @@ mod tests {
         let queue = Arc::new(Queue::new());
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         tokio::time::timeout(Duration::from_secs(2), cadence)

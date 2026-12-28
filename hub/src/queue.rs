@@ -1402,6 +1402,12 @@ impl Queue {
         self.lock().spend(boundary);
     }
 
+    /// The highest boundary the cadence has spent, `None` before the first.
+    /// The cadence loop reads its own record here.
+    pub(crate) fn spent_boundary(&self) -> Option<u32> {
+        self.lock().spent_boundary
+    }
+
     /// Install the schedule admission actually enforces. `proven_budget` is
     /// whatever of `flush_budget` the unverified lane does not take.
     pub fn set_schedule(&self, flush_budget: u32, hold_span: u32) {
