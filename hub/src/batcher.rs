@@ -2,9 +2,9 @@
 //!
 //! The queue holds; this drives. A flush happens at the first multiple of
 //! `flush_interval` blocks after the holdoff ends, and at no other time. The
-//! holdoff is `REORG_ALLOWANCE + MINING_MARGIN` blocks from the tip of the last
-//! relay, or from the tip that made the hub ready. It gives a batch time to be
-//! mined before the next one competes for the same block space. There is
+//! holdoff is `REORG_ALLOWANCE + MINING_MARGIN` blocks from the best height at
+//! the last relay, or at the time the hub became ready. It gives a batch time
+//! to be mined before the next one competes for the same block space. There is
 //! deliberately **no** other trigger: not a queue depth, not an approaching
 //! expiry, not an operator command.
 //!
@@ -502,7 +502,7 @@ impl TipTracker {
 /// Run the flush cadence until `shutdown` resolves.
 ///
 /// Polls the tip, and whenever the best height crosses into a new flush epoch
-/// (`height / flush_interval`) after the holdoff ends, publishes everything
+/// (`best / flush_interval`) after the holdoff ends, publishes everything
 /// the queue holds. On shutdown, finishes any flush in progress, waits for the
 /// holdoff if the queue holds anything, for at most [`FINAL_HOLD_WAIT`], drops
 /// what can no longer be mined, and flushes once more.

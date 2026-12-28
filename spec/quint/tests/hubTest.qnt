@@ -386,7 +386,7 @@ module hubTest {
       // Without a budget the same hub flushes at the boundary, 6.
       assert(running(5).after(TipHInput(6)).isFlushDue() and running(5).holdFrom == 0),
       // A flush that begins leaves `holdFrom` alone; the relay's end sets it
-      // to the tip.
+      // to the best height.
       assert(flying.holdFrom == 3 and flying.inFlight() == Set(pC)),
       assert(relayed.holdFrom == 6 and relayed.flush == Idle),
       // A draining hub observes the tip, and its final flush waits out the
