@@ -84,12 +84,13 @@ is a single-hub procedure, and failover is the wrong design.
   the flush that relays it.
 - **Flushes** the batch every 60 blocks, to **every** configured indexer. A
   migration in only one mempool is one outage away from never being mined.
-- **Holds off** after each relay. The next flush waits until the cadence height
-  is `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks past the tip that the hub
-  read at the start of that relay. A started hub also holds off 22 blocks from
-  the tip that made it ready. The wait uses the cadence clock. This clock runs
-  ahead of the chain while the tip is stale. When the hold ends after the next
-  boundary, admission and requeue judge expiry at the end of the hold.
+- **Holds off** after each relay. The best height is the highest tip that the
+  hub has adopted. The next flush waits until the best height is
+  `REORG_ALLOWANCE + MINING_MARGIN` (22) blocks past the best height at the
+  start of that relay. A started hub also holds off 22 blocks from the tip that
+  made it ready. When the hold ends after the next boundary, the flush runs at
+  the end of the hold. Admission and requeue judge expiry at that height or at
+  a later boundary.
 - **Answers lookups**, so that a wallet can see its diverted transaction before
   it is mined.
 
@@ -378,7 +379,17 @@ Thus on mainnet (`ZIH_NETWORK=mainnet`) the hub judges each answer first:
   `tip warm-up complete; admission open` marks the end.
 - **Liveness.** Only a new high counts as the chain advancing. A tip that holds
   still or oscillates goes stale after 5 minutes. Admission then closes, and the
-  flush cadence free-runs on the 25 s clock.
+  hub holds its queue until a new high: it starts no flush while the tip is
+  stale.
+  - For a migration at the 120-block expiry floor, the mining margin is lost
+    when the flush starts more than 30 blocks after its flush boundary (about
+    12.5 minutes at 25 s). The migration is expired when the flush starts more
+    than 42 blocks after that boundary (17.5 minutes).
+  - A silence shorter than the stale limit uses at most about 11 of those 30
+    blocks.
+  - The first flush after a stale period offers each held migration. One that
+    expired on the chain in that time gets the node's answer "expired". The hub
+    then refuses a resend that reuses those proofs until a restart.
 
 Testnet and regtest run unguarded, because their blocks follow a different rate.
 
@@ -389,7 +400,9 @@ that you configure, that operator has a bounded lever:
    a burst, 9% faster over a day.
 2. Hold a steady lead of about 16 blocks. The hub then refuses tight expiries
    for as long as the lead lasts.
-3. Hold the tip still, or make it jump during the warm-up. Admission closes.
+3. Hold the tip still. Admission closes, and the hub holds its queue: queued
+   migrations can then expire. A tip that jumps during the warm-up also closes
+   admission.
 4. Report low heights slowly enough to keep the hub live while the real chain
    runs ahead. Queued migrations can then expire.
 5. At boot, report any height in the band. It stays until the real chain
@@ -553,11 +566,25 @@ this exists, keep hub restarts rare.
   `POST /` for submissions and `POST /transaction` for lookups. The lookup path tells
   anyone if a txid is in the queue. When the flag is off, both paths return the
   same `404` as an unknown path.
-- **Stop grace period**: set it to at least 18 minutes. On shutdown, a hub that
+- **Stop grace period**: set it to at least 25 minutes. On shutdown, a hub that
   holds migrations waits for the holdoff, then does a final flush.
-  - The holdoff is up to 22 block times from the start of the last relay: about
-    550 s at 25 s per block. A flush in progress runs inside this time. The hub
-    checks the tip every 30 s.
+  - The holdoff is up to 22 block times from the start of the last relay. The
+    hub waits for it for at most 550 s: 22 blocks at 25 s per block. The time
+    starts when the hub sees the stop signal, after a flush in progress ends.
+    The hub checks the tip every 30 s. The last check starts at or before the
+    550 s limit and can run for 10 s, so the wait can last 560 s.
+  - At the limit the hub stops the wait. It drops each migration that misses
+    the mining margin at the best height, and then flushes inside the holdoff.
+    That batch can compete with the previous one for block space. Two batches
+    need 2 blocks, and the margin is 12.
+  - A wait for 22 blocks has a mean of 550 s and a standard deviation of about
+    117 s. Thus about 47% of full-length waits end at the limit on a healthy
+    chain, short by a few blocks. A full-length wait occurs when the stop
+    signal comes directly after a relay, or directly after the hub becomes
+    ready. Before this limit, a live chain always completed the hold.
+  - With every indexer silent, each wait ends at the limit. The best height
+    stays still during the wait, so the final flush can then offer a migration
+    that expired on the chain in that time.
   - The final flush sends each indexer 24 entries at a time
     (`MAX_PUBLISHES_IN_FLIGHT`), with a 10 s limit for each call. Against a hung
     indexer, it takes up to 10 s per 24 entries: about 430 s at the 1024-entry
@@ -569,9 +596,10 @@ this exists, keep hub restarts rare.
     until a poll after the flush sees a new block. When that indexer is the
     only one, the last entries also go out after the mining margin.
 
-  Thus the worst case at the cap is about 1,010 s, nearly 17 minutes, and a
-  15-minute grace period is too short for it. Slow blocks make the holdoff
-  longer. A SIGKILL during the wait loses the queue, as a crash does.
+  Thus the worst case against a hung indexer is about 1,420 s, nearly 24
+  minutes: 430 s for a flush in progress, 560 s for the wait and 430 s for the
+  final flush. A 20-minute grace period is too short for it. A SIGKILL during
+  the wait loses the queue, as a crash does.
 - **Certificates**: each restart is a new ACME order, against 5 production
   issuances per name per week. Use throwaway names while you iterate. Record
   each issuance in [`RESTARTS.md`](RESTARTS.md).

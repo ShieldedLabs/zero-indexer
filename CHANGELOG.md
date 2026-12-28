@@ -39,6 +39,16 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- A hub with a stale tip holds its batch (#42). The free-running cadence clock
+  is gone: the schedule runs on the highest tip that the hub has adopted, so
+  the hub starts no flush until a new high. A held migration can pass its
+  mining margin or its expiry in that time. On shutdown, the final flush waits
+  for the holdoff for at most 550 s, from the moment the hub sees the stop
+  signal. On a healthy chain about 47% of full-length waits end at that limit,
+  short by a few blocks, and the final flush then runs inside the holdoff.
+  **Operators must review the stop grace period**: the worst case against a
+  hung indexer is about 1,420 s, and `OPERATORS.md` asks for at least 25
+  minutes, up from 18.
 - The hub's transparent lane holds 560 entries, up from 112, and the proven
   lane 448, down from 896. The total stays 1024 entries and 64 MiB. On mainnet,
   13 of the 128 windows of 60 blocks from 3,701,100 had more than 112

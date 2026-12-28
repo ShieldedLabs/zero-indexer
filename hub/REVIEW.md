@@ -188,11 +188,12 @@ trigger back to the adversary. The wall-clock fallback keeps batches whole,
 and errs early against true expiry during a real stall.
 
 **Status.** Implemented in `src/batcher.rs`. The tip is stale after 12 blocks,
-that is 5 minutes at the 25-second NU7 target. The free-running clock uses
-25 s a block, and the reorg allowance is 10 blocks. A stale tip refuses
-admission as `tip_stale`. On mainnet, `src/tip_guard.rs` also drops
-implausible heights. The module doc of `src/batcher.rs` lists what a lying
-indexer can still do.
+that is 5 minutes at the 25-second NU7 target. The reorg allowance is 10
+blocks. A stale tip refuses admission as `tip_stale`. The free-running clock
+is gone, and #42 records why: the schedule runs on the best height, so a hub
+with a stale tip holds its queue until a new high. On mainnet,
+`src/tip_guard.rs` also drops implausible heights. The module doc of
+`src/batcher.rs` lists what a lying indexer can still do.
 
 ### 9. Do not implement a k-anonymity floor as a runtime gate. Compute `achieved_batch_size` per flush, export the distribution to the hub operator, and gate LAUNCH on a measured distribution rather than gating each batch.
 
