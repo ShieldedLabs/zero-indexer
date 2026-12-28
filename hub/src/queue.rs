@@ -460,11 +460,10 @@ struct Inner {
     /// Blocks from `hold_from` until a flush may run. The schedule sets it;
     /// [`HOLDOFF_BLOCKS`] is the value a queue built on its own uses.
     hold_span: u32,
-    /// The highest flush boundary the cadence has spent. It is the floor of
-    /// the admission schedule: admission judges from here when it is above the
-    /// observed tip.
-    /// Requeue does not: an acknowledged entry is not dropped on a boundary
-    /// recorded ahead of the chain.
+    /// The highest flush boundary the cadence has spent, and the one record
+    /// of it. The cadence writes it from the best height. It is the floor of
+    /// the schedule: admission and requeue judge from here when it is above
+    /// the height the caller passes.
     spent_boundary: Option<u32>,
     /// The cost cap of the proven and transparent lanes together.
     proven_budget: u32,
@@ -745,10 +744,9 @@ impl Inner {
         if entries.is_empty() {
             return Requeued::default();
         }
-        // The observed tip, not the spent boundary. An entry already
-        // acknowledged is not dropped because the cadence recorded a
-        // boundary ahead of the chain.
-        let at = self.flush_at(tip, flush_interval, draining, false);
+        // `tip` is the best height, the height the scheduler runs on, so
+        // requeue and the scheduler agree on the next flush.
+        let at = self.flush_at(tip, flush_interval, draining);
         let mined_from = self.branch_at(at);
 
         let mut out = Requeued::default();
@@ -782,7 +780,7 @@ impl Inner {
             entry.attempts = entry.attempts.saturating_add(1);
 
             // The next scheduled flush is mined under a later upgrade. An
-            // entry signed for a later branch stays, because the observed tip
+            // entry signed for a later branch stays, because the best height
             // can be below the chain.
             if let (Some(branch), Some(mined_from)) = (entry.branch, mined_from) {
                 if branch < mined_from {
@@ -935,20 +933,16 @@ impl Inner {
     /// `Ok` carries the lane the entry would hold.
     /// The height at which a flush publishes what is held now. `None` hold is
     /// the boundary rule alone. While draining the final flush waits for the
-    /// hold and nothing else. `admission` raises the tip to a boundary this
-    /// queue has already spent, which is what a proof overlapping that flush
-    /// cannot see on the copy it was given. The spent boundary is the floor of
-    /// the admission schedule. The observed tip can sit below it: a tip that
-    /// dipped inside the reorg allowance, or a free-running clock that ran
-    /// ahead while the tip was stale. The next flush worked out from that tip
-    /// would be one the cadence has already spent.
-    fn flush_at(&self, tip: u32, flush_interval: u32, draining: bool, admission: bool) -> u32 {
-        let tip = if admission {
-            self.spent_boundary
-                .map_or(tip, |boundary| tip.max(boundary))
-        } else {
-            tip
-        };
+    /// hold and nothing else. `tip` is the caller's height, a lower bound:
+    /// the observed tip for admission, the best height for requeue. The spent
+    /// boundary is the floor of the schedule, and the observed tip can sit
+    /// below it after a dip inside the reorg allowance. The scheduler writes
+    /// the spent boundary and the hold from the best height. Once a boundary
+    /// is spent, the result is at or above the next scheduled flush.
+    fn flush_at(&self, tip: u32, flush_interval: u32, draining: bool) -> u32 {
+        let tip = self
+            .spent_boundary
+            .map_or(tip, |boundary| tip.max(boundary));
         let next = next_flush_height(tip, flush_interval);
         match self.hold_from {
             None => next,
@@ -1079,7 +1073,7 @@ impl Inner {
         // trigger unreachable rather than merely rate-limited (REVIEW #2). Run
         // under the lock, so it sees a hold or a spent boundary a flush stored
         // meanwhile.
-        let at = self.flush_at(tip, flush_interval, false, true);
+        let at = self.flush_at(tip, flush_interval, false);
         // A consensus branch id that the block after the flush does not use.
         // The node judges the branch at publication, up to a flush interval
         // after `tip + 1`, so near an upgrade the two heights differ. A wallet
@@ -1192,7 +1186,7 @@ pub struct Requeued {
     pub held: usize,
     /// Dropped: cannot survive the flush that would publish it.
     pub dropped_expired: usize,
-    /// Dropped: out of attempts. On a stale hub the expiry may have passed.
+    /// Dropped: out of attempts.
     pub dropped_exhausted: usize,
     /// Dropped: signed for a consensus branch that ends before the block
     /// after the next scheduled flush. That branch can still be live on the
@@ -1448,10 +1442,11 @@ impl Queue {
 
     /// Offer a transaction to the queue.
     ///
-    /// `tip` is the observed tip. The nullifier views and the schedule both
-    /// start from it. With `flush_interval`, the cadence, and the boundaries
-    /// this queue has spent, it decides whether this entry provably survives
-    /// the flush that would publish it.
+    /// `tip` is the observed tip. The nullifier views start from it. For the
+    /// schedule it is a lower bound: the queue record sets the schedule. That
+    /// record is the spent boundary and the hold, which the cadence writes
+    /// from the best height. With `flush_interval` it decides whether this
+    /// entry provably survives the flush that would publish it.
     ///
     /// Blocking: a submission that touches Orchard or Sapling has its proofs verified here,
     /// about 9 ms on four cores and 30 ms on one. Every refusal that costs less
@@ -2867,7 +2862,7 @@ mod tests {
         assert!(admitted(q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN)));
         let (first, open) = q.begin_flight(100, Some(100));
         assert!(admitted(q.admit(PROVEN_B, 100, N, MARGIN)));
-        let (second, refused) = q.begin_flight(119, Some(120));
+        let (second, refused) = q.begin_flight(120, Some(120));
         assert!(second.is_empty());
         assert_eq!(q.len(), 1, "the second flush's entry waits");
         assert_eq!(q.hold_from(), Some(100));
@@ -4141,8 +4136,8 @@ mod tests {
     #[test]
     fn an_empty_flush_spends_its_boundary_before_the_second_look() {
         // Tip 119, hold from 90: the first look's deadline is
-        // max(120, 112) + 4 = 124. An empty flush spends boundary 120 and
-        // does not move the hold. The second look judges at 120, whose next
+        // max(120, 112) + 4 = 124. The tip rises to 120 during the proof
+        // check. An empty flush spends boundary 120 and does not move the hold. The second look judges at 120, whose next
         // boundary is 140, and 124 misses it.
         let verified = std::sync::Arc::new(std::sync::Barrier::new(2));
         let held = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -4159,7 +4154,7 @@ mod tests {
         let admission = std::thread::scope(|s| {
             let admitting = s.spawn(|| q.admit(&tx, 119, N, MARGIN));
             verified.wait();
-            let (batch, _flight) = q.begin_flight(119, Some(120));
+            let (batch, _flight) = q.begin_flight(120, Some(120));
             assert!(batch.is_empty(), "the flush held nothing");
             assert_eq!(
                 q.hold_from(),
@@ -5114,8 +5109,8 @@ mod kani_proofs {
     /// `flush_at`, for every tip, hold, spent boundary and mode, at interval
     /// `n`, is the schedule computed in `u64` and clamped to `u32::MAX`: the
     /// next multiple of `n` above the floor (the tip, raised to the spent
-    /// boundary while admitting), or the hold's end if that is later; while
-    /// draining, the hold's end alone.
+    /// boundary), or the hold's end if that is later; while draining, the
+    /// hold's end alone.
     ///
     /// Then `survives_flush_at` on it decides as `expiry >= schedule +
     /// margin` in `u64` does, except for one input: an expiry of `u32::MAX`
@@ -5137,19 +5132,15 @@ mod kani_proofs {
         q.spent_boundary = kani::any();
         let tip: u32 = kani::any();
         let draining: bool = kani::any();
-        let admission: bool = kani::any();
 
-        let at = q.flush_at(tip, n, draining, admission);
+        let at = q.flush_at(tip, n, draining);
 
         // The schedule in u64: the next multiple of `n` above the floor, or
         // the hold's end if later; while draining, the hold's end alone.
         // `n` is a constant, so the u64 division and product stay cheap.
         let wide = u64::from;
         let max = wide(u32::MAX);
-        let floor = match q.spent_boundary {
-            Some(boundary) if admission => tip.max(boundary),
-            _ => tip,
-        };
+        let floor = q.spent_boundary.map_or(tip, |boundary| tip.max(boundary));
         let next = (wide(floor) / wide(n) + 1) * wide(n);
         let hold = q.hold_from.map(|from| wide(from) + wide(q.hold_span));
         let exact = match hold {
