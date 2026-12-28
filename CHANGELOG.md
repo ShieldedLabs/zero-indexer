@@ -8,6 +8,8 @@ changelog under `zero-indexer`.
 
 ## Unreleased
 
+## v0.4.0 - 2026-12-28
+
 ### Added
 
 - At startup the hub logs an error for each indexer whose chain is not the one `--network` names.
