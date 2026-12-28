@@ -397,7 +397,7 @@ With 4 workers, on one development machine, on Quint 0.33.1 and Apalache 0.62.4 
 | `timely` | K5 | violated: 5 states; 8 without a crash; 15 without a shutdown either |
 | `byzIndexer` | G6b | violated, 16 states |
 
-TLC runs with deadlock checking off, so a machine whose steps had stopped holds every invariant. Thus the gate also must find one reachable state per family of steps, and the antecedent of G6b, each as a violated `not(..)` row. The stale hold and the shutdown deadline have four such rows: `wHeldStale` (7 states), `wFinalAtDeadline` (6), `wStaleDraining` (7) and `wFinalAtDeadlineAfterSilence` (9). The last two need a silence longer than the staleness window, which is the case that the deadline is for. On `flakyTipBudget`, five witnesses run under `patientStep`: under `step` the deadline gives each one a shorter path with a different meaning.
+TLC runs with deadlock checking off, so a machine whose steps had stopped holds every invariant. Thus the gate also must find one reachable state per family of steps, and the antecedent of G6b, each as a violated `not(..)` row. `wFirstOfferNotHeldStale` is the antecedent of G6b' (6 states), on each of the three configurations where G6b' holds. The stale hold and the shutdown deadline have four such rows: `wHeldStale` (7 states), `wFinalAtDeadline` (6), `wStaleDraining` (7) and `wFinalAtDeadlineAfterSilence` (9). The last two need a silence longer than the staleness window, which is the case that the deadline is for. On `flakyTipBudget`, five witnesses run under `patientStep`: under `step` the deadline gives each one a shorter path with a different meaning.
 
 </details>
 

@@ -739,6 +739,13 @@ module hubMachine {
     h.inFlight().exists(payload =>
       isSome(payload.expiry) and isConformingAndOnTime(payload) and isFirstOffer(payload))
 
+  /// The antecedent of G6b': the same, for a payload that this hub held
+  /// through no stale period.
+  val wFirstOfferNotHeldStale =
+    h.inFlight().exists(payload =>
+      isSome(payload.expiry) and isConformingAndOnTime(payload) and isFirstOffer(payload)
+        and not(heldStale.contains(payload)))
+
   /// A flight has been answered or has ended.
   val wOffered = offered != Set()
   /// An entry nothing judged is back in the queue.

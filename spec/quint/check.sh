@@ -461,6 +461,10 @@ job tlc_violated initFlakyTip           step "not(wTimelyQueuedBehindEpoch)" 6
 job tlc_violated initStaleLag           step "not(wStale)" 6
 job tlc_violated initStaleLagWithSlack  step "not(wStale)" 6
 job tlc_violated initFlakyTip           step "not(wAdmittedAheadOfTip)" 6
+# The antecedent of G6b', on each configuration where G6b' holds.
+job tlc_violated initStaleLagWithSlack  step "not(wFirstOfferNotHeldStale)" 6
+job tlc_violated initFlakyStaleLagWithSlack step "not(wFirstOfferNotHeldStale)" 6
+job tlc_violated initStaleLagBudget     step "not(wFirstOfferNotHeldStale)" 6
 job tlc_violated initTimely             step "not(wMined)" 8
 job tlc_violated initFlakyTip           step "not(wHeldOver)" 20
 # Under patientStep each of these keeps its meaning: with the deadline in the

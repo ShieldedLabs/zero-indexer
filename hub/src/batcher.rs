@@ -2403,7 +2403,8 @@ mod tests {
     /// indexer cannot be reached. Requeue judges at the best height, 1085: the
     /// boundary at 1080 is spent, the next flush is at 1140, and an expiry of
     /// 1120 is below 1140 + 12. Judged at the observed 1078, the entry would
-    /// stay: the hold ends at 1100, and 1120 is above 1100 + 12.
+    /// stay: the hold ends at 1100, and 1120 is above 1100 + 12. A second entry
+    /// with an expiry of 1152, which is 1140 + 12, stays.
     ///
     /// The cadence reaches a dip at flush time only in the final flush. The
     /// queue here is in the running state, because a draining queue judges at
@@ -2413,16 +2414,18 @@ mod tests {
         let mock = spawn_mock_indexer(vec![Answer::Status("14")], Duration::ZERO).await;
         let queue = Arc::new(Queue::new());
         queue.hold_unscreened(unscreened(1, 1078, Some(1120), None));
+        queue.hold_unscreened(unscreened(2, 1078, Some(1152), None));
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         tip.observe(&[1085]);
         tip.observe(&[1078]);
         assert_eq!(tip.observed_height(), 1078);
 
         let _ = flush(&queue, &client(mock.addr), &tip, BatchParams::default()).await;
-        assert_eq!(mock.sent.lock().unwrap().len(), 1, "the entry was offered");
-        assert!(
-            queue.is_empty(),
-            "requeue kept an entry that misses the flush at 1140"
+        assert_eq!(mock.sent.lock().unwrap().len(), 2, "each entry was offered");
+        assert_eq!(
+            queue.len(),
+            1,
+            "requeue keeps the entry that survives the flush at 1140, and that entry alone"
         );
     }
 
