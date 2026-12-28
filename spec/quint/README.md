@@ -286,7 +286,7 @@ Nobody has run `quint verify` on this specification. `tlc.sh` runs TLC directly,
 - `CHECK_TIERS=tlc` runs tiers 1 and 4.
 - `CHECK_SHARD=I/N` runs every N-th row, from row I.
 
-CI (`.github/workflows/zero-indexer-guards.yml`) runs on every push and pull request, on 8-vCPU runners. The `spec-protocol` job runs tiers 1 to 3b. The `spec-protocol-tlc` job splits tier 4 into four shards. All tiers take about 10 minutes on a 16-core machine. On the CI runners (measured 2026-11-30), tiers 1 to 3b take about 2.5 minutes, and each tier 4 shard takes 1.5 to 3.5 minutes.
+CI (`.github/workflows/zero-indexer-guards.yml`) runs on every push and pull request, on 8-vCPU runners. The `spec-protocol` job runs tiers 1 to 3b. The `spec-protocol-tlc` job splits tier 4 into four shards. All tiers take about 14 minutes on a 16-core machine (measured 2026-12-28). On the CI runners (measured 2026-11-30), tiers 1 to 3b take about 2.5 minutes, and each tier 4 shard takes 1.5 to 3.5 minutes.
 
 ### Model-based test of the shim
 
