@@ -299,8 +299,9 @@ const MAX_INFLIGHT_CONNECTIONS: usize = 256;
 /// 32 KiB on each stream (`SEND_BUFFER`) on top of the indexer leg's window, so
 /// one connection holds at most 1 MiB + 32 x 32 KiB = 2 MiB, and
 /// `MAX_INFLIGHT_CONNECTIONS` of them hold 512 MiB. With the 256 MiB budget for
-/// buffered request bodies and the 64 MiB for address-query replies, that is
-/// 832 MiB of the 2048 MB enclave. At 200
+/// buffered request bodies, the 64 MiB for address-query replies and 256 MiB
+/// for the replies of 32 address queries still being read, that is 1088 MiB of
+/// the 2048 MB enclave. At 200
 /// streams it was 1.8 GiB for response data alone. The shim serves 8,192
 /// streams at once. In production the in-enclave Caddy carries many wallets on
 /// one shim connection, and Go's HTTP/2 client opens another connection when

@@ -99,16 +99,24 @@ impl Diversion {
 
 /// How many address queries may be at the hub at once. A reply is buffered
 /// whole, up to 4 MiB, before it is charged to [`REPLY_BUDGET_BYTES`], so this
-/// bounds the buffers outside it. Half the hub's 8, so that one shim cannot
-/// hold every query slot of a hub that serves several.
-const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 4;
+/// bounds the buffers outside it: up to 8 MiB a query, the body and its copy,
+/// so 256 MiB. Two thirds of the hub's 48, so one shim leaves a third of the
+/// hub's slots for others.
+///
+/// The rule is peak rate x mean query time x 1.4, rounded up to a multiple of
+/// 8. One indexer operator's wallets peak at 72 queries a second.
+///
+/// PROVISIONAL: the mean query time is an assumed 0.3 s. That time is
+/// unmeasured. Set this limit and the hub's again from the measured time.
+const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 32;
 
 /// How many address queries may wait for one of those slots. Wallets sync when
 /// a block arrives, so queries come in bursts, and one refused query ends a
-/// wallet's sync. At 0.3 s a query, four slots clear 64 in about
+/// wallet's sync. At the assumed 0.3 s a query, 32 slots clear 512 in about
 /// [`QUERY_SLOT_WAIT`], so a longer line would only time out. Each one holds a
-/// request of at most [`MAX_ADDRESS_QUERY_BYTES`].
-const MAX_ADDRESS_QUERIES_WAITING: usize = 64;
+/// request of at most [`MAX_ADDRESS_QUERY_BYTES`], charged to
+/// [`BODY_BUDGET_BYTES`]. Provisional, as [`MAX_ADDRESS_QUERIES_IN_FLIGHT`] is.
+const MAX_ADDRESS_QUERIES_WAITING: usize = 512;
 
 /// How long an address query waits for a slot before it is refused.
 const QUERY_SLOT_WAIT: Duration = Duration::from_secs(5);
@@ -1773,6 +1781,26 @@ mod tests {
         line[0].abort();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(slots.waiting.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_peak_rate_of_one_operator_gets_a_slot_for_every_query() {
+        /// The mean query time that sized the limits: assumed, unmeasured.
+        const QUERY_TIME: Duration = Duration::from_millis(300);
+        const PER_SECOND: u32 = 72;
+
+        let slots = Arc::new(QuerySlots::new());
+        let mut queries = tokio::task::JoinSet::new();
+        for n in 0..PER_SECOND * 30 {
+            let slots = slots.clone();
+            queries.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1) * n / PER_SECOND).await;
+                let slot = slots.take().await;
+                tokio::time::sleep(QUERY_TIME).await;
+                slot.is_some()
+            });
+        }
+        assert!(queries.join_all().await.into_iter().all(|served| served));
     }
 
     #[tokio::test]

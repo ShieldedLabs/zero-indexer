@@ -42,6 +42,9 @@ const SERVICE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer";
 const ADDRESS: &str = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs";
 const OTHER_ADDRESS: &str = "t3Vz22vK5z2LcKEdg16Yv4FFneEL1zg9ojd";
 
+/// `intercept::MAX_ADDRESS_QUERIES_IN_FLIGHT`.
+const QUERY_SLOTS: usize = 32;
+
 // ---------------------------------------------------------------- mock hub
 
 /// How the mock hub answers `POST /query/<method>`.
@@ -509,24 +512,28 @@ async fn a_burst_past_the_in_flight_bound_waits_and_is_all_answered() {
     let shim = spawn_diverting_shim(backend, hub).await;
     let body = grpc_frame(&history_filter());
 
-    let calls: Vec<_> = (0..20)
+    let calls: Vec<_> = (0..QUERY_SLOTS + 16)
         .map(|_| tokio::spawn(call(shim, "GetTaddressTxids", body.clone())))
         .collect();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while seen.lock().unwrap().len() < 4 {
+        while seen.lock().unwrap().len() < QUERY_SLOTS {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("four queries reach the hub");
+    .expect("a query for each slot reaches the hub");
     tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(seen.lock().unwrap().len(), 4, "the rest wait in the shim");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        QUERY_SLOTS,
+        "the rest wait in the shim"
+    );
 
-    gate.add_permits(20);
+    gate.add_permits(QUERY_SLOTS + 16);
     for call in calls {
         assert_eq!(call.await.unwrap().status, 0);
     }
-    assert_eq!(seen.lock().unwrap().len(), 20);
+    assert_eq!(seen.lock().unwrap().len(), QUERY_SLOTS + 16);
     assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
 }
 
@@ -539,17 +546,17 @@ async fn a_query_past_the_in_flight_bound_waits_then_fails_closed() {
     let shim = spawn_shim(backend, HubClient::new(hub, None).into(), false).await;
     let (method, body, ..) = cases().remove(0);
 
-    for _ in 0..4 {
+    for _ in 0..QUERY_SLOTS {
         let body = body.clone();
         tokio::spawn(async move { call(shim, method, body).await });
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while seen.lock().unwrap().len() < 4 {
+        while seen.lock().unwrap().len() < QUERY_SLOTS {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("four queries reach the hub");
+    .expect("a query for each slot reaches the hub");
 
     let asked = std::time::Instant::now();
     let reply = call(shim, method, body).await;
@@ -561,8 +568,8 @@ async fn a_query_past_the_in_flight_bound_waits_then_fails_closed() {
     );
     assert_eq!(
         seen.lock().unwrap().len(),
-        4,
-        "the fifth never reached the hub"
+        QUERY_SLOTS,
+        "the query past the bound never reached the hub"
     );
     assert_eq!(backend_conns.load(Ordering::SeqCst), 0);
 }
