@@ -80,6 +80,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use hashlink::LinkedHashMap;
 use rand::seq::SliceRandom;
@@ -457,6 +458,8 @@ struct Inner {
     /// The tip the holdoff counts from. `None` until the cadence binds the
     /// queue and the tip is ready, or a flush starts.
     hold_from: Option<u32>,
+    /// When `hold_from` was written. The final flush limits its wait from here.
+    hold_started: Option<Instant>,
     /// Blocks from `hold_from` until a flush may run. The schedule sets it;
     /// [`HOLDOFF_BLOCKS`] is the value a queue built on its own uses.
     hold_span: u32,
@@ -594,6 +597,12 @@ impl Inner {
         batch
     }
 
+    /// Start the holdoff at `height`, now.
+    fn start_hold(&mut self, height: u32) {
+        self.hold_from = Some(height);
+        self.hold_started = Some(Instant::now());
+    }
+
     /// The locked body of [`Queue::begin_flight`]: spend `boundary`, drain,
     /// and record a non-empty batch in flight, with the holdoff from
     /// `hold_at`. The batch is not shuffled. Returns the batch and the id of
@@ -612,7 +621,7 @@ impl Inner {
         }
         let batch = self.drain();
         if !batch.is_empty() {
-            self.hold_from = Some(hold_at);
+            self.start_hold(hold_at);
             for entry in &batch {
                 self.in_flight.insert(
                     entry.key,
@@ -1330,6 +1339,7 @@ impl Queue {
                 in_flight: HashMap::new(),
                 flights: 0,
                 hold_from: None,
+                hold_started: None,
                 hold_span: HOLDOFF_BLOCKS,
                 spent_boundary: None,
                 proven_budget: PROVEN_FLUSH_BUDGET,
@@ -1386,7 +1396,20 @@ impl Queue {
     /// Start the holdoff at `height`. The tip tracker calls this when it
     /// becomes ready, while it still holds its own lock.
     pub fn note_hold(&self, height: u32) {
-        self.lock().hold_from = Some(height);
+        self.lock().start_hold(height);
+    }
+
+    /// When the current holdoff started, `None` before the first.
+    pub(crate) fn hold_started(&self) -> Option<Instant> {
+        self.lock().hold_started
+    }
+
+    /// Age the holdoff by `by`, so a test can reach the limit of the final
+    /// flush without waiting for it.
+    #[cfg(test)]
+    pub(crate) fn age_hold_for_test(&self, by: std::time::Duration) {
+        let mut inner = self.lock();
+        inner.hold_started = inner.hold_started.map(|at| at - by);
     }
 
     /// The cadence has spent `boundary` and will not flush there again.

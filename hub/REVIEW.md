@@ -184,14 +184,15 @@ nodes is the wrong fix: tips differ by a block during propagation. A short
 staleness threshold is also wrong, because block arrivals are Poisson. At
 25-second blocks, a 3-block threshold fires about 170 times a day, and a
 12-block threshold about once in 47 days. A flush on a stale tip gives the
-trigger back to the adversary. A hub that holds its queue on a stale tip keeps
-batches whole, and a held entry can miss its expiry during a real stall.
+trigger back to the adversary. The wall-clock fallback keeps batches whole,
+and errs early against true expiry during a real stall.
 
 **Status.** Implemented in `src/batcher.rs`. The tip is stale after 12 blocks,
 that is 5 minutes at the 25-second NU7 target. The reorg allowance is 10
 blocks. A stale tip refuses admission as `tip_stale`. The free-running clock
 is gone, and #42 records why: the schedule runs on the best height, so a hub
-with a stale tip holds its queue until a new high. On mainnet,
+with a stale tip holds its queue until a new high. That hold keeps batches
+whole, and a held entry can miss its expiry during a real stall. On mainnet,
 `src/tip_guard.rs` also drops implausible heights. The module doc of
 `src/batcher.rs` lists what a lying indexer can still do.
 

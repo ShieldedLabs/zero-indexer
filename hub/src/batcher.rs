@@ -35,11 +35,14 @@
 //! times a day and 12 about once in 47 days.
 //!
 //! **What is left inside the bounds.** One operator answering for every
-//! endpoint can still (a) shift flush timing within the plausible rate, about
-//! twice the flush rate in a burst and 9% faster over a day; (b) hold a steady
-//! lead of about 16 blocks, which refuses tight expiries for as long as it is
-//! held, and which moves the branch drop of requeue earlier by the size of the
-//! lead, when a flush in the intervals before an upgrade comes back unjudged;
+//! endpoint can still (a) shift flush timing within the plausible rate, 9%
+//! faster over a day. In a burst, a flush late in its epoch puts the next one at
+//! the end of the hold: 3 to 6 minutes later in tests, or one poll later when
+//! the first flush was empty. The second batch is then small; (b) hold a lead,
+//! about 16 blocks steadily and about 50 at the end of a burst in tests, which
+//! refuses tight expiries for as long as it is held, and which moves the branch
+//! drop of requeue earlier by the size of the lead, when a flush in the
+//! intervals before an upgrade comes back unjudged;
 //! (c) hold the tip still, which closes admission and holds the queue, so what
 //! is queued can expire, or keep the tip jumping through the warm-up, which
 //! closes admission; (d) drip low answers slowly enough to keep liveness while
@@ -101,18 +104,16 @@ const TIP_STALE_BLOCKS: u32 = 12;
 /// so the widening uses `as`.
 const TIP_STALE_AFTER: Duration = Duration::from_secs(TIP_STALE_BLOCKS as u64 * NOMINAL_BLOCK_SECS);
 
-/// Nominal block interval. It sets [`TIP_STALE_AFTER`] and [`FINAL_HOLD_WAIT`].
+/// Nominal block interval. It sets [`TIP_STALE_AFTER`].
 const NOMINAL_BLOCK_SECS: u64 = crate::tip_guard::TARGET_BLOCK_SECS;
 
-/// The longest wait of the final flush for the holdoff: 22 blocks at the
-/// 25 s target. The time starts when the loop sees the shutdown. The last
-/// tip query can add one RPC timeout. About 47% of full-length waits on a
-/// healthy chain end here, short by a few blocks. With every indexer
-/// silent, each wait ends here. The SIGTERM grace period of the enclave is
-/// unknown (#42), so this is one constant. `u64::from` is not a `const fn`,
-/// so the widening uses `as`.
-const FINAL_HOLD_WAIT: Duration =
-    Duration::from_secs((REORG_ALLOWANCE + MINING_MARGIN) as u64 * NOMINAL_BLOCK_SECS);
+/// The longest holdoff that the final flush waits for, from the start of the
+/// hold. The hold is 22 blocks, with a mean of 550 s at the 25 s target. On a
+/// healthy chain about 0.5% of holds are longer than this. A tip that was
+/// still for this time before the shutdown adds no wait. The last tip query
+/// can add one RPC timeout. The SIGTERM grace period of the enclave is
+/// unknown (#42), so this is one constant.
+const FINAL_HOLD_LIMIT: Duration = Duration::from_secs(900);
 
 /// How often the tip is polled.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -504,8 +505,8 @@ impl TipTracker {
 /// Polls the tip, and whenever the best height crosses into a new flush epoch
 /// (`best / flush_interval`) after the holdoff ends, publishes everything
 /// the queue holds. On shutdown, finishes any flush in progress, waits for the
-/// holdoff if the queue holds anything, for at most [`FINAL_HOLD_WAIT`], drops
-/// what can no longer be mined, and flushes once more.
+/// holdoff if the queue holds anything, until [`FINAL_HOLD_LIMIT`] at the
+/// latest, drops what can no longer be mined, and flushes once more.
 ///
 /// The caller binds `tip` to `queue` and sets the queue's schedule from
 /// `params` before the first `tip.observe` and before this starts. Otherwise
@@ -517,22 +518,12 @@ pub async fn run(
     params: BatchParams,
     shutdown: impl std::future::Future<Output = ()>,
 ) {
-    run_with_poll_interval(
-        queue,
-        chain,
-        tip,
-        params,
-        shutdown,
-        POLL_INTERVAL,
-        FINAL_HOLD_WAIT,
-    )
-    .await
+    run_with_poll_interval(queue, chain, tip, params, shutdown, POLL_INTERVAL).await
 }
 
-/// [`run`] with the poll interval and the deadline of the final flush as
-/// parameters, so a test can drive the loop through a real flush-then-shutdown
-/// sequence in milliseconds. Production has exactly one of each and never
-/// reaches for this directly.
+/// [`run`] with the poll interval as a parameter, so a test can drive the loop
+/// through a real flush-then-shutdown sequence in milliseconds. Production has
+/// exactly one interval and never reaches for this directly.
 async fn run_with_poll_interval(
     queue: Arc<Queue>,
     chain: Arc<ChainClient>,
@@ -540,7 +531,6 @@ async fn run_with_poll_interval(
     params: BatchParams,
     shutdown: impl std::future::Future<Output = ()>,
     poll_interval: Duration,
-    final_hold_wait: Duration,
 ) {
     tracing::info!(
         flush_interval = params.flush_interval,
@@ -598,11 +588,11 @@ async fn run_with_poll_interval(
 
     tracing::info!("cadence shutting down; publishing what is held rather than dropping it");
     if !queue.is_empty() {
-        match queue.hold_from() {
+        match queue.hold_from().zip(queue.hold_started()) {
             // The best height, as in the scheduled arm.
-            Some(from) => {
+            Some((from, started)) => {
                 let target = params.hold_until(from);
-                let deadline = tokio::time::Instant::now() + final_hold_wait;
+                let deadline = tokio::time::Instant::from_std(started + FINAL_HOLD_LIMIT);
                 if tip.best_height() < target {
                     tracing::info!(target, "final flush waits for the holdoff");
                 }
@@ -2214,7 +2204,6 @@ mod tests {
                 );
             },
             Duration::from_millis(20),
-            FINAL_HOLD_WAIT,
         ));
 
         // First tick adopts the epoch at TIP without flushing; only then does
@@ -2288,7 +2277,6 @@ mod tests {
                 let _ = stopped.await;
             },
             Duration::from_millis(10),
-            FINAL_HOLD_WAIT,
         ));
         wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
         mock.height.store(u64::from(TIP - 1), Ordering::SeqCst);
@@ -2525,7 +2513,6 @@ mod tests {
                 let _ = stopped.await;
             },
             Duration::from_millis(10),
-            FINAL_HOLD_WAIT,
         ));
         (stop, cadence)
     }
@@ -2596,35 +2583,25 @@ mod tests {
         assert!(queue.is_empty());
     }
 
-    /// The first observe at TIP starts a holdoff that ends at TIP + 22. The
-    /// tip stays at TIP after the shutdown, so the wait ends at the deadline,
-    /// here 100 ms. The final flush then drops the entry that misses the
-    /// margin at TIP and publishes the other one.
+    /// The first observe at TIP starts a holdoff that ends at TIP + 22, and the
+    /// tip stays at TIP. The limit counts from the start of the hold, so a hold
+    /// that is 100 ms short of it at the shutdown adds 100 ms. The final flush
+    /// then drops the entry that misses the margin at TIP and publishes the
+    /// other one.
     #[tokio::test]
-    async fn the_final_flush_stops_waiting_at_the_deadline() {
+    async fn the_final_flush_stops_waiting_at_the_limit_of_the_hold() {
         let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         let queue = queue_holding(&[junk(1)]);
         queue.hold_unscreened(unscreened(2, TIP, Some(TIP + MARGIN - 1), None));
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        tip.bind(queue.clone());
-        let cadence = tokio::spawn(run_with_poll_interval(
-            queue.clone(),
-            client(mock.addr),
-            tip.clone(),
-            BatchParams::default(),
-            async move {
-                let _ = stopped.await;
-            },
-            Duration::from_millis(10),
-            Duration::from_millis(100),
-        ));
+        let (stop, cadence) = start_cadence(&queue, &mock, &tip);
         wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
+        queue.age_hold_for_test(FINAL_HOLD_LIMIT - Duration::from_millis(100));
 
         let _ = stop.send(());
         tokio::time::timeout(Duration::from_secs(10), cadence)
             .await
-            .expect("the cadence must exit at the deadline")
+            .expect("the cadence must exit at the limit")
             .expect("the cadence must not panic");
         assert_eq!(
             tip.observed_height(),

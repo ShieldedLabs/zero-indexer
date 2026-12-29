@@ -569,21 +569,22 @@ this exists, keep hub restarts rare.
 - **Stop grace period**: set it to at least 25 minutes. On shutdown, a hub that
   holds migrations waits for the holdoff, then does a final flush.
   - The holdoff is up to 22 block times from the start of the last relay. The
-    hub waits for it for at most 550 s: 22 blocks at 25 s per block. The time
-    starts when the hub sees the stop signal, after a flush in progress ends.
-    The hub checks the tip every 30 s. The last check starts at or before the
-    550 s limit and can run for 10 s, so the wait can last 560 s.
+    hub waits for it until 900 s after that start. A flush in progress at the
+    stop signal runs inside those 900 s. The hub checks the tip every 30 s. The
+    last check starts at or before the limit and can run for 10 s, so the wait
+    can end 910 s after the start of the relay.
   - At the limit the hub stops the wait. It drops each migration that misses
     the mining margin at the best height, and then flushes inside the holdoff.
     That batch can compete with the previous one for block space. Two batches
     need 2 blocks, and the margin is 12.
   - A wait for 22 blocks has a mean of 550 s and a standard deviation of about
-    117 s. Thus about 47% of full-length waits end at the limit on a healthy
-    chain, short by a few blocks. A full-length wait occurs when the stop
+    117 s. Thus about 0.5% of full-length waits end at the limit on a healthy
+    chain, short by about 2 blocks. A full-length wait occurs when the stop
     signal comes directly after a relay, or directly after the hub becomes
     ready. Before this limit, a live chain always completed the hold.
-  - With every indexer silent, each wait ends at the limit. The best height
-    stays still during the wait, so the final flush can then offer a migration
+  - With every indexer silent, each wait ends at the limit. When the holdoff
+    started more than 900 s before the stop signal, the final flush starts
+    immediately. The best height stays still during the wait, so the final flush can then offer a migration
     that expired on the chain in that time.
   - The final flush sends each indexer 24 entries at a time
     (`MAX_PUBLISHES_IN_FLIGHT`), with a 10 s limit for each call. Against a hung
@@ -596,9 +597,9 @@ this exists, keep hub restarts rare.
     until a poll after the flush sees a new block. When that indexer is the
     only one, the last entries also go out after the mining margin.
 
-  Thus the worst case against a hung indexer is about 1,420 s, nearly 24
-  minutes: 430 s for a flush in progress, 560 s for the wait and 430 s for the
-  final flush. A 20-minute grace period is too short for it. A SIGKILL during
+  Thus the worst case against a hung indexer is about 1,340 s, more than 22
+  minutes: 910 s for a flush in progress and the wait, and 430 s for the final
+  flush. A 20-minute grace period is too short for it. A SIGKILL during
   the wait loses the queue, as a crash does.
 - **Certificates**: each restart is a new ACME order, against 5 production
   issuances per name per week. Use throwaway names while you iterate. Record
