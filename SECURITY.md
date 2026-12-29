@@ -28,6 +28,10 @@ Out of scope:
 
 [`THREAT-MODEL.md`](./THREAT-MODEL.md) has the threat model and the known limitations.
 
+## Bounties
+
+Shielded Labs does not operate a bug bounty program. At its sole discretion, Shielded Labs may consider a bounty for a critical vulnerability in a mission-critical system. The [disclosure policy](./DISCLOSURE-POLICY.md#bounties) has the terms.
+
 ## Embargo and response times
 
 The [Shielded Labs security disclosure policy](./DISCLOSURE-POLICY.md) has the embargo length, response times, safe harbor and trading blackout.
