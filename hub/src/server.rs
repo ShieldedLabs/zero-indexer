@@ -97,18 +97,34 @@ const QUERY_PATH_PREFIX: &str = "/query/";
 /// addresses of about 36 bytes each; 64 KiB holds more than 1 800.
 const MAX_QUERY_BYTES: usize = 64 * 1024;
 
-/// How many clearnet address queries may be in flight at once. Past the bound a
-/// query waits ([`QuerySlots`]). Inside it, each query also waits for one of
-/// the indexer slots it shares with every lookup
-/// (`chain::MAX_LOOKUP_AND_QUERY_CALLS`), so publishes, lookups and queries
-/// together stay inside Zinder's 32. A slot frees when the indexer answers, so
-/// a client that is slow to read its reply holds none.
-const MAX_CONCURRENT_HTTP_QUERIES: usize = 8;
+/// How many clearnet address queries may be in flight at once, apart from the
+/// lookups. Past the bound a query waits ([`QuerySlots`]). A slot frees when the
+/// indexer answers, so a client that is slow to read its reply holds none.
+///
+/// 1.5 times the 32 that one shim sends at once, so one shim leaves a third of
+/// the slots for others. A reply costs up to 8 MiB while it is read, so 48 cost
+/// up to 384 MiB.
+///
+/// PROVISIONAL: the shim's 32 assume a mean of 0.3 s a query. That time is
+/// unmeasured. Set both limits again from the measured time.
+const MAX_CONCURRENT_HTTP_QUERIES: usize = 48;
 
-/// How many address queries may wait for a query slot. A shim sends 4 at once,
-/// so this holds the line of 8 more shims. Each one keeps its connection open,
-/// so the bound leaves the rest of [`MAX_INFLIGHT_CONNECTIONS`] to submissions.
-const MAX_WAITING_HTTP_QUERIES: usize = 32;
+/// How many address queries may wait for a query slot. Each one keeps its
+/// connection open, so the assertion below keeps room in
+/// [`MAX_INFLIGHT_CONNECTIONS`] for lookups, submissions and the status paths.
+/// Provisional, as [`MAX_CONCURRENT_HTTP_QUERIES`] is.
+const MAX_WAITING_HTTP_QUERIES: usize = 64;
+
+/// Connections kept for the status paths, such as [`HEALTH_PATH`].
+const SPARE_CONNECTIONS: usize = 16;
+const _: () = assert!(
+    MAX_CONCURRENT_HTTP_QUERIES
+        + MAX_WAITING_HTTP_QUERIES
+        + MAX_CONCURRENT_HTTP_LOOKUPS
+        + MAX_HTTP_ADMISSIONS
+        + SPARE_CONNECTIONS
+        <= MAX_INFLIGHT_CONNECTIONS
+);
 
 /// How long an address query waits for a query slot before it is refused. The
 /// wait counts against [`ADDRESS_QUERY_BUDGET`].
@@ -657,10 +673,11 @@ async fn serve_until<E: std::fmt::Display>(
 /// drops it, and admission refuses `TipStale` (external report, @ouicate).
 ///
 /// 256 matches the shim's bound. It leaves the outbound side its own room under
-/// a 1024 soft limit: each endpoint takes up to `MAX_PUBLISHES_IN_FLIGHT` (24)
-/// publish dials, and each in-flight lookup, HTTP or mixnet, dials every
-/// endpoint, so three endpoints need about 3 x (24 + 64 + 64) = 456 descriptors.
-/// The `MAX_CONCURRENT_HTTP_QUERIES` (8) address queries dial one endpoint each.
+/// an assumed 1024 soft limit. Each endpoint takes up to
+/// `MAX_PUBLISHES_IN_FLIGHT` (24) publish dials, `MAX_LOOKUP_CALLS` (7) lookups,
+/// the nullifier sync and the tip poll. The `MAX_CONCURRENT_HTTP_QUERIES` (48)
+/// address queries dial one endpoint each. Three endpoints need about
+/// 3 x (24 + 7 + 1 + 1) + 48 = 147 descriptors, 403 with the inbound 256.
 ///
 /// A connection over the limit is closed at once. Parking it would rebuild the
 /// same pile one layer up, and a refused shim retries. The mixnet listener sits
@@ -1344,6 +1361,36 @@ mod tests {
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert_eq!(start.elapsed(), ADDRESS_QUERY_BUDGET);
         assert_eq!(queries.in_flight.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_tip_gone_stale_during_the_slot_wait_fails_closed() {
+        // The kernel completes a dial to this listener, so `accept` shows it.
+        let indexer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        indexer.set_nonblocking(true).unwrap();
+        let chain = ChainClient::new(vec![indexer.local_addr().unwrap()], None).unwrap();
+        chain.set_last_tips(vec![Some(100)]);
+        let query = AddressQuery::decode("GetTaddressBalance", &[])
+            .unwrap()
+            .unwrap();
+        let queries = QuerySlots::new(1, 1);
+        let replies = Arc::new(tokio::sync::Semaphore::new(100));
+        let stale = std::cell::Cell::new(false);
+        let answer = chain.address_query(&query, || (!stale.get()).then_some(100));
+
+        let held = queries.take().await.unwrap();
+        let mut none = None;
+        let (response, ()) = tokio::join!(
+            answer_in_slot(answer, &queries, &replies, &mut none),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                stale.set(true);
+                drop(held);
+            }
+        );
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(indexer.accept().is_err(), "the indexer gets no dial");
     }
 
     #[test]

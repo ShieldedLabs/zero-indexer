@@ -75,17 +75,21 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
 /// 112-member batch that way, and 32 lost none. The 8 free slots are for the
 /// requests that share the pool during a flush: the hub's own `GetTransaction`
-/// lookups and other wallets.
+/// lookups and address queries, and other wallets.
 const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
-/// Zinder's receive pool: 32 calls at once, and a new client evicts an older
-/// one past that.
+/// Zinder's receive pool: 32 requests at once, and a new client evicts an older
+/// one past that. A slot covers the arrival of a request and is free before the
+/// handler runs. From v0.38.0 an uncompressed request of 16 KiB or less takes no
+/// slot while a shared 32 MiB decode budget covers it, so the slots are for
+/// larger and compressed requests.
 const INDEXER_RECEIVE_SLOTS: usize = 32;
 
-/// The receive slots that lookups and address queries share, from every
-/// ingress path, clearnet and mixnet: the pool less a flush's publishes and the
-/// nullifier sync, which makes one call per indexer at a time.
-const MAX_LOOKUP_AND_QUERY_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
+/// How many lookups may be at the indexers at once, from every ingress path,
+/// clearnet and mixnet: the receive pool less a flush's publishes and the
+/// nullifier sync, which makes one call per indexer at a time. Address queries
+/// have a limit of their own (`server::MAX_CONCURRENT_HTTP_QUERIES`).
+const MAX_LOOKUP_CALLS: usize = INDEXER_RECEIVE_SLOTS - MAX_PUBLISHES_IN_FLIGHT - 1;
 
 /// How far an endpoint's tip may sit below the tip the hub accepted and still
 /// answer an address query: one poll's worth of blocks arriving at different
@@ -361,9 +365,9 @@ pub struct ChainClient {
     /// `None` means plaintext h2c, which is correct only for a test or a
     /// trusted local path. A deployed enclave always sets this.
     tls: Option<Arc<IndexerTls>>,
-    /// [`MAX_LOOKUP_AND_QUERY_CALLS`]: one permit per lookup or address query,
-    /// held through its indexer calls.
-    lookup_and_query_slots: tokio::sync::Semaphore,
+    /// [`MAX_LOOKUP_CALLS`]: one permit per lookup, held through its indexer
+    /// calls.
+    lookup_slots: tokio::sync::Semaphore,
     /// Each endpoint's tip from the last [`Self::tip_heights`] round, in
     /// configured order: `None` for one that did not answer. `None` as a whole
     /// before the first round.
@@ -388,19 +392,25 @@ impl ChainClient {
         Ok(Self {
             endpoints,
             tls: tls.map(Arc::new),
-            lookup_and_query_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_AND_QUERY_CALLS),
+            lookup_slots: tokio::sync::Semaphore::new(MAX_LOOKUP_CALLS),
             last_tips: std::sync::Mutex::new(None),
         })
     }
 
-    /// One of the [`MAX_LOOKUP_AND_QUERY_CALLS`] slots, waited for within
-    /// [`RPC_TIMEOUT`]. Each call it covers holds one receive slot on each
-    /// indexer it dials.
-    async fn lookup_or_query_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BoxError> {
-        tokio::time::timeout(RPC_TIMEOUT, self.lookup_and_query_slots.acquire())
+    /// One of the [`MAX_LOOKUP_CALLS`] slots, waited for within
+    /// [`RPC_TIMEOUT`]. A lookup makes one call to each indexer, so it uses at
+    /// most one receive slot there.
+    async fn lookup_slot(&self) -> Result<tokio::sync::SemaphorePermit<'_>, BoxError> {
+        tokio::time::timeout(RPC_TIMEOUT, self.lookup_slots.acquire())
             .await
-            .map_err(|_| -> BoxError { "no indexer slot came free for a lookup or query".into() })?
+            .map_err(|_| -> BoxError { "no indexer slot came free for a lookup".into() })?
             .map_err(|_| "the indexer slots are closed".into())
+    }
+
+    /// Set the tips that a [`Self::tip_heights`] round would record.
+    #[cfg(test)]
+    pub(crate) fn set_last_tips(&self, tips: Vec<Option<u32>>) {
+        *self.last_tips.lock().unwrap() = Some(tips);
     }
 
     /// Every endpoint's best-chain height, one per endpoint that answered. An
@@ -634,7 +644,7 @@ impl ChainClient {
 
     /// [`Self::get_transaction`] without its budget.
     async fn lookup_in_slot(&self, wire_hash: &[u8]) -> Result<TxLookup, BoxError> {
-        let _slot = self.lookup_or_query_slot().await?;
+        let _slot = self.lookup_slot().await?;
         let calls = self.endpoints.iter().map(|addr| {
             let filter = TxFilter {
                 block: None,
@@ -700,20 +710,18 @@ impl ChainClient {
     /// only if no endpoint answered.
     ///
     /// One endpoint at a time, unlike [`Self::get_transaction`]: wallets send
-    /// these queries on every sync, and each call holds one of the indexer's
-    /// receive slots, which the flush's publishes also use.
+    /// these queries on every sync, and a request can use one of the indexer's
+    /// receive slots while it arrives ([`INDEXER_RECEIVE_SLOTS`]), which the
+    /// flush's publishes also use.
+    ///
+    /// The server first polls this future once the query holds its slot, so
+    /// `accepted_tip` is read after that wait, in which the tip can go stale.
     pub async fn address_query(
         &self,
         query: &AddressQuery,
         accepted_tip: impl Fn() -> Option<u32>,
     ) -> Result<AddressAnswer, BoxError> {
-        if self.fresh_endpoints(accepted_tip()).is_empty() {
-            return Err("no indexer has a current tip".into());
-        }
         let tries = async {
-            let _slot = self.lookup_or_query_slot().await?;
-            // The tip can go stale during the wait for a slot, so the
-            // endpoints are chosen again once the slot is held.
             let fresh = self.fresh_endpoints(accepted_tip());
             if fresh.is_empty() {
                 return Err("no indexer has a current tip".into());
@@ -2177,35 +2185,6 @@ mod tests {
         assert!(err.to_string().contains("current tip"), "{err}");
     }
 
-    #[tokio::test]
-    async fn a_tip_gone_stale_during_the_slot_wait_fails_closed() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-
-        let chain = Arc::new(ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap());
-        *chain.last_tips.lock().unwrap() = Some(vec![Some(100)]);
-        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
-            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
-            .collect();
-        let stale = Arc::new(AtomicBool::new(false));
-        let query = AddressQuery::decode("GetTaddressBalance", &[])
-            .unwrap()
-            .unwrap();
-        let waiting = {
-            let chain = chain.clone();
-            let stale = stale.clone();
-            tokio::spawn(async move {
-                let tip = || (!stale.load(Ordering::SeqCst)).then_some(100);
-                chain.address_query(&query, tip).await
-            })
-        };
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        stale.store(true, Ordering::SeqCst);
-        drop(held);
-
-        let err = waiting.await.unwrap().unwrap_err();
-        assert!(err.to_string().contains("current tip"), "{err}");
-    }
-
     #[tokio::test(start_paused = true)]
     async fn a_lookup_whose_slot_comes_late_fails_inside_its_budget() {
         // An indexer that takes the connection and never answers.
@@ -2218,8 +2197,8 @@ mod tests {
             }
         });
         let chain = Arc::new(ChainClient::new(vec![addr], None).unwrap());
-        let held: Vec<_> = (0..MAX_LOOKUP_AND_QUERY_CALLS)
-            .map(|_| chain.lookup_and_query_slots.try_acquire().unwrap())
+        let held: Vec<_> = (0..MAX_LOOKUP_CALLS)
+            .map(|_| chain.lookup_slots.try_acquire().unwrap())
             .collect();
         let start = tokio::time::Instant::now();
         let lookup = {
@@ -2241,9 +2220,9 @@ mod tests {
     }
 
     #[test]
-    fn publishes_lookups_queries_and_the_sync_fit_the_receive_pool() {
+    fn publishes_lookups_and_the_sync_fit_the_receive_pool() {
         assert_eq!(
-            MAX_PUBLISHES_IN_FLIGHT + MAX_LOOKUP_AND_QUERY_CALLS + 1,
+            MAX_PUBLISHES_IN_FLIGHT + MAX_LOOKUP_CALLS + 1,
             INDEXER_RECEIVE_SLOTS
         );
     }
