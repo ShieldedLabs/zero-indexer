@@ -1,6 +1,6 @@
 # Shielded Labs security disclosure policy
 
-This document holds Shielded Labs' security disclosure terms. It is linked from each repository's `SECURITY.md` for the embargo and response terms, and lives in SL's zero-indexer repository.
+This document holds Shielded Labs' security disclosure terms. It is linked from each repository's `SECURITY.md` for the embargo, response, and bounty terms, and lives in SL's zero-indexer repository.
 
 ## Who this covers
 
@@ -35,6 +35,14 @@ SL aims to:
 - For a finding that affects more than one Zcash implementation, SL coordinates with every affected organization under its bilateral agreements before any public disclosure.
 - SL credits the reporter in the public advisory, unless the reporter asks to stay anonymous.
 - SL publishes advisories for the software it maintains first, then widens coverage to external targets.
+
+## Bounties
+
+Shielded Labs does not operate a bug bounty program. Submitting a vulnerability report does not entitle the reporter to compensation.
+
+At its sole discretion, Shielded Labs may consider a bounty for a critical vulnerability in a mission-critical system. This includes production software that the Zcash mainnet or its users rely on, such as full nodes and wallets.
+
+Shielded Labs determines the severity of each vulnerability during triage, whether the affected system is mission-critical, and whether to award a bounty and in what amount. Any payment is a one-time exception and does not establish a precedent for future reports.
 
 ## Sign-off
 
