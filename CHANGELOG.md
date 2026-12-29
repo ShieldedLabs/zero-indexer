@@ -24,11 +24,13 @@ changelog under `zero-indexer`.
   gets them. A wallet checks each TEX address it paid within about a day, and
   that check had tied the wallet to the TEX payment's first leg. The hub
   answers from its indexer at `POST /query/<method>`, behind
-  `ZIH_HTTP_SUBMIT`, with at most 8 queries in flight and 64 MiB of replies
-  waiting to be sent. A shim sends at most 4 at once and holds at most 64 MiB
+  `ZIH_HTTP_SUBMIT`, with at most 48 queries in flight and 64 MiB of replies
+  waiting to be sent. These queries have slots of their own, apart from the
+  transaction lookups. A shim sends at most 32 at once and holds at most 64 MiB
   of replies, apart from its request-body budget. A query past either limit
   waits for a slot, up to 5 s in the shim and 3 s in the hub, and is then
-  answered `UNAVAILABLE`. A Nym shim answers the six
+  answered `UNAVAILABLE`. At most 512 queries wait in the shim and 64 in the
+  hub, and one more is answered `UNAVAILABLE` at once. A Nym shim answers the six
   `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
   this release in front of an older hub answers the six `UNAVAILABLE`.
 - Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose
