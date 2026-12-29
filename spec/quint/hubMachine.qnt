@@ -20,7 +20,7 @@
 /// One named init per configuration (`initTimely`, ...) selects it, guarded by
 /// the assumptions that configuration is checked under.
 ///
-/// The audit record is five sets of payloads and one height. It is never
+/// The audit record is six sets of payloads and one height. It is never
 /// read by a step: only the properties read it.
 module hubMachine {
   import basicSpells.* from "./spells/basicSpells"
@@ -58,7 +58,7 @@ module hubMachine {
   /// The height the chain starts at. Height 0 is kept for "in the mempool".
   pure val GENESIS_HEIGHT = 1
 
-  /// Every height a tip report or a free-running clock may carry, in any
+  /// Every height a tip report may carry, in any
   /// configuration. Picks are drawn from this fixed range and filtered by the
   /// configuration, so no range has a bound that depends on the state.
   pure val CLOCK_HEIGHTS = 0.to(16)
@@ -137,9 +137,8 @@ module hubMachine {
 
   /// What every configuration meets: the startup budget; a schedule that
   /// moves; payloads told apart by their bytes and, where they parse, by their
-  /// txid, none built before the chain starts; a clock range wide enough
-  /// for a free-running clock one interval past the last block; and a
-  /// per-flush budget, if any, that fits a block.
+  /// txid, none built before the chain starts; a height range that holds the
+  /// last block; and a per-flush budget, if any, that fits a block.
   pure def standingAssumptions(c: HubConfig): bool = and {
     budgetFits(c),
     budgetFitsBlock(c),
@@ -147,7 +146,7 @@ module hubMachine {
     c.payloads.size() == c.payloads.map(payload => payload.id).size(),
     c.payloads.filter(payload => isSome(payload.txid)).size() == txidsOf(c.payloads).size(),
     c.payloads.forall(payload => payload.created >= GENESIS_HEIGHT),
-    CLOCK_HEIGHTS.contains(c.maxHeight + c.params.flushInterval),
+    CLOCK_HEIGHTS.contains(c.maxHeight),
   }
 
   /// The shipped relations, with the slack they give.
@@ -201,6 +200,9 @@ module hubMachine {
   var offered: Set[Payload]
   /// The payloads acknowledged as accepted that no node has judged since.
   var owed: Set[Payload]
+  /// The payloads that were queued at a moment this run of the hub went
+  /// stale. A payload stays here for the whole run of the process.
+  var heldStale: Set[Payload]
 
   action initWith(c: HubConfig): bool = all {
     cfg' = c,
@@ -214,6 +216,7 @@ module hubMachine {
     onTime' = Set(),
     offered' = Set(),
     owed' = Set(),
+    heldStale' = Set(),
   }
 
   // ------------------------------------------------------------------------
@@ -296,14 +299,6 @@ module hubMachine {
     tuples(Set(Accepted, AlreadyKnown, AlreadyMined, Rejected, Retryable), Set(true, false)).filter(((given, relayed)) =>
       broadcastResults(payload).contains(broadcastResult(payload, given, relayed)))
 
-  /// The heights a stale hub's free-running clock may read now: not behind
-  /// the chain, and at most one flush interval ahead of it. The
-  /// implementation relies on the first ("during a real stall blocks arrive
-  /// slower than this", `hub/src/batcher.rs:99-102`) and enforces
-  /// neither.
-  def freeRunEstimates: Set[Height] =
-    CLOCK_HEIGHTS.filter(estimate => height <= estimate and estimate <= height + cfg.params.flushInterval)
-
   /// What the hub's nullifier views may report for `payload` now.
   def revealedOn(payload: Payload): Set[bool] =
     match cfg.indexerRole {
@@ -320,10 +315,10 @@ module hubMachine {
   // ------------------------------------------------------------------------
 
   action chainKept = all { height' = height, onChain' = onChain, mined' = mined, polled' = polled }
-  action admissionsKept = all { seen' = seen, onTime' = onTime }
+  action admissionsKept = all { seen' = seen, onTime' = onTime, heldStale' = heldStale }
   /// The hub went down. `owed` is kept: an acknowledged payload lost with the
   /// process is K5.
-  action runForgotten = all { seen' = Set(), onTime' = Set(), offered' = Set() }
+  action runForgotten = all { seen' = Set(), onTime' = Set(), offered' = Set(), heldStale' = Set() }
   action memoryKept = all { admissionsKept, offered' = offered, owed' = owed }
 
   /// The hub takes `input` on its own schedule. A step that would change
@@ -367,21 +362,19 @@ module hubMachine {
     observeWith(tip)
   }
 
-  /// A hub that has seen no new high for the staleness window goes stale, or,
-  /// already stale, reads its free-running clock again.
-  action staleWith(estimate: Height): bool = all {
+  /// A hub that has seen no new high for the staleness window goes stale.
+  /// The record keeps each payload that it holds at that moment.
+  action stale = all {
     cfg.tip == TipMayLag or cfg.tip == TipMayRegressAndLag,
-    h.phase == Stale or silence >= cfg.staleWindow,
-    freeRunEstimates.contains(estimate),
-    hubTakes(StaleHInput(estimate)),
+    silence >= cfg.staleWindow,
+    hubTakes(StaleHInput),
+    heldStale' = heldStale.union(h.queued()),
+    seen' = seen,
+    onTime' = onTime,
+    offered' = offered,
+    owed' = owed,
     flightStart' = flightStart,
     chainKept,
-    memoryKept,
-  }
-
-  action stale = {
-    nondet estimate = oneOf(freeRunEstimates)
-    staleWith(estimate)
   }
 
   /// A submission of `payload` reaches the hub, which takes `result`. A
@@ -402,6 +395,7 @@ module hubMachine {
         else onTime,
       owed' = if (isAcceptedAck(result.out)) owed.union(Set(payload)) else owed,
       offered' = offered,
+      heldStale' = heldStale,
       flightStart' = flightStart,
       chainKept,
       cfg' = cfg,
@@ -418,17 +412,22 @@ module hubMachine {
 
   /// A flush begins: the hub's whole queue goes out at once. With nothing
   /// queued the epoch is recorded, or a draining hub stops, and no flight
-  /// starts.
-  action flushBegin =
-    val result = hub(h, FlushDueHInput)
+  /// starts. `input` is a due flush, or the deadline of the final flush.
+  action flushBeginWith(input: HubInput): bool =
+    val result = hub(h, input)
     all {
-      hubTakes(FlushDueHInput),
+      hubTakes(input),
       flightStart' = if (result.state.flush == Idle) 0 else height,
       if (result.state.phase == Stopped) runForgotten
       else all { admissionsKept, offered' = offered },
       owed' = owed,
       chainKept,
     }
+
+  action flushBegin = flushBeginWith(FlushDueHInput)
+
+  /// The final flush of a draining hub stops waiting for its holdoff.
+  action finalFlushAtDeadline = flushBeginWith(DrainDeadlineHInput)
 
   /// The indexer returns `given` on one entry of the batch, and the network
   /// has taken the transaction or has not. A verdict other than `Retryable`
@@ -512,8 +511,8 @@ module hubMachine {
   ///   controls is the answer.
   /// - `TipMayRegress`: a running hub is no further behind than the allowance.
   /// - `TipMayLag`: a hub that has gone the staleness window without a new
-  ///   high has become stale, and a stale hub's free-running clock has caught
-  ///   up with the current block.
+  ///   high has become stale. A stale hub holds its queue, and the chain
+  ///   goes on past it.
   /// - `TipMayRegressAndLag`: as `TipMayLag`, and a report may also be up to
   ///   the reorg allowance behind, so the two lags add.
   def mayAdvance: bool =
@@ -526,16 +525,8 @@ module hubMachine {
         match cfg.tip {
           | TipTimely => tracking implies polled
           | TipMayRegress => tracking implies lag <= cfg.params.reorgAllowance
-          | TipMayLag =>
-            and {
-              tracking implies silence < cfg.staleWindow,
-              h.phase == Stale implies h.cadenceHeight() >= height,
-            }
-          | TipMayRegressAndLag =>
-            and {
-              tracking implies silence < cfg.staleWindow,
-              h.phase == Stale implies h.cadenceHeight() >= height,
-            }
+          | TipMayLag => (tracking and not(h.stale)) implies silence < cfg.staleWindow
+          | TipMayRegressAndLag => (tracking and not(h.stale)) implies silence < cfg.staleWindow
         },
     }
 
@@ -588,6 +579,12 @@ module hubMachine {
 
   /// One step of the hub and its environment.
   action step = any {
+    observe, stale, submit, flushBegin, finalFlushAtDeadline, verdict, flushEnd, advance,
+    drain, crash, restart,
+  }
+
+  /// `step` with a final flush that always waits for its holdoff.
+  action patientStep = any {
     observe, stale, submit, flushBegin, verdict, flushEnd, advance,
     drain, crash, restart,
   }
@@ -598,7 +595,7 @@ module hubMachine {
 
   /// No crash: the hub may still be shut down and started again.
   action noCrashStep = any {
-    observe, stale, submit, flushBegin, verdict, flushEnd, advance,
+    observe, stale, submit, flushBegin, finalFlushAtDeadline, verdict, flushEnd, advance,
     drain, restart,
   }
 
@@ -649,18 +646,30 @@ module hubMachine {
     h.inFlight().forall(payload =>
       isConformingAndOnTime(payload) and isFirstOffer(payload) implies marginLeft(payload, flightStart))
 
-  /// G8. Every entry the hub has admitted, and not requeued, survives the
-  /// first flush the cadence has not spent, with the mining margin to spare:
-  /// admission's "provably survives". A requeued entry is judged at the
-  /// observed tip on purpose, so it is not covered.
+  /// G6b'. G6b for a payload that this hub held through no stale period.
+  val conformingFirstOfferUnlessHeldStale =
+    h.inFlight().forall(payload =>
+      isConformingAndOnTime(payload) and isFirstOffer(payload) and not(heldStale.contains(payload))
+        implies marginLeft(payload, flightStart))
+
+  /// The recorded epoch is at or below the epoch of the best height.
+  val spentAtMostBest =
+    match h.lastEpoch {
+      | Some(epoch) => epoch <= h.bestEpoch()
+      | None => true
+    }
+
+  /// G8. Every entry the hub holds in its queue survives the first flush the
+  /// cadence has not spent, with the mining margin to spare: admission's
+  /// "provably survives". Requeue judges at `best`, the scheduler's height,
+  /// so a requeued entry is covered too.
   val admissionMatchesCadence =
     match h.lastEpoch {
       | Some(epoch) =>
         h.queued().forall(payload =>
-          h.queue.get(payload) == 0 implies
-            survivesFlushAt(payload.expiry,
-              h.nextFlushAt(epoch * cfg.params.flushInterval, h.admissionHoldFrom()),
-              cfg.params.miningMargin))
+          survivesFlushAt(payload.expiry,
+            h.nextFlushAt(epoch * cfg.params.flushInterval, h.admissionHoldFrom()),
+            cfg.params.miningMargin))
       | None => true
     }
 
@@ -690,11 +699,19 @@ module hubMachine {
   // Known gaps: invariants that do not hold
   // ------------------------------------------------------------------------
 
-  /// K6. G6b without its restriction to the first offer. This does not hold
-  /// once a hub is stale: requeue judges an entry at the observed tip, which
-  /// has stopped, while the flush schedule runs on.
+  /// K6. G6b without its restriction to the first offer. It holds under a
+  /// timely tip. Under a tip that lags, see the next predicate.
   val conformingEveryOfferBeforeExpiry =
     h.inFlight().forall(payload => isConformingAndOnTime(payload) implies marginLeft(payload, flightStart))
+
+  /// K6 with the stale hold set apart: every offer, first or later. A stale
+  /// hub flushes nothing, and requeue reads the scheduler's height. This is
+  /// still violated: a requeue keeps zero slack for tip lag, so a silence
+  /// before the next flush makes the later offer late.
+  val conformingEveryOfferUnlessHeldStale =
+    h.inFlight().forall(payload =>
+      isConformingAndOnTime(payload) and not(heldStale.contains(payload))
+        implies marginLeft(payload, flightStart))
 
   /// K5. A payload the hub has acknowledged is accounted for: the hub still
   /// holds it, queued or in flight; or the chain has it; or a node has judged
@@ -722,6 +739,13 @@ module hubMachine {
     h.inFlight().exists(payload =>
       isSome(payload.expiry) and isConformingAndOnTime(payload) and isFirstOffer(payload))
 
+  /// The antecedent of G6b': the same, for a payload that this hub held
+  /// through no stale period.
+  val wFirstOfferNotHeldStale =
+    h.inFlight().exists(payload =>
+      isSome(payload.expiry) and isConformingAndOnTime(payload) and isFirstOffer(payload)
+        and not(heldStale.contains(payload)))
+
   /// A flight has been answered or has ended.
   val wOffered = offered != Set()
   /// An entry nothing judged is back in the queue.
@@ -733,13 +757,13 @@ module hubMachine {
   val wBlockInFlight = flightStart > 0 and height > flightStart
   val wStopped = h.phase == Stopped
   val wStale = h.phase == Stale
-  /// A timely payload is queued while the cadence clock is in an epoch before
+  /// A timely payload is queued while the observed tip is in an epoch before
   /// the one the hub last recorded: the tip went back across a boundary the
   /// hub has already acted on.
   val wTimelyQueuedBehindEpoch =
     h.queued().exists(payload => onTime.contains(payload)) and
       match h.lastEpoch {
-        | Some(epoch) => h.cadenceEpoch() < epoch
+        | Some(epoch) => h.observedTip() / cfg.params.flushInterval < epoch
         | None => false
       }
   /// A block has included a payload.
@@ -758,12 +782,12 @@ module hubMachine {
   val wDeferred =
     val supported = onChain.filter(payload => conforming(payload, cfg.params.minWalletExpiry))
     supported.intersect(mined) != Set() and supported.exclude(mined) != Set()
-  /// The hub is idle after a relay that ended with its tip as far behind as
+  /// The hub is idle after a relay that ended with its best height as far behind as
   /// the holdoff allows for: the reorg allowance plus a flight's blocks.
   val wLaggedRelay = and {
     h.flush == Idle,
     onChain.exclude(mined) != Set(),
-    h.tip == Some(h.holdFrom),
+    h.best == h.holdFrom,
     height - h.holdFrom == cfg.params.reorgAllowance + cfg.maxFlightBlocks,
   }
   /// An entry admitted and not requeued, with an expiry, is queued while the
@@ -776,6 +800,21 @@ module hubMachine {
           h.queued().exists(payload => h.queue.get(payload) == 0 and isSome(payload.expiry))
       | None => false
     }
+  /// A payload was queued at a moment the hub went stale.
+  val wHeldStale = heldStale != Set()
+  /// A draining hub is stale, and the chain is past the staleness window.
+  val wStaleDraining =
+    h.phase == Draining and h.stale and silence > cfg.staleWindow
+  /// A final flight began with the holdoff still open.
+  val wFinalAtDeadline =
+    match h.flush {
+      | Broadcasting(flush) => flush.final and h.hasBudget() and h.best < h.holdUntil()
+      | Idle => false
+    }
+  /// The same, for a stale hub after a long silence: the case the deadline
+  /// exists for.
+  val wFinalAtDeadlineAfterSilence =
+    wFinalAtDeadline and h.stale and silence > cfg.staleWindow
 
   // ------------------------------------------------------------------------
   // Configurations
@@ -853,8 +892,8 @@ module hubMachine {
     payloads: Set(orchard("early", 2, 10, 2), orchard("late", 4, 12, 2)),
   }
 
-  // Both lags at once, on the slack that covers each alone. The hub can
-  // flush their sum late (K11).
+  // Both lags at once, on the slack that covers each alone. A stale hub
+  // holds its queue, so G6b' holds here: K11 is closed.
   pure val flakyStaleLagWithSlack: HubConfig = { ...staleLagWithSlack, tip: TipMayRegressAndLag }
 
   // A Byzantine indexer, on the schedule of `timely` at the expiry floor of 7
@@ -884,6 +923,10 @@ module hubMachine {
     params: { ...flakyTip.params, blockBudget: Some(2) },
   }
 
+  // The budget and the holdoff under a tip that can go silent: the case the
+  // shutdown deadline exists for.
+  pure val staleLagBudget: HubConfig = { ...flakyTipBudget, tip: TipMayRegressAndLag }
+
   // One named init per configuration. A configuration built to show what a
   // relation buys asserts that the relation is false of it, so that its known
   // gap stays pinned on the missing relation.
@@ -899,6 +942,7 @@ module hubMachine {
   action initByzIndexer = all { assumptionsBeforeNu7(byzIndexer), initWith(byzIndexer) }
   action initUnknownUpgrade = all { shippedAssumptions(unknownUpgrade), initWith(unknownUpgrade) }
   action initFlakyTipBudget = all { shippedAssumptions(flakyTipBudget), initWith(flakyTipBudget) }
+  action initStaleLagBudget = all { shippedAssumptions(staleLagBudget), initWith(staleLagBudget) }
   action initStaleLagWithSlack = all {
     standingAssumptions(staleLagWithSlack),
     reorgSlackFits(staleLagWithSlack),

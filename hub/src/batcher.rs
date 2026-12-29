@@ -2,9 +2,9 @@
 //!
 //! The queue holds; this drives. A flush happens at the first multiple of
 //! `flush_interval` blocks after the holdoff ends, and at no other time. The
-//! holdoff is `REORG_ALLOWANCE + MINING_MARGIN` blocks from the tip of the last
-//! relay, or from the tip that made the hub ready. It gives a batch time to be
-//! mined before the next one competes for the same block space. There is
+//! holdoff is `REORG_ALLOWANCE + MINING_MARGIN` blocks from the best height at
+//! the last relay, or at the time the hub became ready. It gives a batch time
+//! to be mined before the next one competes for the same block space. There is
 //! deliberately **no** other trigger: not a queue depth, not an approaching
 //! expiry, not an operator command.
 //!
@@ -27,22 +27,26 @@
 //! drops any answer outside the band a compiled anchor and the clock allow, and
 //! any new high faster than the chain can climb over every window it remembers
 //! ([`crate::tip_guard`]). Liveness counts only new highs, so an oscillating tip
-//! goes stale and the cadence free-runs. Staleness is a wall-clock fact (no
-//! node has advanced for [`TIP_STALE_AFTER`]), not an absence of answers, and
-//! it stops *admission* rather than causing a flush. The threshold is 12 blocks
-//! at the target, 5 minutes since NU7: arrivals are Poisson, so 3 blocks would
-//! fire about 170 times a day and 12 about once in 47 days. A stall holds the
-//! cadence back that long, so it has to stay inside a flush interval.
+//! goes stale. Staleness is a wall-clock fact (no node has advanced for
+//! [`TIP_STALE_AFTER`]), not an absence of answers. It stops *admission*, and
+//! it causes no flush: the schedule runs on the best height, so a stale hub
+//! holds its queue until a new high. The threshold is 12 blocks at the target,
+//! 5 minutes since NU7: arrivals are Poisson, so 3 blocks would fire about 170
+//! times a day and 12 about once in 47 days.
 //!
 //! **What is left inside the bounds.** One operator answering for every
-//! endpoint can still (a) shift flush timing within the plausible rate, about
-//! twice the flush rate in a burst and 9% faster over a day; (b) hold a steady
-//! lead of about 16 blocks, which refuses tight expiries for as long as it is
-//! held, and which moves the branch drop of requeue earlier by the size of the
-//! lead, when a flush in the intervals before an upgrade comes back unjudged;
-//! (c) hold the tip still, or keep it jumping through the warm-up, which closes
-//! admission; (d) drip low answers slowly enough to keep liveness while the
-//! chain runs ahead, which can expire what is queued; and (e) pick any in-band
+//! endpoint can still (a) shift flush timing within the plausible rate, 9%
+//! faster over a day. In a burst, a flush late in its epoch puts the next one at
+//! the end of the hold: 3 to 6 minutes later in tests, or one poll later when
+//! the first flush was empty. The second batch is then small; (b) hold a lead,
+//! about 16 blocks steadily and about 50 at the end of a burst in tests, which
+//! refuses tight expiries for as long as it is held, and which moves the branch
+//! drop of requeue earlier by the size of the lead, when a flush in the
+//! intervals before an upgrade comes back unjudged;
+//! (c) hold the tip still, which closes admission and holds the queue, so what
+//! is queued can expire, or keep the tip jumping through the warm-up, which
+//! closes admission; (d) drip low answers slowly enough to keep liveness while
+//! the chain runs ahead, which can expire what is queued; and (e) pick any in-band
 //! height at boot, which sticks until the chain catches up. Indexers from
 //! several operators close (c) and (d), because the MAX follows the honest
 //! ones. (a), (b) and (e) need only the highest answer, so closing them takes a
@@ -100,11 +104,16 @@ const TIP_STALE_BLOCKS: u32 = 12;
 /// so the widening uses `as`.
 const TIP_STALE_AFTER: Duration = Duration::from_secs(TIP_STALE_BLOCKS as u64 * NOMINAL_BLOCK_SECS);
 
-/// Nominal block interval, used only to free-run the cadence while the tip is
-/// stale. During a real stall blocks arrive slower than this, so the free-running
-/// clock runs ahead of the true height, which publishes EARLIER relative to true
-/// expiry. That is the safe direction to err.
+/// Nominal block interval. It sets [`TIP_STALE_AFTER`].
 const NOMINAL_BLOCK_SECS: u64 = crate::tip_guard::TARGET_BLOCK_SECS;
+
+/// The longest holdoff that the final flush waits for, from the start of the
+/// hold. The hold is 22 blocks, with a mean of 550 s at the 25 s target. On a
+/// healthy chain about 0.5% of holds are longer than this. A tip that was
+/// still for this time before the shutdown adds no wait. The last tip query
+/// can add one RPC timeout. The SIGTERM grace period of the enclave is
+/// unknown (#42), so this is one constant.
+const FINAL_HOLD_LIMIT: Duration = Duration::from_secs(900);
 
 /// How often the tip is polled.
 pub(crate) const POLL_INTERVAL: Duration = Duration::from_secs(30);
@@ -256,11 +265,6 @@ struct TipState {
     /// the front, then every one from the last [`RATE_HISTORY`]. Each starts a
     /// window the next new high must be plausible over.
     history: VecDeque<(Instant, u32)>,
-    /// The boundary height of the flush epoch the cadence last recorded, by
-    /// adopting it at startup or by flushing for it. `None` until the first;
-    /// height 0 is the real boundary of epoch 0. The flush at that boundary is
-    /// spent, whatever the observed height says now.
-    last_flush_boundary: Option<u32>,
 }
 
 impl TipState {
@@ -301,7 +305,6 @@ impl TipTracker {
                 observed: false,
                 warm_until: None,
                 history: VecDeque::new(),
-                last_flush_boundary: None,
             }),
             queue: OnceLock::new(),
         }
@@ -484,54 +487,26 @@ impl TipTracker {
         (!state.is_stale()).then_some(state.height)
     }
 
-    /// The last observed height, without extrapolation. Admission reads it
-    /// through [`TipTracker::admission_tip`].
+    /// The last observed height. It follows a dip inside the reorg allowance.
+    /// Admission reads it through [`TipTracker::admission_tip`].
     pub fn observed_height(&self) -> u32 {
         self.read().height
     }
 
-    /// The boundary the cadence last recorded, `None` before the first. This is
-    /// the cadence loop's only memory of what it has acted on.
-    fn last_flush_boundary(&self) -> Option<u32> {
-        self.read().last_flush_boundary
-    }
-
-    /// Record the boundary of the epoch the cadence has just adopted or is
-    /// about to flush for. Only the cadence loop calls this. The record never
-    /// goes down: a spent flush stays spent, whatever a caller passes.
-    pub(crate) fn record_flush_boundary(&self, boundary: u32) {
-        let mut state = self.write();
-        state.last_flush_boundary = Some(match state.last_flush_boundary {
-            None => boundary,
-            Some(recorded) => recorded.max(boundary),
-        });
-    }
-
-    /// The height the cadence runs on: the observed height, or, while the tip is
-    /// stale, a free-running estimate from the last known good height.
-    fn cadence_height(&self) -> u32 {
-        let state = self.read();
-        if !state.observed {
-            return 0;
-        }
-        let elapsed = state.last_advance.elapsed();
-        if elapsed <= TIP_STALE_AFTER {
-            return state.height;
-        }
-        // From `best`, the height `last_advance` timed, so the estimate and its
-        // clock start at the same block.
-        let estimated_blocks = (elapsed.as_secs() / NOMINAL_BLOCK_SECS) as u32;
-        state.best.saturating_add(estimated_blocks)
+    /// The highest height adopted, 0 before the first. It only rises. The
+    /// schedule and requeue run on it.
+    pub fn best_height(&self) -> u32 {
+        self.read().best
     }
 }
 
 /// Run the flush cadence until `shutdown` resolves.
 ///
-/// Polls the tip, and whenever the height crosses into a new flush epoch
-/// (`height / flush_interval`) after the holdoff ends, publishes everything
+/// Polls the tip, and whenever the best height crosses into a new flush epoch
+/// (`best / flush_interval`) after the holdoff ends, publishes everything
 /// the queue holds. On shutdown, finishes any flush in progress, waits for the
-/// holdoff if the queue holds anything, drops what can no longer be mined, and
-/// flushes once more.
+/// holdoff if the queue holds anything, until [`FINAL_HOLD_LIMIT`] at the
+/// latest, drops what can no longer be mined, and flushes once more.
 ///
 /// The caller binds `tip` to `queue` and sets the queue's schedule from
 /// `params` before the first `tip.observe` and before this starts. Otherwise
@@ -585,29 +560,23 @@ async fn run_with_poll_interval(
         report_confirmations(&queue, tip.observed_height());
 
         if tip.is_ready() {
-            // The boundary of the epoch the cadence height is in. Rounding a
+            // The boundary of the epoch the best height is in. Rounding a
             // height down, so it cannot overflow.
             let interval = params.flush_interval.max(1);
-            let boundary = tip.cadence_height() / interval * interval;
-            match tip.last_flush_boundary() {
+            let best = tip.best_height();
+            let boundary = best / interval * interval;
+            // The queue holds the one record of the spent epoch.
+            match queue.spent_boundary() {
                 // First observation: adopt the current epoch without
                 // flushing, so a restart does not publish a partial batch
                 // off-cadence.
-                None => {
-                    // On the queue before the tip, so an admit already past
-                    // its snapshot sees the spent epoch under the queue lock.
-                    queue.note_boundary(boundary);
-                    tip.record_flush_boundary(boundary);
-                }
-                // The holdoff waits on the cadence clock, as the spec's
-                // `isFlushDue` does, so it runs ahead while the tip is stale.
-                // A held boundary is not recorded: the first poll past the
-                // hold flushes.
-                Some(previous) if boundary > previous && hold_over(&queue, &tip, params) => {
-                    // Recorded before the flush. The order does not matter
-                    // while only this loop observes the tip, since the tip
-                    // cannot change during the flush; it would if that moved.
-                    tip.record_flush_boundary(boundary);
+                None => queue.note_boundary(boundary),
+                // The holdoff waits on the best height, as the spec's
+                // `isFlushDue` does. A stale tip keeps the best height, so a
+                // stale hub starts no flush. A held boundary stays unspent:
+                // the first poll past the hold flushes.
+                Some(previous) if boundary > previous && hold_over(&queue, best, params) => {
+                    // The flush spends the boundary under the drain lock.
                     flush(&queue, &chain, &tip, params).await;
                 }
                 _ => {}
@@ -619,15 +588,26 @@ async fn run_with_poll_interval(
 
     tracing::info!("cadence shutting down; publishing what is held rather than dropping it");
     if !queue.is_empty() {
-        match queue.hold_from() {
-            // The same cadence clock as the scheduled arm.
-            Some(from) => {
+        match queue.hold_from().zip(queue.hold_started()) {
+            // The best height, as in the scheduled arm.
+            Some((from, started)) => {
                 let target = params.hold_until(from);
-                if tip.cadence_height() < target {
+                let deadline = tokio::time::Instant::from_std(started + FINAL_HOLD_LIMIT);
+                if tip.best_height() < target {
                     tracing::info!(target, "final flush waits for the holdoff");
                 }
-                while tip.cadence_height() < target {
-                    tokio::time::sleep(poll_interval).await;
+                while tip.best_height() < target {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        tracing::warn!(
+                            target,
+                            "final flush stops waiting for the holdoff: deadline"
+                        );
+                        break;
+                    }
+                    tokio::time::sleep_until((now + poll_interval).min(deadline)).await;
+                    // The poll after the last sleep can show that the hold
+                    // ended.
                     poll_tip(&chain, &tip).await;
                 }
             }
@@ -635,7 +615,7 @@ async fn run_with_poll_interval(
                 "final flush has no holdoff to wait for: the tip never became ready for this queue"
             ),
         }
-        let dropped_expiring = queue.drop_expiring(tip.cadence_height(), params.mining_margin);
+        let dropped_expiring = queue.drop_expiring(tip.best_height(), params.mining_margin);
         if dropped_expiring > 0 {
             tracing::error!(
                 dropped_expiring,
@@ -713,12 +693,12 @@ async fn poll_tip(chain: &ChainClient, tip: &TipTracker) {
     }
 }
 
-/// Whether the holdoff has ended on the cadence clock. No hold yet means the
+/// Whether the holdoff has ended at the best height. No hold yet means the
 /// tip never became ready for this queue, and nothing flushes.
-fn hold_over(queue: &Queue, tip: &TipTracker, params: BatchParams) -> bool {
+fn hold_over(queue: &Queue, best: u32, params: BatchParams) -> bool {
     queue
         .hold_from()
-        .is_some_and(|from| tip.cadence_height() >= params.hold_until(from))
+        .is_some_and(|from| best >= params.hold_until(from))
 }
 
 /// Publish everything held, all at once, in an unpredictable order.
@@ -738,13 +718,15 @@ pub async fn flush(
     tip: &Arc<TipTracker>,
     params: BatchParams,
 ) -> usize {
-    // The holdoff starts at the tip read before the relay. Nothing observes
-    // the tip during a flush, so blocks mined in flight are not counted.
-    // It starts before any verdict: a relay can land while its answer is lost.
-    let hold_at = tip.observed_height();
-    // The boundary the cadence just recorded. Spent here, under the drain
-    // lock, including when the batch is empty.
-    let (batch, flight) = queue.begin_flight(hold_at, tip.last_flush_boundary());
+    // The schedule height. The holdoff starts here, and requeue judges here.
+    // Nothing observes the tip during a flush, so blocks mined in flight are
+    // not counted. The hold starts before any verdict: a relay can land while
+    // its answer is lost.
+    let best = tip.best_height();
+    // The boundary of the best height. Spent here, under the drain lock,
+    // including when the batch is empty.
+    let interval = params.flush_interval.max(1);
+    let (batch, flight) = queue.begin_flight(best, Some(best / interval * interval));
     let size = batch.len();
 
     if size == 0 {
@@ -819,7 +801,7 @@ pub async fn flush(
             None => unplaced.push(entry),
         }
     }
-    queue.watch(hold_at, watched);
+    queue.watch(marked_at, watched);
     queue.burn(&judged);
     queue.burn_anchor(&anchor_burns);
     // Before requeue: a resend already resident makes requeue drop the
@@ -838,23 +820,13 @@ pub async fn flush(
     // unanimous Anchor is put back. A later one burns when the tip is fresh
     // and the observed height is above the mark.
     //
-    // The observed height alone. The spent boundary is the floor of admission.
-    // On a stale hub that boundary follows the free-running estimate, which
-    // runs ahead of a stalled chain. Judging a new arrival on that clock only
-    // refuses it, and the wallet can rebuild; judging an acknowledged entry on
-    // it would drop one that may still be mined. Read the height again:
-    // publishing can take the whole call budget, and expiry is judged on the
-    // height after it.
-    let height = tip.observed_height();
+    // Requeue judges at the best height, the height the scheduler runs on.
+    // The flush spent the boundary of that height, so requeue and the
+    // scheduler agree on the next flush.
     // Counted before requeue, which can drop some of them.
     let unplaced_count = unplaced.len();
-    let requeued = flight.requeue(
-        unplaced,
-        height,
-        params.flush_interval,
-        params.mining_margin,
-    );
-    let anchored = flight.requeue(anchors, height, params.flush_interval, params.mining_margin);
+    let requeued = flight.requeue(unplaced, best, params.flush_interval, params.mining_margin);
+    let anchored = flight.requeue(anchors, best, params.flush_interval, params.mining_margin);
     // The flight ends here. Every returning entry is resident again.
     drop(flight);
 
@@ -1110,10 +1082,10 @@ mod tests {
     }
 
     #[test]
-    fn an_oscillating_tip_goes_stale_and_the_cadence_free_runs() {
+    fn an_oscillating_tip_goes_stale_and_the_best_height_stays() {
         // The sequence the fix above names: the climb back to a height already
         // seen must not count as progress either, or the oscillation still looks
-        // live and the cadence never flushes.
+        // live.
         let tip = TipTracker::new(TipGuard::Unguarded);
         tip.observe(&[1000]);
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
@@ -1121,29 +1093,26 @@ mod tests {
             tip.observe(&[height]);
             assert!(tip.is_stale(), "re-reaching {height} counted as progress");
         }
-        assert!(
-            tip.cadence_height() > 1000,
-            "the stale cadence must free-run past the oscillation"
+        assert_eq!(
+            tip.best_height(),
+            1000,
+            "the schedule height moved with no new high"
         );
     }
 
     #[test]
-    fn a_stalled_tip_holds_the_cadence_back_by_at_most_twelve_blocks() {
-        // A stall freezes the cadence until the tip goes stale, and every block
-        // mined meanwhile comes out of a queued expiry. The stale window is 12
-        // blocks (5 minutes at 25 s), well inside the 60-block flush interval.
+    fn a_stalled_tip_goes_stale_after_twelve_blocks_and_the_best_height_stays() {
+        // The stale window is 12 blocks (5 minutes at 25 s). A stall holds the
+        // schedule at the best height, before and after the hub goes stale.
         let tip = TipTracker::new(TipGuard::Unguarded);
         tip.observe(&[1000]);
         tip.age_last_advance_for_test(Duration::from_secs(11 * NOMINAL_BLOCK_SECS));
         assert!(!tip.is_stale(), "an 11-block gap is not a stall");
-        assert_eq!(tip.cadence_height(), 1000);
+        assert_eq!(tip.best_height(), 1000);
 
         tip.age_last_advance_for_test(Duration::from_secs(2 * NOMINAL_BLOCK_SECS));
         assert!(tip.is_stale(), "a 13-block gap is a stall");
-        assert!(
-            tip.cadence_height() > 1000,
-            "the cadence still stood at 1000 after 13 blocks"
-        );
+        assert_eq!(tip.best_height(), 1000);
     }
 
     #[test]
@@ -1378,10 +1347,12 @@ mod tests {
     }
 
     #[test]
-    fn the_cadence_height_equals_the_observed_height_while_fresh() {
+    fn the_best_height_stays_through_a_dip() {
         let tip = TipTracker::new(TipGuard::Unguarded);
         tip.observe(&[1000]);
-        assert_eq!(tip.cadence_height(), 1000);
+        tip.observe(&[995]);
+        assert_eq!(tip.best_height(), 1000);
+        assert_eq!(tip.admission_tip(), Some(995));
     }
 
     #[test]
@@ -1390,14 +1361,6 @@ mod tests {
         assert_eq!(tip.admission_tip(), None, "no tip observed yet");
         tip.observe(&[995]);
         assert_eq!(tip.admission_tip(), Some(995));
-        tip.record_flush_boundary(1000);
-        assert_eq!(tip.admission_tip(), Some(995));
-        tip.record_flush_boundary(980);
-        assert_eq!(
-            tip.last_flush_boundary(),
-            Some(1000),
-            "a spent flush stays spent"
-        );
         tip.observe(&[1003]);
         assert_eq!(tip.admission_tip(), Some(1003));
         tip.age_last_advance_for_test(TIP_STALE_AFTER + Duration::from_secs(1));
@@ -2315,7 +2278,7 @@ mod tests {
             },
             Duration::from_millis(10),
         ));
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
         mock.height.store(u64::from(TIP - 1), Ordering::SeqCst);
         wait_until("the regression", || tip.observed_height() == TIP - 1).await;
 
@@ -2367,68 +2330,36 @@ mod tests {
         let _ = cadence.await;
     }
 
-    /// The tip stops at 1015 with an entry expiring at 1049 held. The hub goes
-    /// stale, its clock free-runs into the epoch at 1020, past the end of the
-    /// holdoff at 1037, and the loop flushes; the indexer cannot be reached.
-    /// That epoch is spent for admission, but not for an entry already
-    /// acknowledged:
+    /// K9. The tip stops at 1015 with an entry held. The hub goes stale. The
+    /// best height stays at 1015, so the loop starts zero flushes and the
+    /// spent boundary stays at 960.
     ///
-    /// - the requeue inside that flush judges at the observed 1015, so the
-    ///   entry is held and offered again, not dropped on the estimate's clock.
-    ///   With the holdoff from 1015 that is max(1020, 1037) + 12 = 1049;
-    /// - when the tip returns at 1018, the hub refuses an expiry of 1054. From
-    ///   1018 alone the next flush is 1037, which 1054 survives. The next flush
-    ///   is 1080.
-    ///
-    /// The tip then moves to 1037, the one height that ends the shutdown wait
-    /// and keeps 1049 through the final drop.
+    /// - When the tip returns at 1018, the hub accepts an expiry of 1049. The
+    ///   boundary at 1020 is unspent, the hold from 1015 ends at 1037, and
+    ///   1049 is 1037 + 12.
+    /// - At 1037 the flush offers both entries.
     #[tokio::test]
-    async fn a_free_running_flush_spends_its_epoch_for_admission_not_for_requeue() {
-        let mock = spawn_mock_indexer(vec![Answer::Status("14")], Duration::ZERO).await;
+    async fn a_stale_tip_spends_no_epoch() {
+        let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
         mock.height.store(u64::from(TIP - 5), Ordering::SeqCst);
         let queue = Arc::new(Queue::new());
-        queue.hold_unscreened(crate::queue::Entry {
-            key: crate::queue::payload_hash(&junk(7)),
-            txid: None,
-            expiry: Some(TIP - 5 + REORG_ALLOWANCE + 2 * MARGIN),
-            tx_bytes: zeroize::Zeroizing::new(junk(7)),
-            attempts: 0,
-            received_height: TIP - 5,
-            lane: Lane::Unverified,
-            bundle_keys: Vec::new(),
-            nullifiers: Vec::new(),
-            ironwood_nullifiers: 0..0,
-            transparent_outputs: 0,
-            has_child: false,
-            spends: Vec::new(),
-            shielded_cost: 0,
-            branch: None,
-        });
+        queue.hold_unscreened(unscreened(7, TIP - 5, None, None));
 
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
-        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-        tip.bind(queue.clone());
-        let cadence = tokio::spawn(run_with_poll_interval(
-            queue.clone(),
-            client(mock.addr),
-            tip.clone(),
-            BatchParams::default(),
-            async move {
-                let _ = stopped.await;
-            },
-            Duration::from_millis(10),
-        ));
-        wait_until("the adoption", || {
-            tip.last_flush_boundary() == Some(TIP - N)
-        })
-        .await;
+        let (stop, cadence) = start_cadence(&queue, &mock, &tip);
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP - N)).await;
         tip.age_last_advance_for_test(
             TIP_STALE_AFTER + Duration::from_secs(14 * NOMINAL_BLOCK_SECS),
         );
-        wait_until("the free-running flush to offer the entry", || {
-            !mock.sent.lock().unwrap().is_empty()
-        })
-        .await;
+        // Thirty polls of the stale tip.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(tip.is_stale());
+        assert!(mock.sent.lock().unwrap().is_empty(), "a stale hub flushed");
+        assert_eq!(
+            queue.spent_boundary(),
+            Some(TIP - N),
+            "a stale hub spent an epoch"
+        );
 
         mock.height.store(u64::from(TIP - 2), Ordering::SeqCst);
         wait_until("the tip to return", || tip.observed_height() == TIP - 2).await;
@@ -2438,28 +2369,51 @@ mod tests {
             BatchParams::default(),
             client(mock.addr),
         );
+        let hold_until = TIP - 5 + REORG_ALLOWANCE + MARGIN;
         assert!(
-            matches!(
-                hub.admit(&fixture_expiring_at(TIP + REORG_ALLOWANCE + 2 * MARGIN))
-                    .await,
-                Err(crate::queue::Refusal::ExpiryTooTight)
-            ),
-            "the hub accepted an expiry counting on a flush in the spent epoch at {TIP}"
+            hub.admit(&fixture_expiring_at(hold_until + MARGIN))
+                .await
+                .is_ok(),
+            "the hub refused an expiry that survives the unspent flush at {hold_until}"
         );
 
-        // The shutdown flush offers whatever the free-running flush held.
-        let hold_until = TIP - 5 + REORG_ALLOWANCE + MARGIN;
         mock.height.store(u64::from(hold_until), Ordering::SeqCst);
-        wait_until("the end of the holdoff", || {
-            tip.observed_height() == hold_until
+        wait_until("the flush at the end of the holdoff", || {
+            mock.sent.lock().unwrap().len() == 2
         })
         .await;
         let _ = stop.send(());
         let _ = cadence.await;
+        assert!(queue.is_empty());
+    }
+
+    /// A contract test of `flush`. The tip dips from 1085 to 1078, and the
+    /// indexer cannot be reached. Requeue judges at the best height, 1085: the
+    /// boundary at 1080 is spent, the next flush is at 1140, and an expiry of
+    /// 1120 is below 1140 + 12. Judged at the observed 1078, the entry would
+    /// stay: the hold ends at 1100, and 1120 is above 1100 + 12. A second entry
+    /// with an expiry of 1152, which is 1140 + 12, stays.
+    ///
+    /// The cadence reaches a dip at flush time only in the final flush. The
+    /// queue here is in the running state, because a draining queue judges at
+    /// the end of the hold alone.
+    #[tokio::test]
+    async fn a_requeue_judges_expiry_at_the_schedulers_next_flush() {
+        let mock = spawn_mock_indexer(vec![Answer::Status("14")], Duration::ZERO).await;
+        let queue = Arc::new(Queue::new());
+        queue.hold_unscreened(unscreened(1, 1078, Some(1120), None));
+        queue.hold_unscreened(unscreened(2, 1078, Some(1152), None));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        tip.observe(&[1085]);
+        tip.observe(&[1078]);
+        assert_eq!(tip.observed_height(), 1078);
+
+        let _ = flush(&queue, &client(mock.addr), &tip, BatchParams::default()).await;
+        assert_eq!(mock.sent.lock().unwrap().len(), 2, "each entry was offered");
         assert_eq!(
-            mock.sent.lock().unwrap().len(),
-            2,
-            "the entry was dropped by the flush at {TIP} instead of held"
+            queue.len(),
+            1,
+            "requeue keeps the entry that survives the flush at 1140, and that entry alone"
         );
     }
 
@@ -2572,7 +2526,7 @@ mod tests {
         let queue = queue_holding(&[junk(1)]);
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         // The second height only shows that the poll which saw 1080 has ended.
         for height in [1080, 1081] {
@@ -2605,7 +2559,7 @@ mod tests {
         let queue = queue_holding(&[junk(1)]);
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, mut cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         assert!(
@@ -2629,6 +2583,35 @@ mod tests {
         assert!(queue.is_empty());
     }
 
+    /// The first observe at TIP starts a holdoff that ends at TIP + 22, and the
+    /// tip stays at TIP. The limit counts from the start of the hold, so a hold
+    /// that is 100 ms short of it at the shutdown adds 100 ms. The final flush
+    /// then drops the entry that misses the margin at TIP and publishes the
+    /// other one.
+    #[tokio::test]
+    async fn the_final_flush_stops_waiting_at_the_limit_of_the_hold() {
+        let mock = spawn_mock_indexer(vec![Answer::Send(0, "txid")], Duration::ZERO).await;
+        let queue = queue_holding(&[junk(1)]);
+        queue.hold_unscreened(unscreened(2, TIP, Some(TIP + MARGIN - 1), None));
+        let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
+        let (stop, cadence) = start_cadence(&queue, &mock, &tip);
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
+        queue.age_hold_for_test(FINAL_HOLD_LIMIT - Duration::from_millis(100));
+
+        let _ = stop.send(());
+        tokio::time::timeout(Duration::from_secs(10), cadence)
+            .await
+            .expect("the cadence must exit at the limit")
+            .expect("the cadence must not panic");
+        assert_eq!(
+            tip.observed_height(),
+            TIP,
+            "the tip stayed inside the holdoff"
+        );
+        assert_eq!(*mock.sent.lock().unwrap(), vec![junk(1)]);
+        assert!(queue.is_empty());
+    }
+
     /// An entry expiring at 1050 is held beside junk. The shutdown wait ends
     /// at 1045, where 1050 is less than 1045 + MARGIN. The final flush
     /// publishes the junk alone.
@@ -2642,7 +2625,7 @@ mod tests {
         ));
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         // Inside the epoch of 1020, so no scheduled flush runs first.
@@ -2661,7 +2644,7 @@ mod tests {
         let queue = Arc::new(Queue::new());
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         let (stop, cadence) = start_cadence(&queue, &mock, &tip);
-        wait_until("the adoption", || tip.last_flush_boundary() == Some(TIP)).await;
+        wait_until("the adoption", || queue.spent_boundary() == Some(TIP)).await;
 
         let _ = stop.send(());
         tokio::time::timeout(Duration::from_secs(2), cadence)

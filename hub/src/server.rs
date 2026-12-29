@@ -1413,7 +1413,6 @@ mod tests {
         let queue = Arc::new(Queue::watching(revealed));
         let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
         tip.observe(&[100]);
-        tip.record_flush_boundary(120);
         queue.note_boundary(120);
         let chain = match ChainClient::new(vec!["127.0.0.1:1".parse().expect("addr")], None) {
             Ok(chain) => Arc::new(chain),

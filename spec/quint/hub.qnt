@@ -46,13 +46,6 @@ module hub {
   /// `Stopped` has done it.
   type Phase = Down | Starting | Running | Stale | Draining | Stopped
 
-  /// The clock the flush schedule runs on. It follows the observed tip until
-  /// the hub is stale, and then free-runs from the best height seen, on an
-  /// estimate of elapsed time.
-  /// Admission and requeue never read it directly: requeue reads the observed
-  /// tip, admission `admissionHeight`.
-  type Cadence = Tracking | FreeRunning(Height)
-
   /// The flush cycle. While broadcasting, `batch` holds the entries still
   /// waiting for a verdict and `unplaced` those nothing judged; both map a
   /// payload to the requeues it has had. `final` marks the shutdown flush.
@@ -62,7 +55,11 @@ module hub {
 
   /// - `tip`: the last tip observed, absent until the first observation.
   /// - `best`: the highest tip observed, 0 until the first observation. Only
-  ///   a tip above it is progress, and a tip is judged against it.
+  ///   a tip above it is progress, and a tip is judged against it. The flush
+  ///   schedule and requeue run on it.
+  /// - `stale`: the staleness window passed with no new high. A new high
+  ///   clears it. A stale hub holds its queue: `best` stays, so no flush
+  ///   falls due. A hub that stops keeps the flag, as it keeps `tip`.
   /// - `queue`: the admitted entries, keyed by their bytes, each with the
   ///   number of requeues it has had.
   /// - `lastEpoch`: the flush epoch last acted on, absent until adopted. A
@@ -73,7 +70,7 @@ module hub {
   ///   queue. The code keys this on bundle keys; the txid is what a re-signing
   ///   keeps.
   /// - `holdFrom`: the tip the holdoff counts from, set only with a budget:
-  ///   the first tip adopted, then the tip at each relay's end. A new process
+  ///   the first tip adopted, then the best height at each relay's end. A new process
   ///   starts blind to its predecessor's batch, so it holds off as after a
   ///   relay.
   type HubState = {
@@ -81,7 +78,7 @@ module hub {
     phase: Phase,
     tip: Option[Height],
     best: Height,
-    cadence: Cadence,
+    stale: bool,
     queue: Payload -> int,
     flush: Flush,
     lastEpoch: Option[int],
@@ -95,7 +92,7 @@ module hub {
     phase: Down,
     tip: None,
     best: 0,
-    cadence: Tracking,
+    stale: false,
     queue: Map(),
     flush: Idle,
     lastEpoch: None,
@@ -122,9 +119,8 @@ module hub {
     // misses.
     | LookupHInput({ nonce: Nonce, txid: TxId, answer: IndexerAnswer })
     | TipHInput(Height)        // the cadence loop observes a tip
-    // No new high for the staleness window. The height is what
-    // the free-running cadence clock now reads.
-    | StaleHInput(Height)
+    | StaleHInput              // no new high for the staleness window
+    | DrainDeadlineHInput      // the final flush stops waiting for the holdoff
     | FlushDueHInput           // the cadence loop finds a flush due
     | VerdictHInput({ payload: Payload, verdict: Verdict })
     | FlushDoneHInput          // every entry of the batch has a verdict
@@ -171,24 +167,17 @@ module hub {
     state.phase != Down and state.phase != Stopped
 
   /// Whether the tip is unreliable: none has been observed, or the hub is
-  /// stale and its cadence is free-running.
+  /// stale.
   pure def isTipStale(state: HubState): bool =
-    state.tip == None or state.cadence != Tracking
+    state.tip == None or state.stale
 
   /// The last observed tip. Read only where a tip has been observed.
   pure def observedTip(state: HubState): Height =
     state.tip.unwrapOr(0)
 
-  /// The height the flush schedule runs on.
-  pure def cadenceHeight(state: HubState): Height =
-    match state.cadence {
-      | Tracking => state.observedTip()
-      | FreeRunning(height) => height
-    }
-
-  /// The flush epoch the cadence clock is in.
-  pure def cadenceEpoch(state: HubState): int =
-    state.cadenceHeight() / state.params.flushInterval
+  /// The flush epoch of the best height. The schedule runs on `best`.
+  pure def bestEpoch(state: HubState): int =
+    state.best / state.params.flushInterval
 
   /// The payloads waiting in the queue.
   pure def queued(state: HubState): Set[Payload] =
@@ -221,7 +210,7 @@ module hub {
   pure def hasBudget(state: HubState): bool =
     isSome(state.params.blockBudget)
 
-  /// The cadence height the holdoff ends at, counted from `from`. The relay
+  /// The best height the holdoff ends at, counted from `from`. The relay
   /// that set `from` may have ended up to the reorg allowance above it, so
   /// the allowance is added before the mining margin.
   pure def holdUntilFrom(params: HubParams, from: Height): Height =
@@ -230,7 +219,7 @@ module hub {
   pure def holdUntil(state: HubState): Height =
     holdUntilFrom(state.params, state.holdFrom)
 
-  /// Whether the cadence loop would start a flush now: the cadence clock has
+  /// Whether the cadence loop would start a flush now: the best height has
   /// crossed into a new epoch, or the hub is draining and owes its final one.
   /// With a budget, either also waits out the holdoff.
   pure def isFlushDue(state: HubState): bool =
@@ -241,12 +230,12 @@ module hub {
         and {
           state.phase == Running or state.phase == Stale,
           match state.lastEpoch {
-            | Some(epoch) => state.cadenceEpoch() > epoch
+            | Some(epoch) => state.bestEpoch() > epoch
             | None => false
           },
         },
       },
-      state.hasBudget() implies state.cadenceHeight() >= state.holdUntil(),
+      state.hasBudget() implies state.best >= state.holdUntil(),
     }
 
   // ------------------------------------------------------------------------
@@ -259,9 +248,8 @@ module hub {
 
   /// The height admission judges expiry at: the observed tip, or the boundary
   /// of the last flush epoch if that is higher, because the flush at that
-  /// boundary is spent (`Inner::flush_at`). Rust splits `lastEpoch` across
-  /// `TipState.last_flush_boundary` (the cadence) and `Inner.spent_boundary`
-  /// (admission).
+  /// boundary is spent (`Inner::flush_at`). Rust keeps `lastEpoch` in
+  /// `Inner.spent_boundary` alone.
   pure def admissionHeight(state: HubState): Height =
     match state.lastEpoch {
       | Some(epoch) =>
@@ -283,7 +271,7 @@ module hub {
   pure def survivesNextFlush(expiry: Option[Height], tip: Height, flushInterval: int, miningMargin: int): bool =
     survivesFlushAt(expiry, nextFlushHeight(tip, flushInterval), miningMargin)
 
-  /// The cadence height of the next flush, judged at `height` with the
+  /// The best height of the next flush, judged at `height` with the
   /// holdoff counted from `from`. Without a budget it is the next boundary.
   /// With one it is the later of the boundary and the end of the holdoff, or
   /// the end of the holdoff alone while draining: the final flush waits for
@@ -296,11 +284,11 @@ module hub {
     else if (hold > boundary) hold
     else boundary
 
-  /// The tip the holdoff counts from, as admission reads it. While a flight
-  /// is out it is the tip, because the relay's end sets `holdFrom` to that
-  /// tip, and the tip is not observed in flight.
+  /// The height the holdoff counts from, as admission reads it. While a
+  /// flight is out it is the best height, because the relay's end sets
+  /// `holdFrom` to that height, and the tip is not observed in flight.
   pure def admissionHoldFrom(state: HubState): Height =
-    if (state.flush == Idle) state.holdFrom else state.observedTip()
+    if (state.flush == Idle) state.holdFrom else state.best
 
   /// The hub's decision on a submission, in the order the checks are made.
   /// `revealed` is the nullifier views' answer, which the hub reads on its own
@@ -338,7 +326,7 @@ module hub {
   /// the best height, with its epoch, and nothing is flushed. After that only
   /// a new high, above the best, is progress: it is followed, becomes the best
   /// and ends staleness. A height within the reorg allowance below the best is
-  /// followed and leaves the phase and the cadence alone, so a tip that dips
+  /// followed and leaves the phase and the stale flag alone, so a tip that dips
   /// and climbs back is not progress. A height further below the best is
   /// ignored, so a reorg cannot be walked down one allowance at a time.
   ///
@@ -367,7 +355,7 @@ module hub {
             phase: if (state.phase == Draining) Draining else Running,
             tip: Some(height),
             best: height,
-            cadence: Tracking,
+            stale: false,
           }.toNoHubOutput()
         else if (state.best - height <= state.params.reorgAllowance)
           { ...state, tip: Some(height) }.toNoHubOutput()
@@ -375,24 +363,17 @@ module hub {
           state.toNoHubOutput()
     }
 
-  /// The staleness window passes with no new high, or passes further: the
-  /// cadence clock free-runs and now reads `height`. The estimate starts at or
-  /// above the best height, where the implementation's clock starts, and
-  /// never runs backwards.
-  pure def freeRun(state: HubState, height: Height): HubResult =
+  /// The staleness window passes with no new high. Admission closes. The
+  /// schedule stays on `best`, so a stale hub holds its queue. A draining
+  /// hub with a budget still waits on the tip, so it can go stale too.
+  pure def goStale(state: HubState): HubResult =
     if (state.flush != Idle)
-      state.toHubErrorOutput("the cadence clock is not read during a flush")
-    else
-      match state.cadence {
-        | Tracking =>
-          if (state.phase == Running and height >= state.best)
-            { ...state, phase: Stale, cadence: FreeRunning(height) }.toNoHubOutput()
-          else state.toHubErrorOutput("not a running hub, or an estimate below the best height")
-        | FreeRunning(estimate) =>
-          if (state.phase == Stale and height >= estimate)
-            { ...state, cadence: FreeRunning(height) }.toNoHubOutput()
-          else state.toHubErrorOutput("not a stale hub, or an estimate that runs backwards")
-      }
+      state.toHubErrorOutput("staleness is not read during a flush")
+    else if (state.phase == Running)
+      { ...state, phase: Stale, stale: true }.toNoHubOutput()
+    else if (state.phase == Draining and state.hasBudget() and not(state.stale))
+      { ...state, stale: true }.toNoHubOutput()
+    else state.toHubErrorOutput("not a running hub")
 
   // ------------------------------------------------------------------------
   // Flush
@@ -406,25 +387,28 @@ module hub {
   /// survives a flush now, as requeue drops one that misses its flush: the
   /// holdoff may have delayed it past that entry's margin. The process exits
   /// after this flush, so a dropped entry is lost with it.
-  pure def beginFlush(state: HubState): HubResult =
+  ///
+  /// `forced` is the deadline of the final flush: the flush starts with the
+  /// holdoff still open.
+  pure def beginFlush(state: HubState, forced: bool): HubResult =
     val kept =
       if (state.phase == Draining and state.hasBudget())
         state.queued().filter(payload =>
-          survivesFlushAt(payload.expiry, state.cadenceHeight(), state.params.miningMargin))
+          survivesFlushAt(payload.expiry, state.best, state.params.miningMargin))
           .mapBy(payload => state.queue.get(payload))
       else state.queue
-    if (not(state.isFlushDue()))
+    if (not(forced) and not(state.isFlushDue()))
       state.toHubErrorOutput("no flush is due")
     else if (kept == Map())
       if (state.phase == Draining)
         { ...state, phase: Stopped, queue: Map() }.toNoHubOutput()
       else
-        { ...state, lastEpoch: Some(state.cadenceEpoch()) }.toNoHubOutput()
+        { ...state, lastEpoch: Some(state.bestEpoch()) }.toNoHubOutput()
     else
       { ...state,
         queue: Map(),
         flush: Broadcasting({ batch: kept, unplaced: Map(), final: state.phase == Draining }),
-        lastEpoch: if (state.phase == Draining) state.lastEpoch else Some(state.cadenceEpoch()),
+        lastEpoch: if (state.phase == Draining) state.lastEpoch else Some(state.bestEpoch()),
       }.toBroadcastOutput(kept.keys())
 
   /// The indexer's verdict on one entry. Accepted, already-known and mined
@@ -466,11 +450,10 @@ module hub {
   /// - The same bytes already resident (resubmitted during the flush) win, and
   ///   the returning copy is dropped without being counted. So is one whose
   ///   txid was burned.
-  /// - An entry that no longer survives the next flush, judged at the observed
-  ///   tip, is dropped as expired. Admission judges at `admissionHeight`,
-  ///   which can be higher; requeue does not, so as not to drop an
-  ///   acknowledged entry that may still be mined. With a budget the next
-  ///   flush also waits out the holdoff this relay starts.
+  /// - An entry that no longer survives the next flush, judged at `best`, is
+  ///   dropped as expired. `best` is the scheduler's height, so requeue and
+  ///   the schedule agree on the next flush. With a budget the next flush
+  ///   also waits out the holdoff this relay starts.
   /// - An entry out of attempts is dropped as exhausted. Only an entry with no
   ///   expiry gets that far.
   /// - The rest are held.
@@ -485,12 +468,12 @@ module hub {
         else
           val params = state.params
           // The relay has ended: with a budget, the holdoff counts from here.
-          val holdFrom = if (state.hasBudget()) state.observedTip() else state.holdFrom
+          val holdFrom = if (state.hasBudget()) state.best else state.holdFrom
           val returning = flush.unplaced.keys().exclude(state.queued()).filter(payload =>
             not(isBurned(state.burned, payload)))
           val expired = returning.filter(payload =>
             not(survivesFlushAt(payload.expiry,
-              state.nextFlushAt(state.observedTip(), holdFrom), params.miningMargin)))
+              state.nextFlushAt(state.best, holdFrom), params.miningMargin)))
           val exhausted = returning.exclude(expired).filter(payload =>
             flush.unplaced.get(payload) + 1 > params.maxAttempts)
           val held = returning.exclude(expired).exclude(exhausted)
@@ -531,9 +514,14 @@ module hub {
 
       | TipHInput(height) => observeTip(state, height)
 
-      | StaleHInput(height) => freeRun(state, height)
+      | StaleHInput => goStale(state)
 
-      | FlushDueHInput => beginFlush(state)
+      | FlushDueHInput => beginFlush(state, false)
+
+      | DrainDeadlineHInput =>
+        if (state.phase == Draining and state.flush == Idle and not(state.isFlushDue()))
+          beginFlush(state, true)
+        else state.toHubErrorOutput("no final flush is waiting for the holdoff")
 
       | VerdictHInput(judged) => takeVerdict(state, judged.payload, judged.verdict)
 

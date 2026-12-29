@@ -68,9 +68,9 @@ module hubScenariosTest {
     hub(h, FlushDoneHInput).out
 
   /// The hub is publishing a scheduled batch for an epoch the chain has not
-  /// reached: its cadence clock is ahead of the true height.
+  /// reached: its best height is ahead of the true height.
   def flushesAheadOfChain: bool =
-    h.flush != Idle and h.cadenceEpoch() > height / cfg.params.flushInterval
+    h.flush != Idle and h.bestEpoch() > height / cfg.params.flushInterval
 
   /// Whether a node would take `payload` now.
   def nodeWouldTake(payload: Payload): bool =
@@ -93,6 +93,7 @@ module hubScenariosTest {
       .then(initStaleLagWithSlack)
       .then(initByzIndexer)
       .then(initFlakyTipBudget)
+      .then(initStaleLagBudget)
       .then(initUnknownUpgrade)
       .expect(cfg == unknownUpgrade and h == startingHub(unknownUpgrade.params) and height == GENESIS_HEIGHT)
 
@@ -374,8 +375,9 @@ module hubScenariosTest {
   // ------------------------------------------------------------------------
 
   /// The hub hears nothing after height 5, one block short of the flush at 6,
-  /// while the chain goes on. Its cadence still follows the tip it last saw,
-  /// so nothing is flushed until it goes stale at height 8.
+  /// while the chain goes on. The schedule stays on the best height, 5, so
+  /// nothing is flushed. At height 8, one block before the hub would go
+  /// stale, it hears of the tip again, and the flush for 6 starts then.
   run silenceAcrossBoundary(c: HubConfig, payload: Payload): bool =
     started(c)
       .then(blocks(2))
@@ -385,9 +387,9 @@ module hubScenariosTest {
       .then(blocks(2))
       .then(unseenBlocks(3))
       .expect(height == 8 and h.tip == Some(5) and not(h.isFlushDue()))
-      .then(staleWith(8))
+      .then(see)
       .then(flushBegin)
-      .expect(flightStart == 8 and h.inFlight() == Set(payload))
+      .expect(flightStart == 8 and h.inFlight() == Set(payload) and heldStale == Set())
       .expect(conforming(payload, cfg.params.minWalletExpiry))
 
   /// K4. A supported wallet's transaction, expiring at 9, is offered at 8:
@@ -396,7 +398,7 @@ module hubScenariosTest {
   /// and the node can no longer take it.
   run silenceAcrossBoundaryMissesMarginTest =
     silenceAcrossBoundary(staleLag, earlyBeforeNu7)
-      .expect(not(conformingFirstOfferBeforeExpiry))
+      .expect(not(conformingFirstOfferBeforeExpiry) and not(conformingFirstOfferUnlessHeldStale))
       .then(advance)
       .expect(height == 9 and not(mayAdvance))
       .expect(not(nodeWouldTake(earlyBeforeNu7)))
@@ -413,102 +415,117 @@ module hubScenariosTest {
       .then(judge(orchard("early", 2, 10, 2), Accepted))
       .expect(onChain == Set(orchard("early", 2, 10, 2)))
 
-  /// A stale hub's flush finds the indexer unreachable, twice. Requeue judges
-  /// the entry at the observed tip, which stopped at 5: the next flush it
-  /// knows of is the one at 6, so an expiry of 11 looks safe both times. The
-  /// free-running schedule offers it again at 12.
-  run requeuedTwiceWhileStale: bool =
-    started(staleLag)
-      .then(blocks(2))
-      .then(flushBegin)
-      .then(blocks(2))
-      .then(deliver(lateBeforeNu7))
+  /// K6. A requeue keeps zero slack for tip lag. The hub starts at height 5
+  /// and admits `late`, on time. It hears nothing until 8, where the flush
+  /// for 6 starts and comes back unjudged. Requeue judges at the best height,
+  /// 8: the next flush is at 9, and an expiry of 12 leaves the margin. A
+  /// second silence makes that flush start at 11, with one block of margin
+  /// where two are reserved. The hub was fresh throughout. The first offer
+  /// was in time, which is all G6b covers.
+  run requeueKeepsZeroSlackTest =
+    val lateAtFloor = orchard("late", 4, 12, 2)
+    initWith(staleLagWithSlack)
+      .then(unseenBlocks(4))
+      .then(see)
+      .then(deliver(lateAtFloor))
+      .expect(height == 5 and onTime == Set(lateAtFloor))
       .then(unseenBlocks(3))
-      .then(staleWith(8))
-      .then(flush([lateBeforeNu7], Retryable))
-      .expect(h.queue == Map(lateBeforeNu7 -> 1))
-      .then(advance)
-      .then(staleWith(9))
-      .then(flush([lateBeforeNu7], Retryable))
-      .expect(h.queue == Map(lateBeforeNu7 -> 2) and h.tip == Some(5))
-      .then(3.reps(i => advance.then(staleWith(10 + i))))
+      .then(see)
       .then(flushBegin)
-      .expect(flightStart == 12 and lateBeforeNu7.expiry == Some(11))
-
-  /// K6. The third offer is past the expiry. The first was in time, which is
-  /// all G6b covers.
-  run requeuedPastExpiryTest =
-    requeuedTwiceWhileStale
-      .expect(not(conformingEveryOfferBeforeExpiry) and conformingFirstOfferBeforeExpiry)
-
-  /// Finding 7. The third flush comes back unjudged as well, and the entry,
-  /// which has an expiry, is dropped as exhausted: the expiry rule, reading a
-  /// tip that stopped at 5, still does not give it up.
-  run expiringEntryDroppedAsExhaustedTest =
-    requeuedTwiceWhileStale
-      .then(judge(lateBeforeNu7, Retryable))
-      .expect(isSome(lateBeforeNu7.expiry) and requeueReport == requeued(0, 0, 1))
+      .expect(flightStart == 8 and conformingEveryOfferUnlessHeldStale)
+      .then(judge(lateAtFloor, Retryable))
+      .expect(requeueReport == requeued(1, 0, 0))
       .then(flushEnd)
-      .expect(h.queue == Map())
-
-  /// A stale hub's free-running clock reads 6 at true height 5, and the flush
-  /// scheduled for 6 runs a block early.
-  run freeRunningClockFlushesEarlyTest =
-    started(staleLag)
-      .then(block)
-      .then(deliver(earlyBeforeNu7))
+      .expect(h.queue == Map(lateAtFloor -> 1) and h.best == 8 and admissionMatchesCadence)
       .then(unseenBlocks(3))
-      .then(staleWith(6))
+      .then(see)
       .then(flushBegin)
-      .expect(height == 5 and h.cadence == FreeRunning(6) and h.inFlight() == Set(earlyBeforeNu7))
-      .expect(flushesAheadOfChain and conformingFirstOfferBeforeExpiry)
+      .expect(flightStart == 11 and heldStale == Set())
+      .expect(not(conformingEveryOfferUnlessHeldStale) and conformingFirstOfferUnlessHeldStale)
+
+  /// K9. A stale hub holds its batch. After its first tip the hub hears
+  /// nothing: its best height is 1. `early` arrives on time at 2. The hub
+  /// goes stale at 4 and flushes nothing while the chain goes on. The tip
+  /// returns at 9, and the flush starts then: an expiry of 10 leaves one
+  /// block of margin where two are reserved. G6b' sets this entry apart,
+  /// because the hub held it through a stale period.
+  run staleHubHoldsItsBatchTest =
+    val earlyAtFloor = orchard("early", 2, 10, 2)
+    started(staleLagWithSlack)
+      .then(advance)
+      .then(deliver(earlyAtFloor))
+      .expect(height == 2 and h.best == 1 and onTime == Set(earlyAtFloor))
+      .then(unseenBlocks(2))
+      .then(stale)
+      .expect(height == 4 and wStale and heldStale == Set(earlyAtFloor))
+      .then(unseenBlocks(5))
+      .expect(height == 9 and not(h.isFlushDue()) and h.queued() == Set(earlyAtFloor) and h.lastEpoch == Some(0))
+      .then(see)
+      .then(flushBegin)
+      .expect(flightStart == 9 and conforming(earlyAtFloor, cfg.params.minWalletExpiry) and staleSlackFits(cfg))
+      .expect(not(conformingFirstOfferBeforeExpiry))
+      .expect(conformingFirstOfferUnlessHeldStale)
 
   /// A stale hub refuses submissions until it sees the tip move again.
   run staleHubRefusesTest =
     started(staleLag)
       .then(unseenBlocks(3))
-      .then(staleWith(4))
+      .then(stale)
       .expect(wStale and decision(earlyBeforeNu7) == Refused(TipStale))
       .then(deliver(earlyBeforeNu7))
       .expect(h.queued() == Set())
       .then(see)
-      .expect(h.phase == Running and h.cadence == Tracking)
+      .expect(h.phase == Running and not(h.stale))
       .then(deliver(earlyBeforeNu7))
       .expect(h.queued() == Set(earlyBeforeNu7))
 
-  /// Finding 2; the slack does not cover it. A stale hub's free-running clock
-  /// reads 6 at true height 4, and the flush scheduled for 6 runs then, with
-  /// nothing to publish. When the hub sees the tip again the chain is at 5,
-  /// and admission, which knows the tip and not the schedule's history,
-  /// counts on the flush at 6. That flush has already happened. The
-  /// transaction waits for the one at 9, and a second, shorter silence makes
-  /// that one late too: it is offered at 11 with expiry 12, one block of
-  /// margin where two are reserved, and a block in flight uses that up.
-  ///
-  /// Neither half is enough alone at these numbers. Without the early flush
-  /// the transaction goes out at 6; without the second silence, at 9.
-  run earlyFlushSpendsTheNextEpochTest =
+  /// Finding 2, fixed. A stale hub spends no epoch that the chain has yet to
+  /// reach. The hub goes stale at height 4 and flushes nothing. The tip
+  /// returns at 5. The flush for the epoch of 3 runs first, with nothing to
+  /// publish. `late` arrives then, and admission counts on the flush at 6.
+  /// That flush is unspent: the transaction goes out at 6 with its margin.
+  run tipReturnsToAnUnspentEpochTest =
     val lateAtFloor = orchard("late", 4, 12, 2)
     started(staleLagWithSlack)
       .then(unseenBlocks(3))
-      .then(staleWith(6))
-      .then(flushBegin)
-      .expect(height == 4 and h.lastEpoch == Some(2))
+      .then(stale)
+      .expect(height == 4 and not(h.isFlushDue()) and h.lastEpoch == Some(0))
       .then(block)
-      .expect(h.cadence == Tracking and h.tip == Some(5))
-      .then(deliver(lateAtFloor))
-      .expect(onTime == Set(lateAtFloor))
-      .then(blocks(3))
-      // Height 8. The boundary at 6 has passed and nothing was flushed.
-      .expect(offered == Set() and h.queued() == Set(lateAtFloor))
-      .then(unseenBlocks(3))
-      .then(staleWith(11))
+      .expect(not(h.stale) and h.tip == Some(5))
       .then(flushBegin)
-      .expect(conforming(lateAtFloor, cfg.params.minWalletExpiry) and staleSlackFits(cfg))
-      .expect(flightStart == 11 and not(conformingFirstOfferBeforeExpiry))
+      .expect(h.lastEpoch == Some(1) and h.flush == Idle and spentAtMostBest)
+      .then(deliver(lateAtFloor))
+      .expect(onTime == Set(lateAtFloor) and admissionMatchesCadence)
+      .then(block)
+      .then(flushBegin)
+      .expect(flightStart == 6 and h.inFlight() == Set(lateAtFloor))
+      .expect(wConformingFirstOffer and conformingFirstOfferBeforeExpiry)
       .then(advance)
-      .expect(height == 12 and not(nodeWouldTake(lateAtFloor)))
-      .then(judge(lateAtFloor, Rejected))
+      .expect(height == 7 and nodeWouldTake(lateAtFloor))
+      .then(judge(lateAtFloor, Accepted))
+
+  /// The shutdown deadline after a silence. A hub with a budget drains inside
+  /// its holdoff, then hears nothing and goes stale. Its final flush would
+  /// wait for a best height of 4, and the best height stays at 1. The
+  /// deadline starts the flush, with the chain more than the staleness
+  /// window past the best height.
+  run finalFlushAtDeadlineAfterSilenceTest =
+    started(staleLagBudget)
+      .then(advance)
+      .then(deliver(early))
+      .then(drain)
+      .expect(h.phase == Draining and h.holdUntil() == 4 and not(h.isFlushDue()))
+      .then(unseenBlocks(2))
+      .then(stale)
+      .expect(h.phase == Draining and h.stale and heldStale == Set(early))
+      .then(advance)
+      .expect(height == 5 and h.best == 1 and wStaleDraining and not(h.isFlushDue()))
+      .then(finalFlushAtDeadline)
+      .expect(flightStart == 5 and h.inFlight() == Set(early))
+      .expect(wFinalAtDeadline and wFinalAtDeadlineAfterSilence)
+      .then(judge(early, Accepted))
+      .then(flushEnd)
+      .expect(h.phase == Stopped and onChain == Set(early))
 
   // ------------------------------------------------------------------------
   // A Byzantine indexer

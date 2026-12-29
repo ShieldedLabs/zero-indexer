@@ -157,7 +157,7 @@ divert(tx) := is_orchard_touching(tx) || is_divertible_sapling(tx) || is_diverti
 
 Since NU6.3, Orchard has been closed to new funds. So any value spent from Orchard today was already in Orchard before then. The spend itself is the identifying event. Sapling is also a legacy pool, and a Sapling spend identifies the sender in the same way. The shim decides before it contacts the indexer. With a hub configured, the shim refuses an unparseable transaction. So it forwards only transactions it can parse. The shim is stateless across migrations.
 
-The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height, or by a clock estimate of it while the tip is stale. It also flushes at shutdown. The hub has no count trigger: with one, an attacker can flood the queue and isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that does not fit in its lane's share of the flush budget. So each batch fits in one block.
+The hub, `zero-indexer-hub`, queues diverted transactions from every shim. Every 60 blocks (about 25 minutes) it publishes them, shuffled and in parallel. The hub flushes by block height. It also flushes at shutdown. The hub has no count trigger: with one, an attacker can flood the queue and isolate one target. The hub accepts a migration only if it will still be valid after the next flush. It refuses a migration that does not fit in its lane's share of the flush budget. So each batch fits in one block.
 
 ## Status
 

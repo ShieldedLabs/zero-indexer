@@ -66,7 +66,7 @@ module hubTest {
   pure val holding = running(5).after(submit(pA)).after(submit(pJunk))
   /// The same hub one block later, with its flush in flight.
   pure val flushing = holding.after(TipHInput(6)).after(FlushDueHInput)
-  pure val stale = running(5).after(StaleHInput(8))
+  pure val stale = running(5).after(StaleHInput)
   pure val draining = holding.after(DrainHInput)
   pure val stopped = draining.after(FlushDueHInput).after(verdict(pA, Accepted))
     .after(verdict(pJunk, Rejected)).after(FlushDoneHInput)
@@ -95,7 +95,7 @@ module hubTest {
         LookupHInput({ nonce: 1, txid: "a", answer: INotFound }),
         LookupHInput({ nonce: 1, txid: "zz", answer: IFound({ body: Some(pB), height: AtMined }) }),
         TipHInput(0), TipHInput(4), TipHInput(5), TipHInput(6), TipHInput(9),
-        StaleHInput(4), StaleHInput(8), StaleHInput(9),
+        StaleHInput, DrainDeadlineHInput,
         FlushDueHInput, FlushDoneHInput, DrainHInput, CrashHInput, RestartHInput,
       ))
       .union(tuples(Set(pA, pB, pJunk), Set(Accepted, AlreadyKnown, AlreadyMined, Rejected, Retryable))
@@ -235,30 +235,36 @@ module hubTest {
     assert(running(5).after(TipHInput(4)).after(TipHInput(3)) == running(5).after(TipHInput(4))),
     // A new high ends staleness; a move back does not, and neither does a
     // climb back to the best.
-    assert(stale.after(TipHInput(6)).phase == Running and stale.after(TipHInput(6)).cadence == Tracking),
-    assert(stale.after(TipHInput(4)).phase == Stale and stale.after(TipHInput(4)).cadence == FreeRunning(8)),
+    assert(stale.after(TipHInput(6)).phase == Running and not(stale.after(TipHInput(6)).stale)),
+    assert(stale.after(TipHInput(4)).phase == Stale and stale.after(TipHInput(4)).stale),
     assert(stale.after(TipHInput(4)).after(TipHInput(5)).phase == Stale),
-    assert(stale.after(TipHInput(5)).phase == Stale and stale.after(TipHInput(5)).cadence == FreeRunning(8)),
+    assert(stale.after(TipHInput(5)).phase == Stale and stale.after(TipHInput(5)).stale),
     // Never during a flush, and never without a cadence loop.
     assert(isError(outputOf(flushing, TipHInput(7)))),
     assert(isError(outputOf(down, TipHInput(7)))),
     assert(isError(outputOf(draining, TipHInput(7)))),
   }
 
-  run staleCadenceTest = all {
-    assert(stale.phase == Stale and stale.cadence == FreeRunning(8)),
-    // The observed tip is untouched; only the schedule moves.
-    assert(stale.observedTip() == 5 and stale.cadenceHeight() == 8 and stale.cadenceEpoch() == 2),
-    assert(stale.isFlushDue()),
-    assert(stale.after(StaleHInput(9)).cadence == FreeRunning(9)),
-    assert(isError(outputOf(stale, StaleHInput(7)))),
-    assert(isError(outputOf(running(5), StaleHInput(4)))),
-    assert(isError(outputOf(starting, StaleHInput(4)))),
-    assert(isError(outputOf(flushing, StaleHInput(9)))),
-    // The clock starts from the best height, not from a tip that dipped.
-    assert(isError(outputOf(running(5).after(TipHInput(4)), StaleHInput(4)))),
-    assert(running(5).after(TipHInput(4)).after(StaleHInput(5)).cadence == FreeRunning(5)),
-  }
+  run staleHoldsTheScheduleTest =
+    val drainingBudgeted = budgeted(5).after(DrainHInput)
+    all {
+      assert(stale.phase == Stale and stale.stale),
+      // The schedule stays on `best`: a stale hub has no flush due.
+      assert(stale.observedTip() == 5 and stale.best == 5 and stale.lastEpoch == Some(1)),
+      assert(not(stale.isFlushDue()) and isError(outputOf(stale, FlushDueHInput))),
+      // A hub goes stale once. `best` and the recorded epoch stay.
+      assert(isError(outputOf(stale, StaleHInput))),
+      assert(stale.after(StaleHInput) == stale),
+      assert(isError(outputOf(starting, StaleHInput))),
+      assert(isError(outputOf(flushing, StaleHInput))),
+      // A dip below the best height leaves the hub able to go stale.
+      assert(running(5).after(TipHInput(4)).after(StaleHInput).best == 5),
+      // A draining hub with a budget waits on the tip, so it goes stale too,
+      // once. It stays draining. Without a budget it has no wait.
+      assert(drainingBudgeted.after(StaleHInput).phase == Draining and drainingBudgeted.after(StaleHInput).stale),
+      assert(isError(outputOf(drainingBudgeted.after(StaleHInput), StaleHInput))),
+      assert(isError(outputOf(draining, StaleHInput))),
+    }
 
   // ------------------------------------------------------------------------
   // Flush and requeue
@@ -327,11 +333,12 @@ module hubTest {
       == Map(pResident -> 0, pB -> 0, pC -> 0, pA -> 1, pJunk -> 2)),
     assert(returning.after(FlushDoneHInput).flush == Idle),
     assert(returning.after(FlushDoneHInput).lastEpoch == Some(1)),
-    // Expiry is judged at the observed tip, not at the cadence height.
-    assert({ ...returning, phase: Stale, cadence: FreeRunning(11) }.after(FlushDoneHInput).queued().contains(pA)),
+    // Expiry is judged at `best`, the scheduler's height. A dip of the
+    // observed tip changes nothing.
+    assert({ ...returning, tip: Some(4) }.after(FlushDoneHInput).queued().contains(pA)),
     // The epoch was recorded when the flush began; its end leaves it alone.
-    assert({ ...returning, phase: Stale, cadence: FreeRunning(11) }.after(FlushDoneHInput).lastEpoch == Some(1)),
-    assert(not({ ...returning, tip: Some(8), best: 8 }.after(FlushDoneHInput).queued().contains(pA))),
+    assert({ ...returning, tip: Some(4) }.after(FlushDoneHInput).lastEpoch == Some(1)),
+    assert(not({ ...returning, best: 8 }.after(FlushDoneHInput).queued().contains(pA))),
   }
 
   run drainTest = all {
@@ -355,8 +362,8 @@ module hubTest {
       .after(FlushDoneHInput).isFlushDue()),
   }
 
-  /// The holdoff, on `BUDGET_PARAMS`: a flush waits until the cadence is the
-  /// reorg allowance plus the mining margin past `holdFrom`.
+  /// The holdoff, on `BUDGET_PARAMS`: a flush waits until the best height is
+  /// the reorg allowance plus the mining margin past `holdFrom`.
   pure val pTen = orchard("ten", Some(10))
   pure val pEleven = orchard("eleven", Some(11))
 
@@ -367,6 +374,8 @@ module hubTest {
     val drainingAt9 = relayed.after(DrainHInput).after(TipHInput(9))
     val both = { ...drainingAt9, queue: Map(pTen -> 0, pEleven -> 0) }
     val onlyTen = { ...drainingAt9, queue: Map(pTen -> 0) }
+    // Draining at 8, inside the holdoff, with one entry that survives at 8.
+    val waiting = { ...relayed.after(DrainHInput).after(TipHInput(8)), queue: Map(pEleven -> 0) }
     all {
       // A start adopts the tip as `holdFrom`. Adopted at 5, in epoch 1: no
       // flush at 6 or 7, and one at 8.
@@ -377,7 +386,7 @@ module hubTest {
       // Without a budget the same hub flushes at the boundary, 6.
       assert(running(5).after(TipHInput(6)).isFlushDue() and running(5).holdFrom == 0),
       // A flush that begins leaves `holdFrom` alone; the relay's end sets it
-      // to the tip.
+      // to the best height.
       assert(flying.holdFrom == 3 and flying.inFlight() == Set(pC)),
       assert(relayed.holdFrom == 6 and relayed.flush == Idle),
       // A draining hub observes the tip, and its final flush waits out the
@@ -391,6 +400,15 @@ module hubTest {
       assert(both.after(FlushDueHInput).inFlight() == Set(pEleven) and both.after(FlushDueHInput).queue == Map()),
       // With nothing left to publish it stops the hub.
       assert(onlyTen.after(FlushDueHInput).phase == Stopped and onlyTen.after(FlushDueHInput).queue == Map()),
+      // The deadline starts the final flush with the holdoff still open. It
+      // is a step of the abstract hub. A due flush and a running hub refuse
+      // the deadline.
+      assert(not(waiting.isFlushDue()) and isError(outputOf(waiting, FlushDueHInput))),
+      assert(outputOf(waiting, DrainDeadlineHInput) == BroadcastOutput(Set(pEleven))),
+      assert(waiting.after(DrainDeadlineHInput).inFlight() == Set(pEleven)),
+      assert(isAbstracted(waiting, DrainDeadlineHInput, hub(waiting, DrainDeadlineHInput), honestAnswers)),
+      assert(isError(outputOf(drainingAt9, DrainDeadlineHInput))),
+      assert(isError(outputOf(relayed.after(TipHInput(8)), DrainDeadlineHInput))),
     }
 
   /// `budgetFitsBlock` holds of the budgeted configuration, and fails once
@@ -433,8 +451,8 @@ module hubTest {
   // `REACH` is every hub state reachable from a starting hub under
   // `REACH_INPUTS`. The
   // properties below are exhaustive over it, for these parameters: two
-  // payloads, one with no txid and no expiry; tips 0, 4, 5, 6 and 9; free-run
-  // estimates 4, 8 and 9; every verdict on either payload.
+  // payloads, one with no txid and no expiry; tips 0, 4, 5, 6 and 9; every
+  // verdict on either payload.
 
   pure val REACH_PAYLOADS = Set(pA, pJunk)
   pure val REACH_INPUTS: Set[HubInput] =
@@ -442,7 +460,7 @@ module hubTest {
       .union(REACH_PAYLOADS.map(payload => submitRevealed(payload)))
       .union(Set(
         TipHInput(0), TipHInput(4), TipHInput(5), TipHInput(6), TipHInput(9),
-        StaleHInput(4), StaleHInput(8), StaleHInput(9),
+        StaleHInput, DrainDeadlineHInput,
         FlushDueHInput, FlushDoneHInput, DrainHInput, CrashHInput, RestartHInput,
       ))
       .union(tuples(REACH_PAYLOADS, Set(Accepted, AlreadyKnown, AlreadyMined, Rejected, Retryable))
@@ -480,12 +498,15 @@ module hubTest {
 
   /// G7's hub half: a queued entry is within its attempts, a hub that is
   /// down holds nothing and knows nothing, and a hub that has stopped holds
-  /// nothing.
+  /// nothing. The stale flag goes with the phase: a stale hub has it, and
+  /// only a stale hub, or one that drained or stopped after, has it.
   run wellFormedTest =
     assert(REACH.forall(state => and {
       state.queued().forall(payload => state.queue.get(payload) >= 0 and state.queue.get(payload) <= PARAMS.maxAttempts),
       state.phase == Down implies state == down,
       state.phase == Stopped implies (state.queue == Map() and state.flush == Idle),
+      state.phase == Stale implies state.stale,
+      state.stale implies (state.phase == Stale or state.phase == Draining or state.phase == Stopped),
     }))
 
   /// The observed tip is the best, or within the reorg allowance below it.
