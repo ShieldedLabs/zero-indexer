@@ -74,8 +74,8 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// for the next flush, apart from its batch, and the entry uses one of its
 /// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
 /// 112-member batch that way, and 32 lost none. The 8 free slots are for the
-/// requests that share the pool during a flush: the hub's own `GetTransaction`
-/// lookups and address queries, and other wallets.
+/// hub's own `GetTransaction` lookups and nullifier sync. An address query is
+/// outside this sum: it can use a slot only while its request arrives.
 const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
 /// Zinder's receive pool: 32 requests at once, and a new client evicts an older

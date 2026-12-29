@@ -193,6 +193,11 @@ async fn times_address_queries_from_a_real_indexer() {
         .map(|line| {
             let (method, address) = line.split_once(' ').expect("<method> <address>");
             let address = address.trim().to_owned();
+            // The shim sends this method to the hub as the unary one.
+            let method = match method {
+                "GetTaddressBalanceStream" => "GetTaddressBalance",
+                other => other,
+            };
             let request = match method {
                 "GetTaddressBalance" => AddressList {
                     addresses: vec![address],

@@ -30,8 +30,9 @@ changelog under `zero-indexer`.
   of replies, apart from its request-body budget. A query past either limit
   waits for a slot, up to 5 s in the shim and 3 s in the hub, and is then
   answered `UNAVAILABLE`. At most 512 queries wait in the shim and 64 in the
-  hub, and one more is answered `UNAVAILABLE` at once. A Nym shim answers the six
-  `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
+  hub, and one more is answered `UNAVAILABLE` at once. These four query limits
+  are provisional: they assume a mean of 0.3 s a query, which is unmeasured. A
+  Nym shim answers the six `UNAVAILABLE` until the mixnet carries them. Deploy the hub first: a shim of
   this release in front of an older hub answers the six `UNAVAILABLE`.
 - Known limit: a reply over 4 MiB is `RESOURCE_EXHAUSTED`. An address whose
   history passes 4 MiB gets `RESOURCE_EXHAUSTED` on every history query that
