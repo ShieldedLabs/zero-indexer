@@ -367,7 +367,8 @@ async fn a_stale_tip_stops_admission_rather_than_forcing_a_flush() {
         },
     ));
 
-    let v = post_json(&addr, vec![0x01, 0x02, 0x03]).await;
+    // A transaction that a hub with a fresh tip admits.
+    let v = post_json(&addr, unpriced(1)).await;
     assert_eq!(v["disposition"], "rejected");
     assert_eq!(v["reason"], "tip_stale");
     assert_eq!(queue.len(), 0);
