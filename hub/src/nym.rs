@@ -17,8 +17,8 @@
 //! Admission is [`crate::server::Hub::admit`] and lookup is
 //! [`crate::server::Hub::lookup`], the exact calls the HTTP serving path uses,
 //! so the two ingress paths cannot drift. Everything REVIEW.md binds on those
-//! calls binds here too: an unparseable transaction is queued and published,
-//! never refused (#5), while an Orchard or Sapling one must carry proofs that verify; only
+//! calls binds here too: bytes that are not one whole transaction are refused
+//! (#5, amended), and an Orchard or Sapling one must carry proofs that verify; only
 //! counts, reasons, and dispositions are logged, never a txid, a queried hash,
 //! or a body (#157).
 //!
@@ -483,11 +483,8 @@ async fn build_lookup_reply(
 async fn build_ack(hub: &Hub, frame: &[u8]) -> Option<Vec<u8>> {
     match wire::decode_submit(frame) {
         Ok((nonce, tx)) => {
-            // A transaction that does not parse is NOT refused here: it is queued
-            // and published like any other, because the shim diverted it for the
-            // same reason it could not read it (REVIEW #5). `admit` handles that;
-            // a refusal is only the typed admission reasons, a failed proof
-            // among them.
+            // A refusal is only the typed admission reasons: bytes that do not
+            // parse (REVIEW #5, amended) and a failed proof among them.
             let kind = match hub.admit(&tx).await {
                 Ok(_txid) => AckKind::Accepted,
                 Err(refusal) => AckKind::Refused(refusal.into()),
@@ -521,6 +518,9 @@ impl From<crate::queue::Refusal> for AckRefusal {
             // Likewise. Over the mixnet the shim no longer awaits the ack, and
             // over HTTP the reason string says `rejected`.
             crate::queue::Refusal::Rejected => AckRefusal::QueueFull,
+            // Likewise, with `unparseable` over HTTP. `bad_frame` stays the
+            // code for a frame that does not decode.
+            crate::queue::Refusal::Unparseable => AckRefusal::QueueFull,
         }
     }
 }
@@ -578,9 +578,14 @@ mod tests {
         ] {
             assert_eq!(AckRefusal::from(refusal).as_str(), refusal.as_str());
         }
-        // A draining hub and a rejected candidate share the `queue_full` code.
+        // A draining hub, a rejected candidate and unparseable bytes share the
+        // `queue_full` code.
         assert_eq!(AckRefusal::from(Refusal::Draining), AckRefusal::QueueFull);
         assert_eq!(AckRefusal::from(Refusal::Rejected), AckRefusal::QueueFull);
+        assert_eq!(
+            AckRefusal::from(Refusal::Unparseable),
+            AckRefusal::QueueFull
+        );
     }
 
     fn submission(tag: u8, seed: u8) -> Received {

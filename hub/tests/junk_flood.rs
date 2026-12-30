@@ -1,13 +1,13 @@
 //! A burst of junk against the queue's entry cap.
 //!
-//! Junk costs nothing to send: bytes that do not parse have no expiry and never
-//! reach the chain. These tests pin what one burst does. It fills the
-//! unverified lane for one flush window, and the proven lane stays open: a
-//! migration must carry proofs that verify, which junk cannot. The flush that
-//! offers the burst ends it: the node cannot parse the bytes, and that answer is
-//! a verdict. Before, the hub retried it, so one burst held the cap for
-//! `MAX_REQUEUE_ATTEMPTS` more flushes and reached every indexer that many more
-//! times.
+//! Bytes that do not parse are refused at the door and take no slot. Junk that
+//! parses and that no lane prices still costs nothing to send. These tests pin
+//! what one burst of it does. It fills the unverified lane for one flush
+//! window, and the proven lane stays open: a migration must carry proofs that
+//! verify, which junk cannot. The flush that offers the burst ends it when the
+//! node cannot parse the bytes: that answer is a verdict. Before, the hub
+//! retried it, so one burst held the cap for `MAX_REQUEUE_ATTEMPTS` more
+//! flushes and reached every indexer that many more times.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -17,12 +17,12 @@ use zero_indexer_hub::chain::ChainClient;
 use zero_indexer_hub::queue::{Admission, Queue, Refusal, UNVERIFIED_LANE_ENTRIES};
 
 mod common;
-use common::{spawn_mock_indexer, spawn_status_indexer};
+use common::{spawn_mock_indexer, spawn_status_indexer, unpriced};
 
 /// Low enough that the fixture clears admission whatever its expiry.
 const TIP: u32 = 100;
 
-/// The size of each junk payload. Before the lanes, 1024 of them, 64 KiB, a
+/// The size of each payload. Before the lanes, 1024 of them, 64 KiB, a
 /// thousandth of the queue's byte budget, filled its whole entry cap.
 const JUNK_BYTES: usize = 64;
 
@@ -38,10 +38,18 @@ const ZAINO_MALFORMED_INTERNAL: &str = "InternalServerError:%20error%20receiving
     backing%20node:%20critical%20error%20in%20backing%20block%20source:%20validator%20rejected%20\
     the%20query:%20malformed%20transaction:%20parse%20error:%20bad%20tx%20header";
 
-/// Distinct junk. An all-`0xff` header is an unknown transaction version.
-fn junk(i: usize) -> Vec<u8> {
+/// Distinct bytes that do not parse. An all-`0xff` header is an unknown
+/// transaction version.
+fn unparseable(i: usize) -> Vec<u8> {
     let mut bytes = vec![0xff; JUNK_BYTES];
     bytes[JUNK_BYTES - 8..].copy_from_slice(&(i as u64).to_le_bytes());
+    bytes
+}
+
+/// Distinct junk that parses: a transaction the hub cannot price.
+fn junk(i: usize) -> Vec<u8> {
+    let bytes = unpriced(i as u32);
+    assert_eq!(bytes.len(), JUNK_BYTES);
     bytes
 }
 
@@ -50,11 +58,33 @@ fn admit(queue: &Queue, tx: &[u8]) -> Admission {
     queue.admit(tx, TIP, params.flush_interval, params.mining_margin)
 }
 
-/// Fill the unverified lane with junk, every entry admitted without a txid.
+/// Fill the unverified lane with junk, every entry admitted.
 fn fill_with_junk(queue: &Queue) {
     for i in 0..UNVERIFIED_LANE_ENTRIES {
-        assert_eq!(admit(queue, &junk(i)), Admission::Admitted { txid: None });
+        assert!(matches!(
+            admit(queue, &junk(i)),
+            Admission::Admitted { txid: Some(_) }
+        ));
     }
+}
+
+#[test]
+fn a_burst_of_unparseable_bytes_is_refused_and_leaves_every_lane_open() {
+    let queue = Queue::new();
+    for i in 0..4 * UNVERIFIED_LANE_ENTRIES {
+        assert_eq!(
+            admit(&queue, &unparseable(i)),
+            Admission::Refused(Refusal::Unparseable)
+        );
+    }
+    assert!(queue.is_empty(), "no unparseable entry is held");
+
+    // The unverified lane still has every slot, and the proven lane is open.
+    fill_with_junk(&queue);
+    assert!(matches!(
+        admit(&queue, V6_ORCHARD_ONLY),
+        Admission::Admitted { txid: Some(_) }
+    ));
 }
 
 #[test]
@@ -96,7 +126,7 @@ async fn one_flush_ends_the_burst(indexer: SocketAddr, seen: Arc<Mutex<Vec<Vec<u
     assert!(queue.is_empty(), "no junk is held for the next flush");
     assert!(matches!(
         admit(&queue, &junk(UNVERIFIED_LANE_ENTRIES)),
-        Admission::Admitted { txid: None }
+        Admission::Admitted { txid: Some(_) }
     ));
 }
 

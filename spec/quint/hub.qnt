@@ -299,6 +299,8 @@ module hub {
       Refused(TipStale)
     else if (state.phase == Draining)
       Refused(HubDraining)
+    else if (not(parses(payload)))
+      Refused(NoParse)
     else if (not(survivesFlushAt(payload.expiry,
         state.nextFlushAt(state.admissionHeight(), state.admissionHoldFrom()), state.params.miningMargin)))
       Refused(ExpiryTooTight)

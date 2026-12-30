@@ -25,7 +25,7 @@ use zero_indexer_wire::{
 };
 
 mod common;
-use common::{spawn_hanging_indexer, spawn_mock_indexer_full, GetTx};
+use common::{spawn_hanging_indexer, spawn_mock_indexer_full, unpriced, GetTx};
 
 /// A real V6 carrying Orchard actions whose proofs verify (tests/proven_fixtures.rs).
 const V6_MIGRATION: &[u8] = include_bytes!("fixtures/v6_proven_a.bin");
@@ -175,7 +175,7 @@ async fn every_waiting_submission_is_admitted_across_many_tags() {
     let hub = test_hub(Some(TIP));
     let submissions = (0..64u8)
         .map(|i| {
-            let payload = vec![i; 64];
+            let payload = unpriced(u32::from(i));
             msg(
                 SenderTag([i % 16; 16]),
                 encode_submit(&nonce(i), &payload).unwrap().to_vec(),
@@ -190,17 +190,16 @@ async fn every_waiting_submission_is_admitted_across_many_tags() {
 }
 
 #[tokio::test]
-async fn an_unparseable_payload_is_admitted_not_refused() {
-    // REVIEW #5: the shim diverts what it could not read, so refusing an
-    // unparseable payload here would invert its fail-safe into a leak. It is
-    // queued and published like any other; the node is the only authority.
+async fn an_unparseable_payload_is_refused_and_not_queued() {
+    // REVIEW #5, amended: no node can decode these bytes, so they take no
+    // batch slot. The refusal has no wire code of its own.
     let hub = test_hub(Some(TIP));
     let frame = encode_submit(&nonce(3), &[0xab; 64]).unwrap().to_vec();
 
     let replies = run_round(hub.clone(), vec![msg(TAG, frame)]).await;
 
-    assert_eq!(ack(&replies[0]), AckKind::Accepted);
-    assert_eq!(hub.queue.len(), 1);
+    assert_eq!(ack(&replies[0]), AckKind::Refused(AckRefusal::QueueFull));
+    assert_eq!(hub.queue.len(), 0);
 }
 
 #[tokio::test]

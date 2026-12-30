@@ -29,10 +29,16 @@ module hubTest {
   /// A second signing of `pC`: different bytes, the same txid.
   pure val pCSigned = { ...pC, id: "c-signed" }
   pure val pTight = orchard("tight", Some(6))
-  pure val pJunk = { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
+  /// A transaction with no expiry and no proof that the hub can read.
+  pure val pJunk = { id: "junk", txid: Some("jj"), created: 1, expiry: None, class: TransparentOnly, spends: Set(), oversize: false, actions: 0 }
+  /// Bytes that no parser reads: no txid.
+  pure val pNoParse = { ...pJunk, id: "no-parse", txid: None, class: Unparseable }
+  /// A transaction with bytes after it. A parser that stops at its end
+  /// computes a txid; the shim's parser and the hub's fail.
+  pure val pTrailing = { ...pNoParse, id: "trailing", txid: Some("tt") }
 
-  pure val PAYLOADS = Set(pA, pB, pC, pTight, pJunk)
-  pure val REFUSALS = Set(TipStale, HubDraining, ExpiryTooTight, SpentProof, BatchFull)
+  pure val PAYLOADS = Set(pA, pB, pC, pTight, pJunk, pNoParse)
+  pure val REFUSALS = Set(TipStale, HubDraining, NoParse, ExpiryTooTight, SpentProof, BatchFull)
 
   /// The state after `input`.
   pure def after(state: HubState, input: HubInput): HubState =
@@ -146,7 +152,12 @@ module hubTest {
     assert(admission(holding, pA, false) == Duplicate),
     assert(admission(holding, pB, false) == Admitted),
     assert(admission(running(5), pA, false) == Admitted),
-    // An unparseable payload has no expiry and is admitted like any other.
+    // Bytes that do not parse are refused after the drain check and before
+    // expiry.
+    assert(Set(pNoParse, pTrailing, { ...pTight, class: Unparseable }).forall(payload =>
+      admission(running(5), payload, false) == Refused(NoParse))),
+    assert(admission(stale, pNoParse, false) == Refused(TipStale)),
+    // A transaction with no expiry and no proof is admitted like any other.
     assert(admission(running(5), pJunk, false) == Admitted),
     // Mined nullifiers refuse a payload with proofs, after expiry and before
     // the queue; a payload with no proofs to read is not refused for them.
@@ -191,8 +202,8 @@ module hubTest {
       .forall(answer =>
         outputOf(holding, LookupHInput({ nonce: 7, txid: "b", answer: answer }))
           == LookupReplyOutput({ nonce: 7, outcome: FromIndexer(answer) }))),
-    // A queued payload that does not parse is never hit.
-    assert(holding.queued().contains(pJunk) and not(holding.isQueuedTxid("junk"))),
+    // A queued payload is hit by its txid, never by its bytes' name.
+    assert(holding.queued().contains(pJunk) and holding.isQueuedTxid("jj") and not(holding.isQueuedTxid("junk"))),
     // Once the flush has taken the queue, the same lookup misses.
     assert(outputOf(flushing, LookupHInput({ nonce: 7, txid: "a", answer: INotFound }))
       == LookupReplyOutput({ nonce: 7, outcome: FromIndexer(INotFound) })),
@@ -200,18 +211,15 @@ module hubTest {
       after(state, LookupHInput({ nonce: 7, txid: "a", answer: INotFound })) == state)),
   }
 
-  /// Bytes the shim rejects for their trailing junk and the hub's parser
-  /// accepts: the shim diverts them, and the hub queues them under the txid it
-  /// computes, so a lookup by that txid is a queue hit.
-  pure val pTrailing = { ...pJunk, id: "trailing", txid: Some("tt") }
-
-  run trailingBytesAreQueuedAndHitTest =
-    val queued = running(5).after(submit(pTrailing))
+  /// The hub refuses a transaction with bytes after it and queues nothing, so
+  /// a lookup by the txid of the transaction misses.
+  run trailingBytesAreRefusedTest =
+    val offered = running(5).after(submit(pTrailing))
     all {
-      assert(admission(running(5), pTrailing, false) == Admitted),
-      assert(queued.isQueuedTxid("tt")),
-      assert(outputOf(queued, LookupHInput({ nonce: 7, txid: "tt", answer: INotFound }))
-        == LookupReplyOutput({ nonce: 7, outcome: QueueHit })),
+      assert(outputOf(running(5), submit(pTrailing)) == AckOutput({ nonce: 0, kind: Refused(NoParse) })),
+      assert(offered == running(5) and not(offered.isQueuedTxid("tt"))),
+      assert(outputOf(offered, LookupHInput({ nonce: 7, txid: "tt", answer: INotFound }))
+        == LookupReplyOutput({ nonce: 7, outcome: FromIndexer(INotFound) })),
     }
 
   // ------------------------------------------------------------------------
@@ -311,7 +319,7 @@ module hubTest {
   /// A flush at tip 5 that left four entries unjudged, with three resident.
   pure val pExpired = orchard("expired", Some(6))
   pure val pResident = orchard("resident", Some(9))
-  pure val pWornOut = { ...pJunk, id: "worn-out" }
+  pure val pWornOut = { ...pJunk, id: "worn-out", txid: Some("ww") }
   pure val pWornOutTight = { ...pExpired, id: "worn-out-tight" }
   pure val returning: HubState = {
     ...running(5),
@@ -451,7 +459,7 @@ module hubTest {
   // `REACH` is every hub state reachable from a starting hub under
   // `REACH_INPUTS`. The
   // properties below are exhaustive over it, for these parameters: two
-  // payloads, one with no txid and no expiry; tips 0, 4, 5, 6 and 9; every
+  // payloads, one with no proof and no expiry; tips 0, 4, 5, 6 and 9; every
   // verdict on either payload.
 
   pure val REACH_PAYLOADS = Set(pA, pJunk)
@@ -574,6 +582,11 @@ module hubTest {
     // accept, refuse
     assert(realises(running(5), submit(pA), { queue: Set(pA), held: Set() }, Some(AAck(WAccepted)))),
     assert(realises(draining, submit(pB), draining.project(), Some(AAck(WRefused(WQueueFull))))),
+    // refuse bytes that do not parse, which the abstract hub never accepts
+    assert(Set(pNoParse, pTrailing).forall(payload =>
+      realises(running(5), submit(payload), running(5).project(), Some(AAck(WRefused(WQueueFull)))))),
+    assert(Set(pNoParse, pTrailing).forall(payload =>
+      honestAnswers(emptyAHub, ASubmit(payload)).forall(answer => answer.hub == emptyAHub))),
     // take, settle, a retryable verdict that moves nothing
     assert(realises(holding.after(TipHInput(6)), FlushDueHInput, holding.project().take(), None)),
     assert(realises(flushing, verdict(pA, Accepted), flushing.project().settle(pA), None)),
