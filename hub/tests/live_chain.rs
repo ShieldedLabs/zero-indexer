@@ -255,27 +255,31 @@ async fn times_address_queries_from_a_real_indexer() {
     let results = calls.join_all().await;
     assert!(!results.is_empty(), "no query was sent");
 
-    let mut outcomes = std::collections::BTreeMap::new();
-    let (mut times, mut sizes) = (Vec::new(), Vec::new());
+    let sent = results.len();
+    let mut outcomes = std::collections::BTreeMap::<String, Vec<Duration>>::new();
+    let mut sizes = Vec::new();
     for (outcome, took, bytes) in results {
         if outcome == "ok" {
             sizes.push(bytes);
         }
-        *outcomes.entry(outcome).or_insert(0) += 1;
-        times.push(took);
+        outcomes.entry(outcome).or_default().push(took);
     }
-    times.sort();
     sizes.sort();
-    let time = |percent: usize| times[(times.len() - 1) * percent / 100];
-    println!("{} queries at {rate}/s: {outcomes:?}", times.len());
-    println!(
-        "time: mean {:?}, p50 {:?}, p95 {:?}, p99 {:?}, max {:?}; peak in flight {peak}",
-        times.iter().sum::<Duration>() / times.len() as u32,
-        time(50),
-        time(95),
-        time(99),
-        time(100),
-    );
+    println!("{sent} queries at {rate}/s; peak in flight {peak}");
+    // Per outcome: the limits are set from the mean of the `ok` row alone.
+    for (outcome, times) in &mut outcomes {
+        times.sort();
+        let time = |percent: usize| times[(times.len() - 1) * percent / 100];
+        println!(
+            "{outcome}: {} queries, time: mean {:?}, p50 {:?}, p95 {:?}, p99 {:?}, max {:?}",
+            times.len(),
+            times.iter().sum::<Duration>() / times.len() as u32,
+            time(50),
+            time(95),
+            time(99),
+            time(100),
+        );
+    }
     if !sizes.is_empty() {
         println!(
             "reply bytes: mean {}, p99 {}",
