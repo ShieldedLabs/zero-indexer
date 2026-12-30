@@ -75,14 +75,15 @@ const RPC_TIMEOUT: Duration = Duration::from_secs(10);
 /// `MAX_REQUEUE_ATTEMPTS`. On regtest, 64 in flight lost up to 25 members of a
 /// 112-member batch that way, and 32 lost none. The 8 free slots are for the
 /// hub's own `GetTransaction` lookups and nullifier sync. An address query is
-/// outside this sum: it can use a slot only while its request arrives.
+/// outside this sum: `server::MAX_QUERY_BYTES` keeps its request under the size
+/// that takes a slot ([`INDEXER_RECEIVE_SLOTS`]).
 const MAX_PUBLISHES_IN_FLIGHT: usize = 24;
 
 /// Zinder's receive pool: 32 requests at once, and a new client evicts an older
 /// one past that. A slot covers the arrival of a request and is free before the
 /// handler runs. From v0.38.0 an uncompressed request of 16 KiB or less takes no
 /// slot while a shared 32 MiB decode budget covers it, so the slots are for
-/// larger and compressed requests.
+/// larger and compressed requests. Before v0.38.0 every request takes one.
 const INDEXER_RECEIVE_SLOTS: usize = 32;
 
 /// How many lookups may be at the indexers at once, from every ingress path,
@@ -142,7 +143,7 @@ const MAX_SAPLING_SPENDS_PER_BLOCK: usize = 8192;
 /// buys an unbounded allocation in a fixed-size enclave, because the response
 /// was collected with no limit at all. Same value and same reasoning as the
 /// shim's `MAX_HUB_RESPONSE_BYTES`, which bounds the mirror-image hop.
-const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_INDEXER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// The HTTP/2 receive window of an indexer call, per stream and per
 /// connection: what an indexer can send ahead of what the hub has read. It
@@ -710,9 +711,9 @@ impl ChainClient {
     /// only if no endpoint answered.
     ///
     /// One endpoint at a time, unlike [`Self::get_transaction`]: wallets send
-    /// these queries on every sync, and a request can use one of the indexer's
-    /// receive slots while it arrives ([`INDEXER_RECEIVE_SLOTS`]), which the
-    /// flush's publishes also use.
+    /// these queries on every sync, and an indexer older than Zinder v0.38.0
+    /// uses one of its receive slots while a request arrives
+    /// ([`INDEXER_RECEIVE_SLOTS`]), which the flush's publishes also use.
     ///
     /// The server first polls this future once the query holds its slot, so
     /// `accepted_tip` is read after that wait, in which the tip can go stale.

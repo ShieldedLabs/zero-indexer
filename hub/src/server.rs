@@ -94,8 +94,12 @@ const MAX_CONCURRENT_HTTP_LOOKUPS: usize = 64;
 const QUERY_PATH_PREFIX: &str = "/query/";
 
 /// Ceiling on an address-query body. A wallet's address list is a few dozen
-/// addresses of about 36 bytes each; 64 KiB holds more than 1 800.
-const MAX_QUERY_BYTES: usize = 64 * 1024;
+/// addresses of about 37 bytes each; 15 KiB holds about 400.
+///
+/// Under the 16 KiB at which Zinder gives a request a receive slot
+/// (`chain::INDEXER_RECEIVE_SLOTS`), so queries cannot evict a flush's
+/// publishes. The last KiB is room for the hub's own encoding of the request.
+const MAX_QUERY_BYTES: usize = 15 * 1024;
 
 /// How many clearnet address queries may be in flight at once, apart from the
 /// lookups. Past the bound a query waits ([`QuerySlots`]). A slot frees when the
@@ -158,9 +162,10 @@ impl QuerySlots {
 /// Bytes of address-query replies the hub holds while it sends them. Each
 /// reply holds its length here until hyper has taken its last chunk or dropped
 /// it, and a reply that does not fit is refused `503`, so slow readers cannot
-/// pile up replies once their query slots are free. 64 MiB holds 16
-/// maximum-size replies.
-const MAX_REPLY_BYTES: usize = 64 * 1024 * 1024;
+/// pile up replies once their query slots are free. One maximum-size reply for
+/// each query in flight, 192 MiB, so a full set that ends together fits.
+const MAX_REPLY_BYTES: usize =
+    MAX_CONCURRENT_HTTP_QUERIES * crate::chain::MAX_INDEXER_RESPONSE_BYTES;
 
 /// Header carrying the gRPC status on a `200` address-query reply: `0` with
 /// the indexer's reply messages in the body, or a non-zero status with no body.

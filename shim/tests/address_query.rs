@@ -471,7 +471,7 @@ async fn an_oversized_request_is_refused_before_it_reaches_the_hub() {
     let shim = spawn_diverting_shim(backend, hub).await;
 
     let list = AddressList {
-        addresses: vec![ADDRESS.to_owned(); 2_000],
+        addresses: vec![ADDRESS.to_owned(); 500],
     };
     let reply = call(
         shim,

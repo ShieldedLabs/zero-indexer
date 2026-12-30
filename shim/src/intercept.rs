@@ -57,7 +57,7 @@ use zero_indexer_proto::service::{
 };
 
 use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
-use crate::hub::{HubTransport, Lookup, QueryReply, Submit};
+use crate::hub::{HubTransport, Lookup, QueryReply, Submit, MAX_HUB_RESPONSE_BYTES};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
     GRPC_DEADLINE_EXCEEDED, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_RESOURCE_EXHAUSTED,
@@ -149,9 +149,10 @@ impl QuerySlots {
 /// Bytes of address-query replies the shim holds at once, apart from
 /// [`BODY_BUDGET_BYTES`]. A wallet that does not read a reply keeps its charge
 /// until the response is dropped, so replies on the request budget let slow
-/// readers starve `SendTransaction` bodies. 64 MiB holds 16 maximum-size
-/// replies. A reply over the budget is answered UNAVAILABLE.
-const REPLY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// readers starve `SendTransaction` bodies. One maximum-size reply for each
+/// query in flight, 128 MiB, so a full set that ends together fits. A reply
+/// over the budget is answered UNAVAILABLE.
+const REPLY_BUDGET_BYTES: usize = MAX_ADDRESS_QUERIES_IN_FLIGHT * MAX_HUB_RESPONSE_BYTES;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -938,7 +939,7 @@ impl AddressMethod {
 
 /// Cap on a buffered transparent-address request: the hub's own cap. A
 /// wallet's address list is a few dozen addresses of about 36 bytes each.
-const MAX_ADDRESS_QUERY_BYTES: usize = 64 * 1024;
+const MAX_ADDRESS_QUERY_BYTES: usize = 15 * 1024;
 
 /// Handle a transparent-address method.
 ///

@@ -444,7 +444,7 @@ async fn other_methods_and_undecodable_requests_never_reach_the_indexer() {
     }
     let reply = query(&hub, "GetTaddressBalance", vec![0xff]).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    let reply = query(&hub, "GetTaddressBalance", vec![0; 64 * 1024 + 1]).await;
+    let reply = query(&hub, "GetTaddressBalance", vec![0; 15 * 1024 + 1]).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     let reply = send(&hub, "GET", "GetTaddressBalance", Vec::new()).await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);

@@ -84,7 +84,7 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Ceiling on a hub response body. A mined transaction is at most ~2 MB; this
 /// bounds memory against a misbehaving or hostile hub.
-const MAX_HUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_HUB_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
 /// A connection recipe to the hub. Cheap to clone.
 #[derive(Clone)]
