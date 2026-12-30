@@ -912,7 +912,10 @@ module hubMachine {
   /// this to it.
   pure val junk: Payload =
     { id: "junk", txid: None, created: 1, expiry: None, class: Unparseable, spends: Set(), oversize: false, actions: 0 }
-  pure val unknownUpgrade: HubConfig = { ...timely, payloads: Set(early, tight, junk), blockActions: None }
+  /// A transaction with no expiry and no proof that the hub can read.
+  pure val unpriced: Payload =
+    { id: "unpriced", txid: Some("unpriced"), created: 1, expiry: None, class: TransparentOnly, spends: Set(), oversize: false, actions: 0 }
+  pure val unknownUpgrade: HubConfig = { ...timely, payloads: Set(early, tight, junk, unpriced), blockActions: None }
 
   /// The flush-budget fix on `flakyTip`: a per-flush budget of 2, which
   /// holds `early` or `late`, one at a time, and a holdoff after each relay.

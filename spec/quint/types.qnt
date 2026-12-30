@@ -35,15 +35,16 @@ module types {
   ///
   /// - `id` stands for the bytes themselves, and so for their SHA-256, the key
   ///   a hub's queue uses.
-  /// - `txid` is what the hub's and the node's parser compute, absent when the
-  ///   bytes do not deserialise. Two payloads with different `id` and the same
-  ///   `txid` are twins: the txid does not commit to every byte (ZIP 244).
+  /// - `txid` is what a parser computes from the transaction at the start of
+  ///   the bytes, absent when they do not deserialise. Two payloads with
+  ///   different `id` and the same `txid` are twins: the txid does not commit
+  ///   to every byte (ZIP 244).
   /// - `created` is the chain height the wallet built the transaction at.
   /// - `expiry` is `nExpiryHeight`, absent when the transaction never expires
   ///   or does not parse.
   /// - `class` is what the shim's parser reads of the pools. It is independent
-  ///   of `txid`: the shim rejects trailing bytes that the hub's parser
-  ///   accepts.
+  ///   of `txid`: the shim's parser and the hub's reject a transaction with
+  ///   bytes after it, and such bytes keep the transaction's txid.
   /// - `spends` holds the txids whose transparent outputs the transaction
   ///   spends: its prevouts, without the output index. It is empty for a
   ///   coinbase and for a transaction with no transparent inputs. A node
@@ -74,6 +75,11 @@ module types {
       | None => true
       | Some(expiry) => expiry >= payload.created + minWalletExpiry
     }
+
+  /// Whether the parser that the shim and the hub share reads the bytes as
+  /// one whole transaction. The hub refuses a payload that fails this.
+  pure def parses(payload: Payload): bool =
+    payload.class != Unparseable and isSome(payload.txid)
 
   /// Whether the hub can read proofs in `payload`: it parses, carries a
   /// proof and has no transparent inputs. Only such a payload has bundle keys.
@@ -172,11 +178,13 @@ module types {
   // ------------------------------------------------------------------------
 
   /// Why a hub refuses a submission, in the order admission checks them.
+  /// `NoParse`: the bytes are not one whole transaction
+  /// (`Refusal::Unparseable`).
   /// `SpentProof`: the payload's proofs are mined, or this hub published them
   /// to a rejection or a mined verdict (`Refusal::Rejected`).
   /// `BatchFull`: the payload would take the batch past the per-flush budget
   /// of block capacity, when the hub has one.
-  type Refusal = TipStale | HubDraining | ExpiryTooTight | SpentProof | BatchFull
+  type Refusal = TipStale | HubDraining | NoParse | ExpiryTooTight | SpentProof | BatchFull
 
   /// A hub's decision on a submission. `Duplicate` is a success: the bytes are
   /// already queued here.

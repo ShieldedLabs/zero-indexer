@@ -177,39 +177,42 @@ module hubScenariosTest {
   // The unknown upgrade
   // ------------------------------------------------------------------------
 
-  /// A payload the hub cannot parse has no txid and no expiry. The expiry
-  /// rule never refuses it and never gives it up, so the attempt bound is the
-  /// only limit on its requeue: after the third unjudged flush it is dropped
-  /// as exhausted. On the way `tight`, acknowledged, is dropped as expired.
+  /// The hub refuses bytes it cannot parse. A transaction with no expiry
+  /// is admitted, and the expiry rule never gives it up, so the attempt bound
+  /// is the only limit on its requeue: after the third unjudged flush it is
+  /// dropped as exhausted. On the way `tight`, acknowledged, is dropped as
+  /// expired.
   run requeueAndDropTest =
     started(unknownUpgrade)
       .then(deliver(junk))
+      .expect(h.queue == Map() and not(owed.contains(junk)))
+      .then(deliver(unpriced))
       .then(block)
       .then(deliver(tight))
       .then(block)
       .then(flushBegin)
       // A fresh admission while the batch is out.
       .then(deliver(early))
-      .expect(h.queued() == Set(early) and h.inFlight() == Set(junk, tight))
-      .then(judge(junk, Retryable))
+      .expect(h.queued() == Set(early) and h.inFlight() == Set(unpriced, tight))
+      .then(judge(unpriced, Retryable))
       .then(judge(tight, Retryable))
       .expect(requeueReport == requeued(1, 1, 0))
       .then(flushEnd)
-      .expect(h.queue == Map(early -> 0, junk -> 1) and wRequeued)
+      .expect(h.queue == Map(early -> 0, unpriced -> 1) and wRequeued)
       .expect(owed.contains(tight) and not(ackedIsHeldOrSettled))
       .then(blocks(3))
       .then(flushBegin)
       .then(judge(early, Accepted))
-      .then(judge(junk, Retryable))
+      .then(judge(unpriced, Retryable))
       .then(flushEnd)
-      .expect(h.queue == Map(junk -> 2))
+      .expect(h.queue == Map(unpriced -> 2))
       // The third failure is one more than the attempts allowed.
       .then(blocks(3))
       .then(flushBegin)
-      .then(judge(junk, Retryable))
+      .then(judge(unpriced, Retryable))
       .expect(requeueReport == requeued(0, 0, 1))
       .then(flushEnd)
-      .expect(h.queue == Map() and owed.contains(junk))
+      .expect(h.queue == Map() and owed.contains(unpriced))
 
   // ------------------------------------------------------------------------
   // A tip reported behind the chain

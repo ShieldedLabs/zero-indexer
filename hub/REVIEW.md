@@ -96,7 +96,6 @@ transactions most likely to fail a hub parse were the ones that the shim
 diverted for that reason. A "reject malformed" rule turned that fail-safe into
 a leak. The cost of publishing junk is one wasted batch slot. A shim with a hub
 now refuses unparseable bytes (`send_transaction` in `shim/src/intercept.rs`).
-The hub rule is unchanged.
 
 **Amended: a failed proof is a refusal.** An external report showed the cost
 of this rule: free junk filled the entry cap for a flush window. The leak
@@ -116,15 +115,31 @@ changes are in `src/admission.rs` and `src/queue.rs`:
   with the node. Thus a proof against the sender's own tree verifies here. It
   still costs the sender a proof, and that is the purpose.
 - The entry cap has three lanes, by the cost to forge an entry: proven (448),
-  transparent-only (560) and unverified (16). The unverified lane holds
-  unparseable bytes, an unknown circuit era and a class that no honest shim
-  sends.
+  transparent-only (560) and unverified (16). The unverified lane holds a
+  transaction from a circuit era with no key, a shielded transaction with
+  transparent inputs and a class that no honest shim sends.
+
+**Amended: a parse failure is a refusal.** The rule protected bytes that a shim
+diverted because its parser failed. A shim with a hub diverts no such bytes
+now, so the rule covered only bytes that reach the hub with no shim. The hub
+queued them, and each flush published bytes that no node can decode. The hub
+now refuses bytes that are not one whole transaction, with `unparseable`
+(`Queue::admit` in `src/queue.rs`). The test is the shim's: the bytes
+deserialize with `zebra-chain`, and no byte follows the transaction. The hub
+differs from the shim in two ways. A shim with a hub also refuses an empty body
+and a spend in a retired format (V1 to V4). The hub answers an empty HTTP body
+with 400, and takes a V4 transaction that parses. The cost: a transaction
+version or consensus branch newer than the hub's parser is refused until the
+hub is rebuilt. A shim of the same build refuses the same bytes, and a daily
+job fails when the protocol library gains a network upgrade.
 
 The refusals at this time are these (the reason string, then the wire
 refusal if it is different):
 
 - a frame that does not decode (`bad_frame`, wire only);
 - a transaction larger than the frame (`too_large`);
+- bytes that are not one whole transaction (`unparseable`; `queue_full` on
+  the wire);
 - a full lane, byte budget, entry cap or flush budget, or busy verification
   or HTTP admission slots (`queue_full`);
 - the expiry admission rule (`expiry_too_tight`);

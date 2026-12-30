@@ -34,10 +34,11 @@ module abstractHub {
 
   /// An honest hub accepts a submission into its queue or refuses it under any
   /// code, and answers a lookup from its queue first and its indexer second.
+  /// It refuses bytes that do not parse.
   pure def honestAnswers(h: AHub, request: ARequest): Set[AAnswer] =
     match request {
       | ASubmit(payload) =>
-        WIRE_ACKS.map(ack =>
+        WIRE_ACKS.filter(ack => ack != WAccepted or parses(payload)).map(ack =>
           { hub: if (ack == WAccepted) { ...h, queue: h.queue.union(Set(payload)) } else h, reply: AAck(ack) })
       | ALookup(lookup) =>
         val hit = h.queue.exists(payload => payload.txid == Some(lookup.txid))
@@ -47,11 +48,13 @@ module abstractHub {
 
   /// A Byzantine hub answers a lookup with anything: a body from `universe` or
   /// none, at any height, or not found, or an error. A submission it accepts
-  /// or refuses as it likes, which the honest relation already allows; its ack
-  /// says which.
+  /// or refuses as it likes, bytes that do not parse included; its ack says
+  /// which.
   pure def byzantineAnswers(h: AHub, request: ARequest, universe: Set[Payload]): Set[AAnswer] =
     match request {
-      | ASubmit(_) => honestAnswers(h, request)
+      | ASubmit(payload) =>
+        WIRE_ACKS.map(ack =>
+          { hub: if (ack == WAccepted) { ...h, queue: h.queue.union(Set(payload)) } else h, reply: AAck(ack) })
       | ALookup(_) =>
         tuples(Set(None).union(universe.map(payload => Some(payload))), WIRE_HEIGHTS)
           .map(((body, claimed)) => WFound({ body: body, height: claimed }))

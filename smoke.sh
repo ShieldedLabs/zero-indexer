@@ -389,17 +389,16 @@ check_hub_submit_open() {
   # must answer -- NOT 404 (path closed: ZIH_HTTP_SUBMIT unset) and NOT 000
   # (unreachable), either of which means shims cannot divert to this hub.
   #
-  # A one-byte junk body gets 200, and that is CORRECT: the hub deliberately
-  # admits unparseable payloads rather than refusing them (see
-  # hub/tests/nym.rs an_unparseable_payload_is_admitted_not_refused), because a
-  # hub that answered "not a transaction" would be an oracle for what it can
-  # parse. So the pass condition is "the path answered like a submit path"; the
-  # smoke test never sends a real transaction here (that would put junk in a
-  # live batch), so it cannot and does not assert on the verdict.
+  # A one-byte junk body gets 200 with reason `unparseable`: the hub refuses
+  # bytes that are not one whole transaction and queues none of them (see
+  # hub/tests/serve.rs bytes_that_do_not_parse_are_refused_and_never_published),
+  # so this probe puts nothing in a live batch. The pass condition is "the path
+  # answered like a submit path"; the smoke test never sends a real transaction
+  # here, so it does not assert on the verdict.
   http_request POST "$HUB/" "$SMOKE_HTTP_TIMEOUT" "$HUB_PROTO" -H 'content-type: application/octet-stream' --data-binary x
   no_reply hub:submit-open && return
   case $CODE in
-    200|400|413|415) pass hub:submit-open "$CODE: the submit path is open (200 = junk admitted by design, not an error), ${SECS}s" ;;
+    200|400|413|415) pass hub:submit-open "$CODE: the submit path is open (200 = the junk probe was answered; the hub refuses it as unparseable), ${SECS}s" ;;
     404) fail hub:submit-open "404: submit path is CLOSED (ZIH_HTTP_SUBMIT unset?) -- shims cannot divert to this hub, ${SECS}s" ;;
     *)   fail hub:submit-open "unexpected $CODE, ${SECS}s ${CURL_ERR}" ;;
   esac
@@ -562,8 +561,7 @@ PY
 # it -- so the pair of calls proves admission end to end.
 #
 # It leaves the fixture in the hub's live queue. The next flush drops it on the
-# indexer's verdict, which is the same harmless thing `hub:submit-open` already
-# does with its junk bytes.
+# indexer's verdict.
 MIGRATION_FIXTURE=${SMOKE_FIXTURE:-$(dirname "$0")/shim/tests/fixtures/v6_migration.bin}
 
 check_shim_divert() {

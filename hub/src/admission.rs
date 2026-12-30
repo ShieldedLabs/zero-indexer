@@ -24,12 +24,15 @@
 //!   verifies no signature in this lane, Bonsai or ECDSA: a Bonsai signature
 //!   commits to the spent coin, which only the chain knows. A V7 transaction
 //!   states its fee (ZIP 248), so this lane gets the ZIP 317 fee check for V7.
-//! * [`Lane::Unverified`]: everything the hub cannot price. Bytes that do not
-//!   parse (REVIEW #5 still queues them), a transaction from a circuit era this
-//!   build has no key for, Sapling outputs with no spend and no Halo2 bundle,
-//!   an Orchard or Sapling transaction with transparent inputs, legacy or PQ
-//!   (ZIP 244 and ZIP 248 commit its shielded sighash to every spent coin,
-//!   which only the chain knows), and a class an honest shim never sends.
+//! * [`Lane::Unverified`]: every transaction the hub cannot price. A
+//!   transaction from a circuit era this build has no key for, Sapling outputs
+//!   with no spend and no Halo2 bundle, an Orchard or Sapling transaction with
+//!   transparent inputs, legacy or PQ (ZIP 244 and ZIP 248 commit its shielded
+//!   sighash to every spent coin, which only the chain knows), and a class an
+//!   honest shim never sends.
+//!
+//! Bytes that are not one whole transaction get no lane: the queue refuses
+//! them ([`Inspected::parsed`]).
 //!
 //! The anchor is the one public input left unchecked: whether the tree root the
 //! proof names is a root the chain ever had. That needs chain state and stays the
@@ -215,6 +218,12 @@ impl Inspected {
 }
 
 impl Inspected {
+    /// Whether the bytes are one whole transaction: they deserialize, and no
+    /// byte follows. The queue refuses a submission that is not.
+    pub fn parsed(&self) -> bool {
+        self.txid.is_some()
+    }
+
     /// Whether [`Self::verify`] has work to do.
     pub fn needs_proof(&self) -> bool {
         self.pending.is_some()
@@ -1581,6 +1590,56 @@ pub(crate) mod tests {
         bytes
     }
 
+    /// A 64-byte V5 transaction with one transparent output and no input.
+    /// It parses, no lane prices it, and it costs nothing to forge: free junk
+    /// for the unverified lane. `seed` is its value, and tells two apart.
+    pub(crate) fn unpriced(seed: u32) -> Vec<u8> {
+        use zcash_primitives::transaction::{TransactionData, TxVersion};
+        use zcash_protocol::consensus::{BlockHeight, BranchId};
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{Authorized, Bundle, TxOut};
+        use zebra_chain::transparent::Script;
+
+        let transparent = Bundle::from_legacy_parts(
+            vec![],
+            vec![TxOut::new(
+                Zatoshis::from_u64(u64::from(seed)).expect("a u32 is below the money cap"),
+                Script::new(&[0x51; 30]).into(),
+            )],
+            Authorized,
+        );
+        let mut bytes = Vec::new();
+        TransactionData::from_parts(
+            TxVersion::V5,
+            BranchId::Nu6_3,
+            0,
+            BlockHeight::from_u32(0),
+            Some(transparent),
+            None,
+            None,
+            None,
+        )
+        .expect("a V5 transaction builds")
+        .freeze()
+        .expect("a V5 transaction builds")
+        .write(&mut bytes)
+        .expect("writing to a Vec cannot fail");
+        bytes
+    }
+
+    #[test]
+    fn an_unpriced_transaction_parses_into_the_unverified_lane() {
+        let bytes = unpriced(7);
+        assert_eq!(bytes.len(), 64, "queue tests count on this size");
+        let inspected = inspect(&bytes);
+        assert!(inspected.parsed());
+        assert_eq!(inspected.lane, Lane::Unverified);
+        assert_eq!(inspected.expiry, None);
+        assert_eq!(inspected.shielded_cost, 0);
+        assert!(inspected.bundle_keys.is_empty() && !inspected.needs_proof());
+        assert_ne!(inspect(&unpriced(8)).txid, inspected.txid);
+    }
+
     #[test]
     fn a_transparent_input_keeps_a_valid_bundle_out_of_the_proven_lane() {
         // The sighash would need the prevout, so the signatures cannot be
@@ -1690,6 +1749,18 @@ pub(crate) mod tests {
         padded.extend_from_slice(&[0; 16]);
         for bytes in [&[0x42; 64][..], &padded, TRANSPARENT_ONLY] {
             assert_eq!(inspect(bytes).shielded_cost, 0);
+        }
+    }
+
+    #[test]
+    fn only_one_whole_transaction_is_parsed() {
+        let mut padded = PROVEN_A.to_vec();
+        padded.push(0);
+        for bytes in [&[0x42; 64][..], &[0xff; 64], &[0x05], &padded] {
+            assert!(!inspect(bytes).parsed());
+        }
+        for bytes in [PROVEN_A, TRANSPARENT_ONLY, SAPLING_OUTPUTS_ONLY] {
+            assert!(inspect(bytes).parsed());
         }
     }
 

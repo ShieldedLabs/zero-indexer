@@ -8,13 +8,12 @@
 //!
 //! Safety rails from `REVIEW.md` that bind on this path:
 //!
-//! * **A parse failure is never a refusal (#5).** The rule dates from a shim
-//!   that diverted what it could not read. The shim now refuses those bytes.
-//!   The hub still queues them, in the small unverified lane. Amended
-//!   2026-10-28: a submission that touches Orchard or Sapling must carry Halo2
-//!   or Groth16 proofs that verify ([`crate::admission`]), so junk costs its
-//!   sender a proof. Everything
-//!   that needs chain state stays with `sendrawtransaction` at the node.
+//! * **A parse failure is a refusal (#5, amended).** Bytes that are not one
+//!   whole transaction are refused `unparseable`, as the shim refuses them. A
+//!   submission that touches Orchard or Sapling must carry Halo2 or Groth16
+//!   proofs that verify ([`crate::admission`]), so junk costs its sender a
+//!   proof. Everything that needs chain state stays with
+//!   `sendrawtransaction` at the node.
 //! * **Never log a txid or a transaction body (#157).** In an enclave the log
 //!   reaches the parent host, and the txid is the one fact this system exists to
 //!   withhold. Only counts and dispositions are logged.
@@ -473,11 +472,10 @@ impl Hub {
     /// drift from the HTTP path.
     ///
     /// `Ok(txid)` means the hub holds these bytes and will publish them; the txid
-    /// is computed from the bytes and is `None` when they did not parse (queued
-    /// and published regardless, REVIEW #5). `Err(refusal)` is a typed refusal
-    /// the caller renders in its own wire shape, `Rejected` among them when a
-    /// proof fails. It must never be answered by handing the migration to the
-    /// operator.
+    /// is computed from the bytes. `Err(refusal)` is a typed refusal the caller
+    /// renders in its own wire shape: `Unparseable` when the bytes are not one
+    /// whole transaction (REVIEW #5), `Rejected` when a proof fails. It must
+    /// never be answered by handing the migration to the operator.
     pub async fn admit(&self, tx_bytes: &[u8]) -> Result<Option<String>, Refusal> {
         // A stale tip means neither the flush schedule nor the expiry check can
         // be trusted, so admission stops. Fail-closed: the shim holds and
@@ -519,12 +517,8 @@ impl Hub {
                 // the host does not already see; in Nym mode it is the one thing
                 // the mixnet was hiding from the host. The aggregate the design
                 // wants -- how many were admitted -- is logged once per flush by
-                // the batcher. Whether this one parsed stays as the single
-                // telemetry bit, at debug.
-                tracing::debug!(
-                    parseable = txid.is_some(),
-                    "migration admitted to the batch"
-                );
+                // the batcher.
+                tracing::debug!("migration admitted to the batch");
                 Ok(txid)
             }
             Admission::Refused(refusal) => {
@@ -1382,7 +1376,10 @@ mod tests {
             .collect();
         assert!(hub.http_slot().is_none(), "past the cap HTTP is refused");
         // The Nym listener admits through `admit` alone.
-        assert!(hub.admit(&[0; 64]).await.is_ok());
+        assert!(hub
+            .admit(&crate::admission::tests::unpriced(0))
+            .await
+            .is_ok());
         drop(held);
         assert!(hub.http_slot().is_some());
     }
