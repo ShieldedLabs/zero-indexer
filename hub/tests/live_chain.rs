@@ -288,3 +288,59 @@ async fn times_address_queries_from_a_real_indexer() {
         );
     }
 }
+
+/// Publishes one batch as a flush does, through `broadcast_batch`, and prints
+/// the verdicts and the time of the whole batch. Run it beside a query load to
+/// measure flush safety.
+///
+/// It publishes each transaction, so it runs only with `ZIH_TEST_BATCH`, a file
+/// of one raw transaction in hex per line. On mainnet, use copies of mined
+/// transactions. From v0.38.0 Zinder gives a receive slot only to a request
+/// over 16 KiB, so the output has the count of those. The verdicts print
+/// without the node's text.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "publishes transactions; set ZIH_TEST_INDEXER and ZIH_TEST_BATCH"]
+async fn publishes_a_batch_to_a_real_indexer() {
+    let Ok(path) = std::env::var("ZIH_TEST_BATCH") else {
+        println!("skipped: ZIH_TEST_BATCH is not set");
+        return;
+    };
+    let txs: Vec<Vec<u8>> = std::fs::read_to_string(path)
+        .expect("a readable batch file")
+        .lines()
+        .map(|line| hex::decode(line.trim()).expect("one hex transaction per line"))
+        .collect();
+    assert!(!txs.is_empty(), "the batch file is empty");
+    let (_, client) = real_indexer();
+
+    let started = std::time::Instant::now();
+    let outcomes = client.broadcast_batch(&txs).await;
+    let took = started.elapsed();
+
+    let large = txs.iter().filter(|tx| tx.len() > 16 * 1024).count();
+    println!(
+        "{} transactions in {took:?}, {large} over 16 KiB",
+        txs.len()
+    );
+    let mut verdicts = std::collections::BTreeMap::<String, usize>::new();
+    for outcome in outcomes {
+        let verdict = match outcome {
+            Publish::Accepted { .. } => "accepted".to_owned(),
+            Publish::AlreadyKnown => "already known".to_owned(),
+            Publish::AlreadyMined => "already mined".to_owned(),
+            Publish::Rejected { .. } => "rejected".to_owned(),
+            Publish::Anchor => "unknown anchor".to_owned(),
+            Publish::Retryable { reason } => format!("to retry, {reason}"),
+        };
+        *verdicts.entry(verdict).or_default() += 1;
+    }
+    for (verdict, count) in &verdicts {
+        println!("{verdict}: {count}");
+    }
+    assert!(
+        !verdicts
+            .keys()
+            .any(|verdict| verdict.starts_with("to retry")),
+        "a flush puts these members back for a later batch"
+    );
+}
