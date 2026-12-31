@@ -70,7 +70,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tonic_web::GrpcWebLayer;
 use tower_http::cors::{self, CorsLayer};
 
-use crate::intercept;
+use crate::hub::MAX_HUB_RESPONSE_BYTES;
+use crate::intercept::{
+    self, BODY_BUDGET_BYTES, MAX_ADDRESS_QUERIES_IN_FLIGHT, REPLY_BUDGET_BYTES,
+};
 use crate::tls::{BackendTls, ServerTls};
 use crate::BoxError;
 
@@ -307,6 +310,18 @@ const MAX_INFLIGHT_CONNECTIONS: usize = 256;
 /// one shim connection, and Go's HTTP/2 client opens another connection when
 /// one reaches this limit.
 const MAX_CONCURRENT_STREAMS: u32 = 32;
+
+/// The enclave's memory, `memory_mb` in `deploy/caution/caution.hcl.tmpl`. The
+/// sum below is the 1152 MiB of the comment above.
+const ENCLAVE_MEMORY_BYTES: usize = 2048 * 1024 * 1024;
+const _: () = assert!(
+    MAX_INFLIGHT_CONNECTIONS
+        * (UPSTREAM_CONNECTION_WINDOW as usize + MAX_CONCURRENT_STREAMS as usize * 2 * SEND_BUFFER)
+        + BODY_BUDGET_BYTES
+        + REPLY_BUDGET_BYTES
+        + MAX_ADDRESS_QUERIES_IN_FLIGHT * 2 * MAX_HUB_RESPONSE_BYTES
+        <= ENCLAVE_MEMORY_BYTES
+);
 
 /// How long the accept loop pauses after a file-descriptor exhaustion error, so
 /// it does not spin at full tilt while the process is out of descriptors.

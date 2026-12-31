@@ -108,7 +108,7 @@ impl Diversion {
 ///
 /// PROVISIONAL: the mean query time is an assumed 0.3 s. That time is
 /// unmeasured. Set this limit and the hub's again from the measured time.
-const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 32;
+pub(crate) const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 32;
 
 /// How many address queries may wait for one of those slots. Wallets sync when
 /// a block arrives, so queries come in bursts, and one refused query ends a
@@ -152,7 +152,7 @@ impl QuerySlots {
 /// readers starve `SendTransaction` bodies. One maximum-size reply for each
 /// query in flight, 128 MiB, so a full set that ends together fits. A reply
 /// over the budget is answered UNAVAILABLE.
-const REPLY_BUDGET_BYTES: usize = MAX_ADDRESS_QUERIES_IN_FLIGHT * MAX_HUB_RESPONSE_BYTES;
+pub(crate) const REPLY_BUDGET_BYTES: usize = MAX_ADDRESS_QUERIES_IN_FLIGHT * MAX_HUB_RESPONSE_BYTES;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -205,7 +205,7 @@ pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// and its decoded copy), or thousands of ordinary ones. To keep it spent, a
 /// client must deliver about 256 MiB every 30 s. Not configurable, for the same
 /// reason as `MAX_INFLIGHT_CONNECTIONS`.
-const BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// The least time between two "budget spent" warnings. A flood refuses many
 /// requests a second, and one line per refusal would bury the log.
