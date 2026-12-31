@@ -45,6 +45,17 @@ changelog under `zero-indexer`.
 
 ### Changed
 
+- The hub refuses bytes that are not one whole transaction, with the reason
+  `unparseable` (REVIEW #5, amended). It queued them in the unverified lane
+  and published them at the next flush, and no node can decode them. The test
+  is the shim's: the bytes deserialize, and no byte follows the transaction.
+  The unverified lane still takes a transaction that parses and that the hub
+  cannot price. A transaction version or consensus branch newer than the hub's
+  parser is refused until the hub is rebuilt. Over HTTP the reason reaches the
+  submitter. Over the mixnet the refusal goes on the wire as `queue_full`, and
+  the shim answers success at dispatch, so no refusal reaches a wallet. The
+  one-byte probe that `smoke.sh` posts to a clearnet hub is refused too, so a
+  smoke run leaves nothing in a batch.
 - A hub with a stale tip holds its batch (#42). The free-running cadence clock
   is gone: the schedule runs on the highest tip that the hub has adopted, so
   the hub starts no flush until a new high. A held migration can pass its

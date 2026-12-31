@@ -27,7 +27,7 @@ use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::{self, Hub, ServeOptions};
 
 mod common;
-use common::{spawn_mock_indexer, spawn_mock_indexer_full, GetTx};
+use common::{spawn_mock_indexer, spawn_mock_indexer_full, unpriced, GetTx};
 
 /// A height low enough that any realistic fixture expiry clears the admission
 /// deadline, so these tests exercise batching rather than expiry arithmetic.
@@ -160,9 +160,9 @@ async fn a_submission_is_held_and_does_not_reach_a_node_until_the_flush() {
     let indexer = spawn_mock_indexer(0, txid, seen.clone()).await;
     let hub = spawn_hub(indexer).await;
 
-    // Arbitrary bytes: the re-parse is telemetry only, so an unparseable body is
-    // still queued and published (REVIEW #5).
-    let v = post_json(&hub.addr, vec![0x01, 0x02, 0x03]).await;
+    // A transaction the hub cannot price is still queued and published: the
+    // node is the judge of everything that needs chain state.
+    let v = post_json(&hub.addr, unpriced(1)).await;
     assert_eq!(v["disposition"], "accepted");
 
     // Accepted by the hub, and NOT on the network.
@@ -173,7 +173,34 @@ async fn a_submission_is_held_and_does_not_reach_a_node_until_the_flush() {
 
     // Only the flush publishes it.
     assert_eq!(hub.flush().await, 1);
-    assert_eq!(seen.lock().unwrap().as_slice(), &[vec![0x01u8, 0x02, 0x03]]);
+    assert_eq!(seen.lock().unwrap().as_slice(), &[unpriced(1)]);
+}
+
+#[tokio::test]
+async fn bytes_that_do_not_parse_are_refused_and_never_published() {
+    // REVIEW #5, amended: no node can decode these bytes, so they take no
+    // batch slot. Bare or in a `SubmitV1` frame, and a transaction with one
+    // byte after it.
+    let seen: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let indexer = spawn_mock_indexer(0, "aa", seen.clone()).await;
+    let hub = spawn_hub(indexer).await;
+
+    let junk = vec![0xab; 64];
+    let framed = zero_indexer_wire::encode_submit(&[7; zero_indexer_wire::NONCE_BYTES], &junk)
+        .unwrap()
+        .to_vec();
+    let mut trailing = include_bytes!("fixtures/v6_proven_a.bin").to_vec();
+    trailing.push(0);
+    for body in [junk, framed, vec![0x01, 0x02, 0x03], trailing] {
+        let v = post_json(&hub.addr, body).await;
+        assert_eq!(v["disposition"], "rejected");
+        assert_eq!(v["reason"], "unparseable");
+        assert_eq!(v["txid"], serde_json::Value::Null);
+    }
+
+    assert_eq!(hub.queue.len(), 0);
+    assert_eq!(hub.flush().await, 0);
+    assert!(seen.lock().unwrap().is_empty(), "nothing reached a node");
 }
 
 #[tokio::test]
@@ -182,8 +209,8 @@ async fn a_whole_batch_is_published_together_on_one_flush() {
     let indexer = spawn_mock_indexer(0, "aa", seen.clone()).await;
     let hub = spawn_hub(indexer).await;
 
-    for i in 1u8..=5 {
-        let v = post_json(&hub.addr, vec![i; 8]).await;
+    for i in 1..=5 {
+        let v = post_json(&hub.addr, unpriced(i)).await;
         assert_eq!(v["disposition"], "accepted");
     }
     assert!(
@@ -208,7 +235,7 @@ async fn a_second_flush_republishes_nothing() {
     let indexer = spawn_mock_indexer(0, "aa", seen.clone()).await;
     let hub = spawn_hub(indexer).await;
 
-    let _ = post_json(&hub.addr, vec![0x42; 8]).await;
+    let _ = post_json(&hub.addr, unpriced(0x42)).await;
     assert_eq!(hub.flush().await, 1);
     assert_eq!(seen.lock().unwrap().len(), 1);
 
@@ -224,8 +251,8 @@ async fn a_resubmission_of_identical_bytes_does_not_inflate_the_batch() {
     let indexer = spawn_mock_indexer(0, "aa", seen.clone()).await;
     let hub = spawn_hub(indexer).await;
 
-    let first = post_json(&hub.addr, vec![0x07; 8]).await;
-    let second = post_json(&hub.addr, vec![0x07; 8]).await;
+    let first = post_json(&hub.addr, unpriced(7)).await;
+    let second = post_json(&hub.addr, unpriced(7)).await;
     assert_eq!(first["disposition"], "accepted");
     assert_eq!(
         second["disposition"], "accepted",
@@ -245,7 +272,7 @@ async fn already_known_at_the_node_counts_toward_the_achieved_batch_size() {
     let indexer = spawn_mock_indexer(-25, "txn-already-known", seen.clone()).await;
     let hub = spawn_hub(indexer).await;
 
-    let _ = post_json(&hub.addr, vec![0xde, 0xad, 0xbe, 0xef]).await;
+    let _ = post_json(&hub.addr, unpriced(0)).await;
     assert_eq!(
         hub.flush().await,
         1,
@@ -340,7 +367,8 @@ async fn a_stale_tip_stops_admission_rather_than_forcing_a_flush() {
         },
     ));
 
-    let v = post_json(&addr, vec![0x01, 0x02, 0x03]).await;
+    // A transaction that a hub with a fresh tip admits.
+    let v = post_json(&addr, unpriced(1)).await;
     assert_eq!(v["disposition"], "rejected");
     assert_eq!(v["reason"], "tip_stale");
     assert_eq!(queue.len(), 0);

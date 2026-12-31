@@ -21,6 +21,9 @@ use zero_indexer_hub::queue::Queue;
 use zero_indexer_hub::server::Hub;
 use zero_indexer_wire::{encode_lookup, encode_submit, MAX_LOOKUP_HASH_BYTES, MAX_NYM_TX_BYTES};
 
+mod common;
+use common::unpriced;
+
 /// A `tracing` writer that keeps everything in memory.
 #[derive(Clone, Default)]
 struct Capture(Arc<Mutex<Vec<u8>>>);
@@ -64,13 +67,13 @@ async fn the_listener_logs_counts_and_reasons_but_never_a_txid_tag_or_nonce() {
     let tip = Arc::new(TipTracker::new(TipGuard::Unguarded));
     tip.observe(&[100]);
     let chain = Arc::new(ChainClient::new(vec!["127.0.0.1:1".parse().unwrap()], None).unwrap());
-    let hub = Hub::new(queue, tip, BatchParams::default(), chain);
+    let hub = Hub::new(queue.clone(), tip, BatchParams::default(), chain);
 
     // Distinctive byte patterns so their hex would be obvious in the log if it
     // ever leaked: the sender tag, the good frame's nonce, the bad frame's
     // nonce, the lookup nonces, and the queried hash.
     let tag = SenderTag([0xab; 16]);
-    let good = encode_submit(&[0xcd; 16], &[0x11; 80]).unwrap().to_vec();
+    let good = encode_submit(&[0xcd; 16], &unpriced(1)).unwrap().to_vec();
     let mut bad = encode_submit(&[0xef; 16], &[0x22; 80]).unwrap().to_vec();
     bad[20..24].copy_from_slice(&((MAX_NYM_TX_BYTES + 1) as u32).to_be_bytes());
     // A well-formed lookup (its error arm logs at debug, below this subscriber's
@@ -113,6 +116,9 @@ async fn the_listener_logs_counts_and_reasons_but_never_a_txid_tag_or_nonce() {
     drop(in_tx);
     // Drain so everything is fully processed and its log lines are on the page.
     while out_rx.recv().await.is_some() {}
+
+    // The good frame carries a transaction that parses, so the hub holds it.
+    assert_eq!(queue.len(), 1, "the good frame is admitted");
 
     let log = capture.text();
 

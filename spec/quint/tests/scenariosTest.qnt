@@ -109,14 +109,24 @@ module scenariosTest {
       .expect(lastEvent == Got({ query: "early", obs: Unavailable, via: None }))
       .expect(s.shim.waiters == Map() and lookupValidityPerHub)
 
-  /// A queued payload the hub cannot parse has no txid to be found by.
-  run unparseableIsQueuedAndMissedTest =
+  /// The hub refuses bytes it cannot parse. The model's shim diverted them
+  /// and told the wallet ok, so the wallet's lookup is told not found.
+  run unparseableIsRefusedAndMissedTest =
     initBaseline
-      .then(submitTo(0, junk))
-      .expect(lastEvent == Sent({ input: Clean(junk), obs: SentOk }) and s.hub.queue == Set(junk))
+      .then(sendToHub(junk))
+      .expect(lastEvent == Sent({ input: Clean(junk), obs: SentOk }))
+      .then(answerSubmitFrom(ShimAddr, 0, junk, WRefused(WQueueFull)))
+      .expect(s.hub == emptyAHub)
       .then(lookUp(1, "junk"))
       .expect(lastEvent == Got({ query: "junk", obs: NotFound, via: Some(1) }))
       .expect(wUnparseableMissed and lookupValidityPerHub)
+
+  /// An honest hub has no step that queues bytes it cannot parse.
+  run unparseableIsNeverQueuedTest =
+    initBaseline
+      .then(sendToHub(junk))
+      .then(deliverSubmit(0, junk))
+      .fail()
 
   // ------------------------------------------------------------------------
   // K1. Told ok, and no hub ever has it

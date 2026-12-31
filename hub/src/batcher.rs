@@ -1445,10 +1445,10 @@ mod tests {
     const N: u32 = FLUSH_INTERVAL_BLOCKS;
     const MARGIN: u32 = MINING_MARGIN;
 
-    /// A payload that will not deserialize as a transaction, so it has no expiry
-    /// and is admissible at any tip.
+    /// Free junk: a transaction that no lane prices. It has no expiry, so it
+    /// is admissible at any tip.
     fn junk(seed: u8) -> Vec<u8> {
-        vec![seed; 64]
+        crate::admission::tests::unpriced(u32::from(seed))
     }
 
     /// A tip tracker parked at [`TIP`], which is the height `queue_holding`

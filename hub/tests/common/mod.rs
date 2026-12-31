@@ -297,6 +297,43 @@ pub async fn spawn_receive_limited_indexer(
     addr
 }
 
+/// Free junk: a 64-byte V5 transaction with one transparent output and no
+/// input. It parses, and the hub cannot price it, so it lands in the
+/// unverified lane. `seed` is its value, and tells two apart.
+pub fn unpriced(seed: u32) -> Vec<u8> {
+    use zcash_primitives::transaction::{TransactionData, TxVersion};
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
+    use zcash_protocol::value::Zatoshis;
+    use zcash_transparent::bundle::{Authorized, Bundle, TxOut};
+    use zebra_chain::transparent::Script;
+
+    let transparent = Bundle::from_legacy_parts(
+        vec![],
+        vec![TxOut::new(
+            Zatoshis::from_u64(u64::from(seed)).unwrap(),
+            Script::new(&[0x51; 30]).into(),
+        )],
+        Authorized,
+    );
+    let mut bytes = Vec::new();
+    TransactionData::from_parts(
+        TxVersion::V5,
+        BranchId::Nu6_3,
+        0,
+        BlockHeight::from_u32(0),
+        Some(transparent),
+        None,
+        None,
+        None,
+    )
+    .unwrap()
+    .freeze()
+    .unwrap()
+    .write(&mut bytes)
+    .unwrap();
+    bytes
+}
+
 /// A trailers-only gRPC NOT_FOUND (status in the headers, empty body), the shape
 /// lightwalletd returns for an unknown txid.
 fn grpc_not_found() -> Response<BoxBody<Bytes, Infallible>> {

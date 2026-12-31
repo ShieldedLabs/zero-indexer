@@ -365,8 +365,8 @@ job reaches baseline step 40 \
   vOperatorBlind vQueuedBytesConfidential vForwardedSpendsNoDiverted \
   -- $BASELINE_HOLDS
 # G3's antecedent, and the wallet observations a quiet run reaches: pending,
-# served from the mempool, served from a block, and an unparseable payload
-# missed while it is still queued.
+# served from the mempool, served from a block, and bytes that do not parse
+# told ok and then not found.
 job reaches baseline quietStep 80 \
   wPending wTxInMempool wTxMined wUnparseableMissed \
   vTxidAuthenticity \

@@ -1341,7 +1341,7 @@ fn classify_publish_failure(err: &BoxError) -> Publish {
 /// and is dropped by the batcher, not retried: the indexer answered OK with a
 /// non-zero code, which is exactly how lightwalletd and zaino relay the node
 /// saying no, and offering the same bytes again would buy the same answer every
-/// flush until expiry (or forever, for an unparseable payload).
+/// flush until expiry (or forever, for a transaction with no expiry).
 /// Node rejections that CANNOT become acceptances by waiting, so re-offering the
 /// same bytes buys the same answer at every flush.
 ///

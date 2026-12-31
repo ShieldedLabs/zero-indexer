@@ -20,13 +20,11 @@
 //!   therefore the wrong identity for a byte-level dedup, and a submitter-chosen
 //!   key would let an attacker suppress someone else's entry by colliding with
 //!   it. A payload hash is unforgeable by the submitter.
-//! * **A parse failure is never a refusal (#5, amended 2026-10-28).** The
-//!   rule dates from a shim that diverted what it could not read. The shim
-//!   now refuses those bytes; the hub rule stays. Unparseable payloads are
-//!   queued with `expiry = None` and published, in the small unverified lane.
-//!   The amendment: a submission that touches Orchard or Sapling must carry
-//!   proofs that verify ([`crate::admission`]), so junk costs its sender a
-//!   proof. The node
+//! * **A parse failure is a refusal (#5, amended).** Bytes that are not one
+//!   whole transaction are refused `unparseable`: no node can decode them, so
+//!   a batch slot for them buys nothing. The shim refuses the same bytes. A
+//!   submission that touches Orchard or Sapling must carry proofs that verify
+//!   ([`crate::admission`]), so junk costs its sender a proof. The node
 //!   remains the only authority on everything that needs chain state.
 //! * **Three lanes, one cap.** The entry cap is split by what a submission
 //!   costs to forge: proven, transparent-only, and unverified. Free junk fills
@@ -138,9 +136,9 @@ const _: () = assert!(
 /// counts against the cap. `OPERATORS.md` gives the time.
 pub const TRANSPARENT_LANE_ENTRIES: usize = 560;
 
-/// The share for what the hub cannot price: unparseable bytes (REVIEW #5), a
-/// circuit era this build has no key for, a class no honest shim sends. Honest
-/// traffic here is close to zero while hub and shim share one parser.
+/// The share for transactions the hub cannot price: a circuit era this build
+/// has no key for, a shielded transaction with transparent inputs, a class no
+/// honest shim sends. Honest traffic here is close to zero.
 pub const UNVERIFIED_LANE_ENTRIES: usize = 16;
 
 /// Total ENTRIES the queue will hold, independently of their size.
@@ -233,6 +231,12 @@ pub enum Refusal {
     ExpiryTooTight,
     /// Larger than the fixed frame. Cannot be batched without leaking its size.
     TooLarge,
+    /// The bytes are not one whole transaction, by this build's parser: they
+    /// do not deserialize, or bytes follow the transaction. No node decodes
+    /// them. A transaction version newer than this build is refused too, until
+    /// the hub is rebuilt. Over HTTP the reason is `unparseable`; on the wire
+    /// it shares `Full`'s code for the reason [`Refusal::Draining`] gives.
+    Unparseable,
     /// The hub cannot take it now: a lane, the byte budget, the entry cap or
     /// the flush budget is full, or no verification or HTTP slot is free.
     Full,
@@ -265,6 +269,7 @@ impl Refusal {
         match self {
             Refusal::ExpiryTooTight => "expiry_too_tight",
             Refusal::TooLarge => "too_large",
+            Refusal::Unparseable => "unparseable",
             Refusal::Full => "queue_full",
             Refusal::TipStale => "tip_stale",
             Refusal::Draining => "draining",
@@ -277,7 +282,7 @@ impl Refusal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Admission {
     /// Held for the next flush. The txid is computed from the bytes, not
-    /// supplied by the submitter, and is `None` when the payload did not parse.
+    /// supplied by the submitter.
     Admitted {
         txid: Option<String>,
     },
@@ -360,8 +365,7 @@ pub(crate) fn watch_prefixes(entry: &Entry) -> Option<Watched> {
 pub struct Entry {
     /// `sha256(tx_bytes)`. The dedup identity, unforgeable by the submitter.
     pub(crate) key: [u8; 32],
-    /// Computed by the hub from the bytes. `None` when the payload did not
-    /// parse, which is queued and published like any other.
+    /// Computed by the hub from the bytes. Every admitted entry has one.
     pub(crate) txid: Option<String>,
     /// `None` means NO expiry, i.e. infinitely far away. Never fold this to 0:
     /// under an `expiry >= bound` test that would reject every legal no-expiry
@@ -703,8 +707,8 @@ impl Inner {
     }
 
     /// The txid of the entry that holds this bundle key, resident or still
-    /// in flight. `None` means nobody holds it; `Some(None)` means a keyless
-    /// or unparseable holder.
+    /// in flight. `None` means nobody holds it; `Some(None)` means a holder
+    /// with no txid.
     fn holder_txid(&self, bundle_key: &[u8; 32]) -> Option<Option<String>> {
         if let Some(held) = self.bundle_keys.get(bundle_key) {
             return Some(self.entries.get(held).and_then(|entry| entry.txid.clone()));
@@ -1495,9 +1499,11 @@ impl Queue {
             return Admission::Refused(Refusal::TooLarge);
         }
 
-        // A parse failure is never a refusal (REVIEW #5): such a payload is
-        // admitted with no txid and no expiry, in the unverified lane.
         let inspected = admission::inspect(tx_bytes);
+        // Bytes no node can decode take no slot (REVIEW #5, amended).
+        if !inspected.parsed() {
+            return Admission::Refused(Refusal::Unparseable);
+        }
 
         // Cheap byte-static checks before proof verification: refuse
         // transactions that fail zebra-chain's ZIP 317 mempool fee rules, and
@@ -1978,9 +1984,9 @@ mod tests {
         let _ = survives_next_flush(Some(0), u32::MAX, N, MARGIN);
     }
 
-    /// A minimal payload that will not deserialize as a transaction.
+    /// Free junk: 64 bytes that parse and that no lane prices.
     fn junk(seed: u8) -> Vec<u8> {
-        vec![seed; 64]
+        admission::tests::unpriced(u32::from(seed))
     }
 
     /// A migration whose proofs verify (tests/proven_fixtures.rs). Admitting it
@@ -2305,7 +2311,7 @@ mod tests {
     #[test]
     fn a_burn_removes_the_anchor_mark_and_a_keyless_rejection_does_not_store_the_hash() {
         let q = Queue::new();
-        let payload = vec![9u8; 64];
+        let payload = junk(9);
         assert!(admitted(q.admit(&payload, 100, N, MARGIN)));
         let held = q.drain_shuffled();
         q.note_anchor(&held, 100);
@@ -3275,17 +3281,6 @@ mod tests {
     }
 
     #[test]
-    fn contains_txid_skips_entries_with_no_txid() {
-        // An unparseable payload is queued with txid None (REVIEW #5). It must be
-        // present but never match a lookup, so a poll for it falls through to the
-        // indexer rather than matching the wrong entry.
-        let q = Queue::new();
-        let _ = q.admit(&junk(1), 100, N, MARGIN);
-        assert_eq!(q.len(), 1, "the None-txid entry is held");
-        assert!(!q.contains_txid(&[0x11; 32]));
-    }
-
-    #[test]
     fn contains_txid_misses_after_the_queue_is_drained() {
         let q = Queue::new();
         let txid = match q.admit(V6_ORCHARD_ONLY, 100, N, MARGIN) {
@@ -3302,17 +3297,41 @@ mod tests {
     }
 
     #[test]
-    fn an_unparseable_payload_is_queued_not_refused() {
-        // The shim diverts what it cannot read; refusing it here would invert
-        // that fail-safe into a leak (REVIEW #5).
+    fn an_unparseable_payload_is_refused_and_takes_no_slot() {
+        // No node can decode these bytes, and the shim refuses them too
+        // (REVIEW #5, amended): filler, an unknown version, a truncated
+        // transaction, and a transaction with one byte after it.
         let q = Queue::new();
-        match q.admit(&junk(1), 100, N, MARGIN) {
-            Admission::Admitted { txid } => {
-                assert!(txid.is_none(), "no txid for an unparseable body")
-            }
-            other => panic!("an unparseable payload must be admitted, got {other:?}"),
+        let mut trailing = V6_ORCHARD_ONLY.to_vec();
+        trailing.push(0);
+        let truncated = &V6_ORCHARD_ONLY[..V6_ORCHARD_ONLY.len() - 1];
+        for bytes in [&[1u8; 64][..], &[0xff; 64], truncated, &trailing] {
+            assert_eq!(
+                q.admit(bytes, 100, N, MARGIN),
+                Admission::Refused(Refusal::Unparseable)
+            );
         }
-        assert_eq!(q.len(), 1);
+        assert!(q.is_empty());
+        assert_eq!(q.lock().lanes, [0; 3]);
+    }
+
+    #[test]
+    fn a_flood_of_unparseable_bytes_leaves_the_unverified_lane_open() {
+        let q = Queue::new();
+        for seed in 0..4 * UNVERIFIED_LANE_ENTRIES as u8 {
+            assert_eq!(
+                q.admit(&[seed; 64], 100, N, MARGIN),
+                Admission::Refused(Refusal::Unparseable)
+            );
+        }
+        // The lane still has every slot, for a transaction that parses.
+        for seed in 0..UNVERIFIED_LANE_ENTRIES as u8 {
+            assert!(admitted(q.admit(&junk(seed), 100, N, MARGIN)));
+        }
+        assert_eq!(
+            q.lock().lanes[lane_index(Lane::Unverified)],
+            UNVERIFIED_LANE_ENTRIES
+        );
     }
 
     #[test]
@@ -3487,11 +3506,9 @@ mod tests {
         );
     }
 
-    /// A distinct 64-byte payload per index.
+    /// A distinct 64-byte payload per index, as [`junk`].
     fn distinct(seed: u32) -> Vec<u8> {
-        let mut v = vec![0u8; 64];
-        v[..4].copy_from_slice(&seed.to_le_bytes());
-        v
+        admission::tests::unpriced(seed)
     }
 
     #[test]
@@ -4056,11 +4073,13 @@ mod tests {
             }
         );
 
-        // An entry that carries no branch stays. A V4 transaction takes the
-        // same path.
+        // An entry that carries no branch stays, as a V4 transaction does.
         let (q, nu7, _) = judging_mainnet();
-        assert!(admitted(q.admit(&junk(1), nu7 - 25, 10, 10)));
-        let (batch, flight) = q.begin_flight(nu7 - 23, None);
+        let no_branch = Entry {
+            expiry: None,
+            ..returning(1, 0)
+        };
+        let (batch, flight) = flown(&q, vec![no_branch], nu7 - 23);
         assert_eq!(
             flight.requeue(batch, nu7 - 23, 10, 10),
             Requeued {
@@ -4323,8 +4342,7 @@ mod tests {
             }
             leg += 1;
             loop {
-                let mut junk = vec![0xffu8; 64];
-                junk[..4].copy_from_slice(&seed.to_le_bytes());
+                let junk = admission::tests::unpriced(seed);
                 seed += 1;
                 if !admitted(q.admit(&junk, 100, N, MARGIN)) {
                     break;
@@ -4473,10 +4491,7 @@ mod state_machine {
         }
 
         fn txid(&self, p: usize) -> Option<String> {
-            match self.payloads[p].kind {
-                Kind::Unverified => None,
-                Kind::Verified(_) | Kind::Transparent => Some(format!("{p:064x}")),
-            }
+            Some(format!("{p:064x}"))
         }
 
         /// What `admission::inspect` would read of the payload. Its
@@ -4519,15 +4534,7 @@ mod state_machine {
             Just(Some(TIP + 40)),
             Just(Some(TIP + 1000)),
         ];
-        let payload = (kind, expiry).prop_map(|(kind, expiry)| Payload {
-            // A payload that does not parse has no expiry.
-            expiry: if matches!(kind, Kind::Unverified) {
-                None
-            } else {
-                expiry
-            },
-            kind,
-        });
+        let payload = (kind, expiry).prop_map(|(kind, expiry)| Payload { kind, expiry });
         (vec(proof, BUNDLE_KEYS), vec(payload, PAYLOADS))
             .prop_map(|(proofs, payloads)| Universe { proofs, payloads })
     }

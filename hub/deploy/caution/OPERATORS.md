@@ -103,8 +103,8 @@ hub refuses a copy of a mined Orchard, Ironwood, or Sapling transaction. The
 pinned set refuses a copy of a Sapling transaction mined before NU6.3 at all
 times. The hub also refuses a proof that it already published to a verdict.
 Anchors, fees and mempool double spends need chain state that the enclave does
-not hold, so the network decides them. The hub also queues and broadcasts bytes
-that it cannot parse, in their own small lane.
+not hold, so the network decides them. The hub refuses bytes that are not one
+whole transaction, and queues none of them.
 
 **Refusal reasons.** Over HTTP, a refusal is a JSON reply with
 `"disposition": "rejected"` and one of these `reason` values:
@@ -113,14 +113,15 @@ that it cannot parse, in their own small lane.
 |---|---|
 | `expiry_too_tight` | The transaction expires too soon for the flush that publishes it. |
 | `too_large` | The transaction is larger than the 64 KiB frame. |
+| `unparseable` | The bytes are not one whole transaction: this build's parser fails on them, or bytes follow the transaction. A transaction version or consensus branch newer than this build is refused in the same way until the hub is rebuilt. |
 | `queue_full` | A lane, the byte budget, the entry cap or the lane's flush budget is full, or no proof-verification or HTTP admission slot is free. |
 | `tip_stale` | The hub does not trust its chain tip (see "Tip guard"). |
 | `draining` | The hub is shutting down. |
 | `rejected` | A proof or signature did not verify, the hub already published these proofs to a verdict, every current view reports one of the transaction's Orchard, Ironwood, or Sapling nullifiers mined, or a verified entry (resident or in flight) holds a note that this verified candidate spends. |
 
-Over Nym, `draining` and `rejected` go on the wire as `queue_full`
-(`hub/src/nym.rs`). A Nym shim does not wait for the answer, so no refusal
-reaches a wallet.
+Over Nym, `unparseable`, `draining` and `rejected` go on the wire as
+`queue_full` (`hub/src/nym.rs`). A Nym shim does not wait for the answer, so no
+refusal reaches a wallet.
 
 The queue is **not persisted**. An enclave has no disk, and a persisted queue
 puts plaintext migrations where the host can read them. A restart drops the
@@ -449,8 +450,9 @@ stops. The hub has no ticketbook (paid credential) support yet.
 **4. Anyone can fill your queue's free lanes, and the proven lane for a proof per entry.**
 Three doors reach the queue: the mixnet address at `/nym-address`, clearnet
 `POST /` when `ZIH_HTTP_SUBMIT=true`, and the wallet port of every shim. The
-first two doors take any bytes. A shim sends only bytes that it can parse. The
-queue holds 64 MiB or 1024 entries
+first two doors take any bytes, and the hub refuses those that are not one
+whole transaction (`unparseable`). A shim sends only bytes that it can parse.
+The queue holds 64 MiB or 1024 entries
 (`MAX_QUEUE_ENTRIES`), in three lanes:
 
 - **Proven** (448 entries): Orchard and Sapling transactions with no
@@ -464,7 +466,7 @@ queue holds 64 MiB or 1024 entries
 - **Transparent** (560 entries): transparent-only spends, for example a TEX
   payment's second leg whose parent the queue does not hold. Free to fill.
 - **Unverified** (16 entries), free to fill. It takes:
-  - unparseable bytes, and a circuit era that this build has no key for;
+  - a circuit era that this build has no key for;
   - an Orchard or Sapling transaction with transparent inputs;
   - Sapling outputs with no spend and no Halo2 bundle.
 
@@ -481,11 +483,10 @@ full:
 
 How long a burst lasts depends on the junk:
 
-- **Unparseable junk** leaves at the flush that publishes it. Your indexers
-  reject each entry once. To keep the lane closed, a sender must send the burst
-  again each window.
-- **Forged parseable junk** in the transparent or unverified lane stays longer.
-  The hub reads each node error that is not on its permanent list as
+- **Unparseable junk** is refused at the door and holds no lane. Each refusal
+  logs `submission refused at admission` with `reason=unparseable`.
+- **Forged parseable junk** in the transparent or unverified lane stays. The
+  hub reads each node error that is not on its permanent list as
   `Retryable`, and puts the entry back. An entry with no expiry
   (`nExpiryHeight == 0`) or a far expiry leaves only when its attempts pass
   `MAX_REQUEUE_ATTEMPTS` (8). That is nine publications, so one burst holds the
@@ -499,9 +500,9 @@ How long a burst lasts depends on the junk:
 - **Detect:** `submission refused at admission` with `reason=queue_full`, and a
   `flush published` line with `flush_size` near a lane's size and
   `achieved_batch_size` near zero.
-- **Recover:** wait. The next flush clears unparseable junk, and the flush after
-  it clears proven-lane junk. Forged parseable junk clears at the flush where
-  `dropped_exhausted` is near its lane's size. Until then, each `flush
+- **Recover:** wait. The flush after the next one clears proven-lane junk.
+  Forged parseable junk clears at the flush where `dropped_exhausted` is near
+  its lane's size. Until then, each `flush
   published` line shows `requeued` near that size. That flush also logs `gave
   up on migrations that could not be placed; they exist nowhere else`. Read its
   `reason` field, a sample failure from that flush. A verification error means

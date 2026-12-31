@@ -547,9 +547,9 @@ module protocol {
     tuples(s.lookups(ObserverAddr), s.replies(ObserverAddr)).exists(((lookup, reply)) =>
       lookup.nonce == reply.nonce and reply.reply == WFound({ body: None, height: AtZero }))
 
-  /// The hub holds a payload it cannot parse; the wallet that sent it asks
-  /// for it and is told not found. An entry without a txid can never
-  /// be hit.
+  /// The wallet was told ok for bytes that do not parse; it asks for them
+  /// and is told not found. An honest hub refuses such bytes, so no queue
+  /// holds them.
   pure def wUnparseableMissedIn(s: System): bool =
     tuples(s.events(), s.lookups(ShimAddr)).exists(((event, lookup)) =>
       match event {
@@ -557,7 +557,17 @@ module protocol {
           and {
             got.obs == NotFound,
             got.via == Some(lookup.nonce),
-            s.hub.queue.exists(payload => payload.txid == None and walletTxid(payload) == got.query),
+            s.events().exists(sent =>
+              match sent {
+                | Sent(sending) =>
+                  match sending.input {
+                    | Clean(payload) =>
+                      sending.obs == SentOk and not(parses(payload)) and walletTxid(payload) == got.query
+                    | _ => false
+                  }
+                | _ => false
+              }),
+            s.hub.queue.forall(payload => parses(payload)),
           }
         | _ => false
       })
