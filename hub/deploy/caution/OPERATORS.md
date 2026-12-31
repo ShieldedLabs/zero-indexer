@@ -196,6 +196,8 @@ Notes for both modes:
   indexers. A hub that uses a shim's own backend thus gives that backend each
   such txid. Compare operators: one operator can serve two addresses under two
   names.
+- **A Zinder indexer must be v0.38.0 or later.** An older Zinder can drop a
+  flush's publishes when many address queries arrive at once.
 - **`--indexer-tls` is mandatory.** The assembler refuses to run without it.
   Without TLS, the enclave's parent host reads each batch just before it is
   public.

@@ -586,8 +586,8 @@ async fn submits_and_lookups_interleave_on_one_listener() {
 ///
 /// The bound is observed from OUTSIDE the crate: the hanging indexer holds every
 /// accepted socket, so its accept count is exactly the number of lookups at the
-/// indexer. It plateaus at the 7 indexer slots that lookups share with address
-/// queries (`chain::MAX_LOOKUP_AND_QUERY_CALLS`) however many lookups arrive;
+/// indexer. It plateaus at the 7 indexer slots that lookups have to themselves
+/// (`chain::MAX_LOOKUP_CALLS`) however many lookups arrive;
 /// the listener holds the rest of its 64 waiting for a slot and drops the excess.
 #[tokio::test]
 async fn excess_lookups_are_dropped_at_the_bound_not_parked() {
@@ -620,7 +620,7 @@ async fn excess_lookups_are_dropped_at_the_bound_not_parked() {
     );
     assert_eq!(
         in_flight, 7,
-        "lookups at the indexer should plateau at its 7 shared slots, got {in_flight}"
+        "lookups at the indexer should plateau at their 7 slots, got {in_flight}"
     );
 
     // And nothing over the bound is answered LATER: the excess was dropped, not

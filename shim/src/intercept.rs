@@ -57,7 +57,7 @@ use zero_indexer_proto::service::{
 };
 
 use crate::classify::{classify_with_evidence, parse_exact, Class, Evidence};
-use crate::hub::{HubTransport, Lookup, QueryReply, Submit};
+use crate::hub::{HubTransport, Lookup, QueryReply, Submit, MAX_HUB_RESPONSE_BYTES};
 use crate::proxy::{
     forward, grpc_error, pass_through, InboundBody, ProxyBody, UpstreamPool, GRPC_CANCELLED,
     GRPC_DEADLINE_EXCEEDED, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_RESOURCE_EXHAUSTED,
@@ -99,16 +99,24 @@ impl Diversion {
 
 /// How many address queries may be at the hub at once. A reply is buffered
 /// whole, up to 4 MiB, before it is charged to [`REPLY_BUDGET_BYTES`], so this
-/// bounds the buffers outside it. Half the hub's 8, so that one shim cannot
-/// hold every query slot of a hub that serves several.
-const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 4;
+/// bounds the buffers outside it: up to 8 MiB a query, the body and its copy,
+/// so 256 MiB. Two thirds of the hub's 48, so one shim leaves a third of the
+/// hub's slots for others.
+///
+/// The rule is peak rate x mean query time x 1.4, rounded up to a multiple of
+/// 8. One indexer operator's wallets peak at 72 queries a second.
+///
+/// PROVISIONAL: the mean query time is an assumed 0.3 s. That time is
+/// unmeasured. Set this limit and the hub's again from the measured time.
+pub(crate) const MAX_ADDRESS_QUERIES_IN_FLIGHT: usize = 32;
 
 /// How many address queries may wait for one of those slots. Wallets sync when
 /// a block arrives, so queries come in bursts, and one refused query ends a
-/// wallet's sync. At 0.3 s a query, four slots clear 64 in about
+/// wallet's sync. At the assumed 0.3 s a query, 32 slots clear 512 in about
 /// [`QUERY_SLOT_WAIT`], so a longer line would only time out. Each one holds a
-/// request of at most [`MAX_ADDRESS_QUERY_BYTES`].
-const MAX_ADDRESS_QUERIES_WAITING: usize = 64;
+/// request of at most [`MAX_ADDRESS_QUERY_BYTES`], charged to
+/// [`BODY_BUDGET_BYTES`]. Provisional, as [`MAX_ADDRESS_QUERIES_IN_FLIGHT`] is.
+const MAX_ADDRESS_QUERIES_WAITING: usize = 512;
 
 /// How long an address query waits for a slot before it is refused.
 const QUERY_SLOT_WAIT: Duration = Duration::from_secs(5);
@@ -141,9 +149,10 @@ impl QuerySlots {
 /// Bytes of address-query replies the shim holds at once, apart from
 /// [`BODY_BUDGET_BYTES`]. A wallet that does not read a reply keeps its charge
 /// until the response is dropped, so replies on the request budget let slow
-/// readers starve `SendTransaction` bodies. 64 MiB holds 16 maximum-size
-/// replies. A reply over the budget is answered UNAVAILABLE.
-const REPLY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+/// readers starve `SendTransaction` bodies. One maximum-size reply for each
+/// query in flight, 128 MiB, so a full set that ends together fits. A reply
+/// over the budget is answered UNAVAILABLE.
+pub(crate) const REPLY_BUDGET_BYTES: usize = MAX_ADDRESS_QUERIES_IN_FLIGHT * MAX_HUB_RESPONSE_BYTES;
 
 /// gRPC length-prefixed message header: 1 flag byte + 4 big-endian length bytes.
 const GRPC_PREFIX_LEN: usize = 5;
@@ -196,7 +205,7 @@ pub(crate) const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::f
 /// and its decoded copy), or thousands of ordinary ones. To keep it spent, a
 /// client must deliver about 256 MiB every 30 s. Not configurable, for the same
 /// reason as `MAX_INFLIGHT_CONNECTIONS`.
-const BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
+pub(crate) const BODY_BUDGET_BYTES: usize = 256 * 1024 * 1024;
 
 /// The least time between two "budget spent" warnings. A flood refuses many
 /// requests a second, and one line per refusal would bury the log.
@@ -930,7 +939,7 @@ impl AddressMethod {
 
 /// Cap on a buffered transparent-address request: the hub's own cap. A
 /// wallet's address list is a few dozen addresses of about 36 bytes each.
-const MAX_ADDRESS_QUERY_BYTES: usize = 64 * 1024;
+const MAX_ADDRESS_QUERY_BYTES: usize = 15 * 1024;
 
 /// Handle a transparent-address method.
 ///
@@ -1773,6 +1782,26 @@ mod tests {
         line[0].abort();
         tokio::time::sleep(Duration::from_millis(1)).await;
         assert_eq!(slots.waiting.available_permits(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_peak_rate_of_one_operator_gets_a_slot_for_every_query() {
+        /// The mean query time that sized the limits: assumed, unmeasured.
+        const QUERY_TIME: Duration = Duration::from_millis(300);
+        const PER_SECOND: u32 = 72;
+
+        let slots = Arc::new(QuerySlots::new());
+        let mut queries = tokio::task::JoinSet::new();
+        for n in 0..PER_SECOND * 30 {
+            let slots = slots.clone();
+            queries.spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1) * n / PER_SECOND).await;
+                let slot = slots.take().await;
+                tokio::time::sleep(QUERY_TIME).await;
+                slot.is_some()
+            });
+        }
+        assert!(queries.join_all().await.into_iter().all(|served| served));
     }
 
     #[tokio::test]

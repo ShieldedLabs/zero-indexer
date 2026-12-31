@@ -38,6 +38,9 @@ use common::spawn_hanging_indexer_counting;
 const SERVICE: &str = "/cash.z.wallet.sdk.rpc.CompactTxStreamer";
 const ADDRESS: &str = "t1Hsc1LR8yKnbbe3twRp88p6vFfC5t7DLbs";
 
+/// `server::MAX_CONCURRENT_HTTP_QUERIES`.
+const QUERY_SLOTS: usize = 48;
+
 // ------------------------------------------------------------- mock indexer
 
 /// How the mock indexer answers one method: these messages, then this status.
@@ -441,7 +444,7 @@ async fn other_methods_and_undecodable_requests_never_reach_the_indexer() {
     }
     let reply = query(&hub, "GetTaddressBalance", vec![0xff]).await;
     assert_eq!(reply.status, StatusCode::BAD_REQUEST);
-    let reply = query(&hub, "GetTaddressBalance", vec![0; 64 * 1024 + 1]).await;
+    let reply = query(&hub, "GetTaddressBalance", vec![0; 15 * 1024 + 1]).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     let reply = send(&hub, "GET", "GetTaddressBalance", Vec::new()).await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
@@ -517,7 +520,7 @@ async fn stalled_bodies_and_unknown_methods_hold_no_query_slot() {
 
     // More stalled bodies than there are query slots: headers sent, body never.
     let mut stalled = Vec::new();
-    for _ in 0..9 {
+    for _ in 0..QUERY_SLOTS + 1 {
         let mut stream = tokio::net::TcpStream::connect(&hub).await.unwrap();
         stream
             .write_all(
@@ -537,27 +540,33 @@ async fn stalled_bodies_and_unknown_methods_hold_no_query_slot() {
     drop(stalled);
 }
 
-#[tokio::test]
-async fn a_query_past_the_bound_waits_then_is_refused_without_a_dial() {
+/// A hub whose every query slot is held by a query that its indexer never
+/// answers, and the count of connections that indexer has accepted.
+async fn hub_with_full_query_slots() -> (String, Arc<AtomicUsize>) {
     let accepted = Arc::new(AtomicUsize::new(0));
     let indexer = spawn_hanging_indexer_counting(accepted.clone()).await;
     let hub = spawn_hub(vec![indexer], true).await;
-
-    // Eight queries pass the bound. Seven hold the indexer, one connection
-    // each, and the eighth waits for one of the indexer slots that queries
-    // share with lookups.
-    for _ in 0..8 {
+    for _ in 0..QUERY_SLOTS {
         let hub = hub.clone();
         tokio::spawn(async move { query(&hub, "GetTaddressTxids", history_filter()).await });
     }
+    wait_for_dials(&accepted, QUERY_SLOTS).await;
+    (hub, accepted)
+}
+
+async fn wait_for_dials(accepted: &AtomicUsize, count: usize) {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while accepted.load(Ordering::SeqCst) < 7 {
+        while accepted.load(Ordering::SeqCst) < count {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("seven queries reach the indexer");
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    .unwrap_or_else(|_| panic!("{count} calls reach the indexer: {accepted:?}"));
+}
+
+#[tokio::test]
+async fn a_query_past_the_bound_waits_then_is_refused_without_a_dial() {
+    let (hub, accepted) = hub_with_full_query_slots().await;
 
     let asked = std::time::Instant::now();
     let reply = query(&hub, "GetTaddressTxids", history_filter()).await;
@@ -569,7 +578,23 @@ async fn a_query_past_the_bound_waits_then_is_refused_without_a_dial() {
     );
     assert_eq!(
         accepted.load(Ordering::SeqCst),
-        7,
-        "the eighth waits for a slot and the ninth never dialled"
+        QUERY_SLOTS,
+        "the query past the bound never dialled"
     );
+}
+
+#[tokio::test]
+async fn a_lookup_reaches_the_indexer_while_every_query_slot_is_held() {
+    let (hub, accepted) = hub_with_full_query_slots().await;
+
+    let lookup = tokio::spawn(async move {
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+        let req = Request::post(format!("http://{hub}/transaction"))
+            .body(Full::new(Bytes::from(vec![0xEE; 32])))
+            .unwrap();
+        client.request(req).await
+    });
+
+    wait_for_dials(&accepted, QUERY_SLOTS + 1).await;
+    lookup.abort();
 }

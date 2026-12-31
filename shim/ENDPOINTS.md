@@ -147,7 +147,7 @@ the address that a migration paying it is queued.
 
 | condition | answer |
 |---|---|
-| Body over 64 KiB, or the client's body stream fails | CANCELLED (1) |
+| Body over 15 KiB, or the client's body stream fails | CANCELLED (1) |
 | Body read takes more than 30 s | DEADLINE_EXCEEDED (4) |
 | The shared request-body budget is spent | UNAVAILABLE (14) |
 | Compressed, a frame that overruns the body, other than one message for a method that takes one, or a message that does not decode | INVALID_ARGUMENT (3) |
@@ -155,9 +155,9 @@ the address that a migration paying it is queued.
 | The hub's indexer answers INVALID_ARGUMENT, NOT_FOUND, FAILED_PRECONDITION or OUT_OF_RANGE | That status |
 | The reply is over 4 MiB | RESOURCE_EXHAUSTED (8) |
 | The hub's messages do not decode as the method's reply type, or a unary method gets other than one | UNAVAILABLE (14) |
-| The shim has 4 queries at the hub, and none ends within 5 s or 64 more wait already | UNAVAILABLE (14) |
-| The hub has 8 queries in flight, and none ends within 3 s or 32 more wait already | UNAVAILABLE (14) |
-| The shim's 64 MiB of replies are held, the hub has 64 MiB of replies to send, no hub indexer answers, or the hub is unreachable | UNAVAILABLE (14) |
+| The shim has 32 queries at the hub, and none ends within 5 s or 512 more wait already | UNAVAILABLE (14) |
+| The hub has 48 queries in flight, and none ends within 3 s or 64 more wait already | UNAVAILABLE (14) |
+| The shim's 128 MiB of replies are held, the hub has 192 MiB of replies to send, no hub indexer answers, or the hub is unreachable | UNAVAILABLE (14) |
 | Nym transport (`--hub-nym`): the mixnet wire has no frame for these methods yet | UNAVAILABLE (14). Nothing is sent. |
 
 The hub tries its indexers in configured order, one at a time, within 12 s.
