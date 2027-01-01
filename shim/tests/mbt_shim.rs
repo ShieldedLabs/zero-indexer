@@ -1077,8 +1077,18 @@ impl Driver for ShimDriver {
             shimReceive(mail: Mail) => self.shim_receive(mail)?,
             shimLookupTimeoutOldest(nonce: i64) => self.lookup_timeout(nonce)?,
             // The hub, the chain, the observer and the hub's crash: the
-            // specification's, with nothing of the shim's to drive.
-            _ => {},
+            // specification's, with nothing of the shim's to drive. They are
+            // listed, with no `_` arm, so that `switch!` fails on any other
+            // action: one that is new, renamed or misspelled.
+            hubReceive => {},
+            hubTake => {},
+            indexerVerdict => {},
+            hubReturn => {},
+            hubLose => {},
+            chainMine => {},
+            observerLearnsTxid => {},
+            observerLookup => {},
+            observerSubmit => {},
         })
     }
 }
