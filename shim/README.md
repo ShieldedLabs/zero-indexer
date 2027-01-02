@@ -3,12 +3,16 @@
 The shim is a reverse proxy that an operator puts in front of an existing
 light-wallet indexer (lightwalletd or Zaino). It forwards each
 `CompactTxStreamer` request to the backing indexer unchanged, streams and gRPC
-trailers included. Two methods are different:
+trailers included. Eight methods are different:
 
 - `SendTransaction`: the shim decodes the body and classifies it with the real
   `zebra-chain` parser. With a hub configured, it diverts a marked transaction
   to the hub.
 - `GetTransaction`: with a hub configured, the hub answers every call.
+- The six transparent-address methods (`GetTaddressTxids`,
+  `GetTaddressTransactions`, `GetTaddressBalance`, `GetTaddressBalanceStream`,
+  `GetAddressUtxos` and `GetAddressUtxosStream`): with a clearnet hub, the hub
+  answers them. A Nym shim refuses them.
 
 [`ENDPOINTS.md`](ENDPOINTS.md) owns the handling of each method and path. The
 design and its limits are in [`README.md`](../README.md).

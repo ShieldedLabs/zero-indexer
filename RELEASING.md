@@ -57,9 +57,10 @@ Both lines must say `ok`. On `STOP`, dispatch that workflow on `release-vX.Y.Z`.
 
 ## 4. Tag and release
 
-The release body has two sections:
+The release body has three sections:
 
-- `## Changes` holds one summary line and a link to the version's section of `CHANGELOG.md` at the tag.
+- `## Summary` holds one summary line and a link to the version's section of `CHANGELOG.md` at the tag.
+- `## Upgrade notes` holds what operators must do when they upgrade.
 - `## Reproducible-build pins` holds the two `EXPECTED_SHA256` values.
 
 A live enclave's hash is in the `PROVENANCE` file on the operator's deploy tag (for example `deploy-1`).
@@ -73,9 +74,13 @@ heading=$(git show "${SHA}:CHANGELOG.md" | awk -v h="## vX.Y.Z " 'index($0, h) =
 # GitHub's heading anchor: lower case, punctuation other than - and _ removed, spaces as -.
 anchor=$(printf '%s' "$heading" | tr '[:upper:]' '[:lower:]' | tr -dc 'a-z0-9 _-' | tr ' ' '-')
 cat > notes.md <<EOF
-## Changes
+## Summary
 
 SUMMARY See [vX.Y.Z in CHANGELOG.md](https://github.com/ShieldedLabs/zero-indexer/blob/vX.Y.Z/CHANGELOG.md#${anchor}).
+
+## Upgrade notes
+
+UPGRADE_NOTES
 
 ## Reproducible-build pins
 
@@ -88,28 +93,40 @@ A live enclave runs the hash in \`PROVENANCE\` on its operator's deploy tag. Che
 EOF
 ```
 
-Edit `notes.md` and replace `SUMMARY` with one sentence, for example the number of changes and of security fixes. Then tag `$SHA` and create the release. The chain stops at the first command that fails. The first four commands fail in these conditions:
+Edit `notes.md`. Replace `SUMMARY` with one sentence, for example the number of changes and of security fixes. Replace `UPGRADE_NOTES` with the notes for operators. Then tag `$SHA` and create the release. The chain stops at the first command that fails. The first four commands fail in these conditions:
 
 - A pin or the `vX.Y.Z` section is missing at `$SHA`.
-- `SUMMARY` is still in `notes.md`.
+- `SUMMARY` or `UPGRADE_NOTES` is still in `notes.md`.
 
 ```sh
 test -n "$hub" &&
 test -n "$shim" &&
 test -n "$heading" &&
-! grep -q SUMMARY notes.md &&
+! grep -qE 'SUMMARY|UPGRADE_NOTES' notes.md &&
 git tag -a vX.Y.Z "$SHA" -m "zero-indexer vX.Y.Z" &&
 git push origin vX.Y.Z &&
 gh release create vX.Y.Z --verify-tag --title "zero-indexer vX.Y.Z" --notes-file notes.md
 ```
 
-## 5. Announce
+## 5. Deploy
+
+Deploy in this order:
+
+1. The indexer of the hub, if the release needs a newer version.
+2. The hub. Then tell the shim operators that the hub is ready.
+3. The shims, one operator at a time.
+
+## 6. Announce
+
+Announce in this order: the blog, the forum, X, then the chats.
 
 **Forum and X.** Post the release on the [Zcash Community Forum](https://forum.zcashcommunity.com/) and on X. Add one sentence on rollout order and on any new flags that operators must set. Point readers at the [hub operator guide](hub/deploy/caution/OPERATORS.md) and the [shim operator guide](shim/deploy/caution/OPERATORS.md).
 
 **Dashboard.** Notify the [indexer dashboard](https://zecblock.com/network/attestations) maintainers. Send them the tag, the commit and both `EXPECTED_SHA256` values at that commit.
 
-## 6. After each shim deploy
+## 7. Each shim deploy
+
+Before every shim deploy, check the halt height of the node behind the shim, and check the Caution credits.
 
 Do these steps after every shim deploy: a release rollout, a redeploy, or a new operator. They get the shim verified and listed for wallet users.
 

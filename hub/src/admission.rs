@@ -502,7 +502,7 @@ fn fee_passes_zip317(tx: Transaction, miner_fee: Amount<NonNegative>, tx_bytes_l
 /// one's fee needs its prevouts, so it is never underpaid here. The stated fee
 /// is unchecked until the transaction is mined, so this refuses an honest
 /// underpayment, which the node would refuse anyway, and an attacker can still
-/// state any fee. A Bonsai input costs 50 logical actions under Revision 3.
+/// state any fee. A Bonsai input costs 10 logical actions under Revision 3.
 fn transparent_underpaid(tx: Transaction, tx_bytes: &[u8]) -> bool {
     use zcash_primitives::transaction::Transaction as RawTx;
     use zcash_protocol::consensus::BranchId;

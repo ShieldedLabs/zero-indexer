@@ -315,8 +315,10 @@ than the limit itself. [THREAT-MODEL.md](../../../THREAT-MODEL.md) has the full 
 > upload and from the `SendTransaction` that is missing at its indexer. At
 > current volumes, that timing links to the on-chain transaction. **The
 > anonymity set is the batch. At this time, the batch has one transaction.**
-> For an Orchard **deshield**, the operator can recover the amount through
-> address-level queries that the shim does not intercept.
+> For a **deshield**, the txid and the value of the transaction can be
+> recovered from the transparent addresses that the wallet queries. With a
+> clearnet hub, the indexer of the hub gets these queries, and the operator of
+> the shim gets none of them. A Nym shim refuses them.
 
 Content privacy is real today. So is IP unlinking against the hub and the
 peer-to-peer network. **IP unlinking against you and the ISP of the wallet is
